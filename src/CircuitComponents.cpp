@@ -1831,3 +1831,142 @@ void BehaviorLogicGateComponent::getSparsityPattern(std::vector<std::pair<MnaInd
     }
 }
 
+// ============================================================================
+// 9. MUTUAL INDUCTANCE (SPICE K-CARD)
+// ============================================================================
+
+MutualInductance::MutualInductance(const std::string& name, Inductor* l1, Inductor* l2, double k)
+    : Component(name, ComponentType::MUTUAL_INDUCTANCE, {}),
+      ind1(l1), ind2(l2), couplingK(k)
+{
+    if (!ind1 || !ind2) {
+        throw std::invalid_argument("MutualInductance [" + name + "] requires two valid Inductor pointers.");
+    }
+    if (std::abs(couplingK) >= 1.0) {
+        throw std::invalid_argument("MutualInductance [" + name + "] coupling k must satisfy |k| < 1.0.");
+    }
+    double l1Val = std::max(0.0, ind1->getValue());
+    double l2Val = std::max(0.0, ind2->getValue());
+    mutualM = couplingK * std::sqrt(l1Val * l2Val);
+}
+
+void MutualInductance::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
+                                          MnaIndex extraIdx) const {
+    (void)extraIdx;
+    if (!ind1 || !ind2) return;
+
+    MnaIndex r1 = ind1->getAssignedExtraIdx();
+    MnaIndex r2 = ind2->getAssignedExtraIdx();
+    if (!r1.isValid() || !r2.isValid() || r1.idx == r2.idx) return;
+
+    // Register off-diagonal mutual inductance coupling entries between L1 and L2 branch rows
+    patterns.push_back({r1, r2});
+    patterns.push_back({r2, r1});
+}
+
+void MutualInductance::stamp(MnaMatrixContext& ctx) {
+    if (!ind1 || !ind2 || ctx.dt <= 0.0 || ctx.orderStep == 0 || std::abs(mutualM) < 1e-24) {
+        return; // At DC (orderStep == 0), mutual inductance dI/dt = 0
+    }
+
+    MnaIndex r1 = ind1->getAssignedExtraIdx();
+    MnaIndex r2 = ind2->getAssignedExtraIdx();
+    if (!r1.isValid() || !r2.isValid() || r1.idx == r2.idx) return;
+    if (static_cast<size_t>(r1.idx) >= ctx.B.size() || static_cast<size_t>(r2.idx) >= ctx.B.size()) return;
+
+    const double gamma = 2.0 - std::sqrt(2.0);
+    const double c1 = (2.0 - gamma) / (1.0 - gamma); // Equals 2.0 / gamma
+    const double c2 = 1.0 / (gamma * (1.0 - gamma));
+
+    // Companion transresistance R_mut = 2*M / (gamma * dt) == c1 * M / dt
+    double rMut = (2.0 * mutualM) / (gamma * ctx.dt);
+
+    // Stamp symmetric off-diagonal mutual coupling (-R_mut * I_other) matching Inductor::stamp sign
+    ctx.G.addValue(r1.idx, r2.idx, -rMut);
+    ctx.G.addValue(r2.idx, r1.idx, -rMut);
+
+    double eMut1 = 0.0;
+    double eMut2 = 0.0;
+
+    if (ctx.orderStep == 1) {
+        // Stage 1 (Trapezoidal gamma * dt): E_mut = -R_mut * I_other,n - M * (dI_other/dt)_n
+        eMut1 = -rMut * prevI2 - mutualM * prevDidt2;
+        eMut2 = -rMut * prevI1 - mutualM * prevDidt1;
+    } else if (ctx.orderStep == 2) {
+        // Stage 2 (BDF2 (1 - gamma) * dt): E_mut = -(M / dt) * (c2 * I_other,n+gamma - (c2 - c1) * I_other,n)
+        eMut1 = -(mutualM / ctx.dt) * (c2 * midI2 - (c2 - c1) * prevI2);
+        eMut2 = -(mutualM / ctx.dt) * (c2 * midI1 - (c2 - c1) * prevI1);
+    }
+
+    addSafeRhs(ctx.B, r1, eMut1);
+    addSafeRhs(ctx.B, r2, eMut2);
+}
+
+void MutualInductance::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
+                               double omega, const std::vector<double>& dcState) {
+    (void)B_c;
+    (void)dcState;
+    if (!ind1 || !ind2 || std::abs(mutualM) < 1e-24) return;
+
+    MnaIndex r1 = ind1->getAssignedExtraIdx();
+    MnaIndex r2 = ind2->getAssignedExtraIdx();
+    if (!r1.isValid() || !r2.isValid() || r1.idx == r2.idx) return;
+
+    // Stamp -j * omega * M on both coupled branch rows matching Inductor::stampAC
+    std::complex<double> negJOmegaM(0.0, -omega * mutualM);
+    A_c.addValue(r1.idx, r2.idx, negJOmegaM);
+    A_c.addValue(r2.idx, r1.idx, negJOmegaM);
+}
+
+void MutualInductance::updateHistory(const MnaMatrixContext& ctx) {
+    if (!ind1 || !ind2 || !ctx.currentIterV) return;
+
+    MnaIndex r1 = ind1->getAssignedExtraIdx();
+    MnaIndex r2 = ind2->getAssignedExtraIdx();
+    if (!r1.isValid() || !r2.isValid()) return;
+
+    double currI1 = getSafeExtraValue(*ctx.currentIterV, r1);
+    double currI2 = getSafeExtraValue(*ctx.currentIterV, r2);
+    const double gamma = 2.0 - std::sqrt(2.0);
+
+    if (ctx.orderStep == 0 || ctx.dt <= 0.0) {
+        prevI1 = midI1 = currI1;
+        prevI2 = midI2 = currI2;
+        prevDidt1 = prevDidt2 = 0.0;
+    } else if (ctx.orderStep == 1) {
+        midI1 = currI1;
+        midI2 = currI2;
+    } else if (ctx.orderStep == 2) {
+        const double c1 = (2.0 - gamma) / (1.0 - gamma);
+        const double c2 = 1.0 / (gamma * (1.0 - gamma));
+        prevDidt1 = (c1 * currI1 - c2 * midI1 + (c2 - c1) * prevI1) / ctx.dt;
+        prevDidt2 = (c1 * currI2 - c2 * midI2 + (c2 - c1) * prevI2) / ctx.dt;
+        prevI1 = currI1;
+        prevI2 = currI2;
+    }
+}
+
+void MutualInductance::saveCheckpoint() {
+    ckPrevI1 = prevI1; ckPrevI2 = prevI2;
+    ckPrevDidt1 = prevDidt1; ckPrevDidt2 = prevDidt2;
+    ckMidI1 = midI1; ckMidI2 = midI2;
+}
+
+void MutualInductance::restoreCheckpoint() {
+    prevI1 = ckPrevI1; prevI2 = ckPrevI2;
+    prevDidt1 = ckPrevDidt1; prevDidt2 = ckPrevDidt2;
+    midI1 = ckMidI1; midI2 = ckMidI2;
+}
+
+double MutualInductance::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
+    (void)simCtx;
+    (void)extraIdx;
+    return 0.0; // Coupled element carries no separate branch variable
+}
+
+double MutualInductance::calculateVoltageDrop(const std::vector<double>& state) const {
+    (void)state;
+    return 0.0;
+}
+
+

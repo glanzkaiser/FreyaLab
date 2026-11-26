@@ -77,16 +77,16 @@ To guarantee SPICE-grade accuracy on sub-14nm multi-gate transistors, this is th
 
 <a href="https://github.com/glanzkaiser/FreyaLab/blob/main/Book-Documentation/FreyaLab.pdf">FreyaLab Manual (long)</a>
 
-<a href="https://github.com/glanzkaiser/FreyaLab/blob/main/Book-Documentation/FreyaLabDocumentation.pdf">Technical Documentation (October 2026)</a>
+<a href="https://github.com/glanzkaiser/FreyaLab/blob/main/Book-Documentation/FreyaLabDocumentation-Nov2026.pdf">Technical Documentation (November 2026) 1</a>
 
-<a href="https://github.com/glanzkaiser/FreyaLab/blob/main/Book-Documentation/FreyaLabDocumentation-Nov2026.pdf">Technical Documentation (November 2026)</a>
+<a href="https://github.com/glanzkaiser/FreyaLab/blob/main/Book-Documentation/FreyaLabDocumentation.pdf">Technical Documentation (November 2026) 2</a>
 
 # Demos / Examples
 
 Add a component, delete a component, move the component, load/copy a SPICE netlist format (.txt) and the DC operating point table will show the voltage drop, current, and power for each component.
-We have 10 tabs on the bottom right so we can analyze the circuit: DC Operating Point, AC Transient Waveform, AC Simulation Output (Bode), Pulse Transient Output (TR-BDF2), Generic Node Phasors, Series RLC KVL Chain, Complex Impedance Z-Plane, Nyquist Stability, Power Quadrant (P-Q-S), Holistic Complex Impedance Z-Plane.
+We have 12 tabs on the bottom right so we can analyze the circuit: DC Operating Point, AC Transient Waveform, AC Simulation Output (Bode), Pulse Transient Output (TR-BDF2), Generic Node Phasors, Series RLC KVL Chain, Complex Impedance Z-Plane, Nyquist Stability, Power Quadrant (P-Q-S), etc.
 
-<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabACDC.gif" width="60%">
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabAC.gif" width="60%">
 
 Mixed-signal example:
 
@@ -94,7 +94,15 @@ Mixed-signal example:
 
 Electro-Thermal example:
 
-<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectroThermal.gif" width="60%">
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectroThermo.gif" width="60%">
+
+CFD-Thermal example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabCFD.gif" width="60%">
+
+Electromagnetic example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectromagnetic1.gif" width="60%">
 
 ## 🗺️ Roadmap
 
@@ -104,8 +112,8 @@ Electro-Thermal example:
 * [x] OpenGL 3.3 interactive schematic CAD & 11-tab ImPlot engineering dashboard
 * [x] **BSIM-CMG 112.1.0 Regression Suite:** Automated validation against `ngspice`
 * [x] **KLU Sparse Solver Backend:** BTF decomposition + AMD ordering for 10,000+ node netlists
-* [ ] Multi-threaded C++17 `std::thread` pool for parallel BSIM-CMG evaluation & BTF block factorization
+* [x] Multi-threaded C++17 `std::thread` pool for parallel BSIM-CMG evaluation & BTF block factorization
 * [x] `.PARAM` algebraic expression evaluator, add `.INCLUDE`, `.LIB`, `.MODEL`,`.NOISE`, and `.TEMP` 
-* [ ] Monte Carlo corner sweeps
+* [x] Monte Carlo corner sweeps
 * [ ] **Memristor & Neuromorphic Crossbar Simulation:** Nonlinear VTEAM/Yakopcic memristor models
 

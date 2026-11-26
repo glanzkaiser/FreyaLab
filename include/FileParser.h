@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <set>
 
 struct SubcircuitBlueprint {
     std::string name;
@@ -35,8 +36,6 @@ private:
     void parseParamDirective(const std::vector<std::string>& tokens);
     void parseModelDirective(const std::vector<std::string>& tokens);
 
-    // Evaluates numeric literals OR braced algebraic expressions such as '{2*WMIN + 0.1u}'
-    double evaluateExpression(const std::string& exprStr) const;
 
     // Applies inherited .MODEL parameters prior to overriding with inline instance parameters
     void applyModelCardToBsim(const std::string& modelName, BsimCmgParameters& params) const;
@@ -79,11 +78,22 @@ private:
         const std::string& hierarchicalPrefix,
         std::vector<std::vector<std::string>>& globalFlattenedTokens
     );
-
+    std::set<std::string> lockedParams;
 public:
     FileParser();
 
-    // Parses the input file line-by-line and loads instantiated components into the target netlist
+    // Evaluates numeric literals OR braced algebraic expressions such as '{2*WMIN + 0.1u}'
+    double evaluateExpression(const std::string& exprStr) const;
+
+   // Parses the input file line-by-line and loads instantiated components into the target netlist
     void parseNetlistFile(const std::string& filename, Netlist& netlist);
+    void setParameterOverride(const std::string& name, double val) {
+    std::string upper = name;
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    paramRegistry[upper] = val;
+    lockedParams.insert(upper);
+}
+
 };
 

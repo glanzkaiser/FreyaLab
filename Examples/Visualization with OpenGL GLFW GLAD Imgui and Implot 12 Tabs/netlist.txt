@@ -10,6 +10,40 @@ R4 5 0 50
 D1 4 1
 M1 5 4 0 nmos
 
+**
+
+V1 1 0 PULSE(0 5 0 50n 50n 10u 20u)
+R1 1 2 1000
+C1 2 0 2.2e-9
+M1 1 2 3 NAND
+R2 3 0 1000
+
+If you want to see Tab 6 (Series RLC KVL Chain) demonstrate exact KVL closure (KVL Loop Residual ~ 0.00e+00 V), test it with a single-loop series RLC circuit using V1:
+
+V1 1 0 AC 5 0
+R1 1 2 100
+L1 2 3 10m
+C1 3 0 1u
+With that series circuit:
+• The rotating phasors for Drop V(R1), Drop V(L1), and Drop V(C1) will form a closed right triangle whose tip meets the Total Source V1 circle (5.000 V) at every angle ω t.
+• KVL Loop Residual |V_src - Sum(V_drop)| will drop to ~0.00e+00 V.
+
+How to See a Real AC Response on Tab 2 (and Tabs 3, 5, 6, 7, 8, 9)
+
+Add an AC small-signal stimulus (for example AC 1.0 on VBIAS to test amplifier gain at drain_m1 or coll_q1, or AC 1.0 on VDD to test power-supply rejection / decoupling ripple):
+VDD   vdd   GND  DC 1.8
+VBIAS vbias GND  DC 1.35 AC 1.0
+R_PG1 vdd   vdd_core1 0.8
+R_PG2 vdd   vdd_core2 1.2
+R_Load1 vdd_core1 drain_m1  12.0
+M1      drain_m1  vbias     GND FINFET
+R_Base  vbias     base_q1   450.0
+R_Load2 vdd_core2 coll_q1   35.0
+Q1      coll_q1   base_q1   GND NPN
+D1      coll_q1   vdd_core2
+C_Dec1  vdd_core1 GND       100.0n
+C_Dec2  vdd_core2 GND       100.0n
+
 
 * --- 1. SYSTEM POWER & MAIN FORCING STIMULUS ---
 VCC net_vcc GND 5.0

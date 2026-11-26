@@ -1,4 +1,5 @@
 #include "freyalab/PulseCircuit.h"
+#include "freyalab/MeasureEvaluator.h"
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/math.h"
 #include <algorithm>
@@ -201,6 +202,9 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
     double stopT = options.stopTime;
     const double gamma = 2.0 - std::sqrt(2.0);
 
+    std::vector<double> measTimePoints;
+    std::vector<std::vector<double>> measStateHistory;
+
     auto& G_mat = netlist.getGMatrix();
     auto& B_vec = netlist.getBVector();
     auto& state_V = netlist.getStateV();
@@ -249,7 +253,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             comp.updateHistory(ctx);
         });
 
-        double i_b = 0.0, i_c = 0.0, i_e = 0.0;
+        measTimePoints.push_back(t);
+        measStateHistory.push_back(state_V);
+
+	double i_b = 0.0, i_c = 0.0, i_e = 0.0;
         calculateVbicCurrents(state_V, i_b, i_c, i_e);
         double initialFillVelocity = 0.0;
 
@@ -292,6 +299,9 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             ctx.dt = dt;
             ctx.orderStep = 1;
             if (!netlist.runNewtonRaphson(ctx, options.maxIterations, options.relTol, options.absTol)) {
+                if (dt <= options.minDt) {
+                    throw std::runtime_error("Pulse transient hit minDt floor during TR substep.");
+                }
                 dt = std::max(dt * 0.5, options.minDt);
                 state_V = backupState;
                 mid_V = backupMid;
@@ -312,6 +322,9 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             ctx.dt = dt;
             ctx.orderStep = 2;
             if (!netlist.runNewtonRaphson(ctx, options.maxIterations, options.relTol, options.absTol)) {
+                if (dt <= options.minDt) {
+                    throw std::runtime_error("Pulse transient hit minDt floor during BDF2 step.");
+                }
                 dt = std::max(dt * 0.5, options.minDt);
                 state_V = backupState;
                 mid_V = backupMid;
@@ -325,6 +338,9 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             // LTE Validation Pass
             double error = netlist.estimateLocalTruncationError(dt, gamma, options.relTol, options.absTol);
             if (error > 1.0) {
+                if (dt <= options.minDt) {
+                    throw std::runtime_error("Pulse transient hit minDt floor on LTE truncation check.");
+                }
                 dt = std::max(dt * 0.5, options.minDt);
                 state_V = backupState;
                 mid_V = backupMid;
@@ -333,7 +349,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                     comp.restoreCheckpoint();
                 });
                 continue;
-            }
+            }            
 
             // Step Accepted: Commit history updates
             netlist.inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
@@ -351,9 +367,12 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
             t += dt;
             ctx.time = t;
+            measTimePoints.push_back(t);
+            measStateHistory.push_back(state_V);
             calculateVbicCurrents(state_V, i_b, i_c, i_e);
 
             std::cout << std::left << std::setw(12) << (t * 1e6);
+
             pulseCsv << t;
             for (const auto& pair : monitorPairs) {
                 double vDiff = getSafeVoltage(state_V, pair.first) - getSafeVoltage(state_V, pair.second);
@@ -376,6 +395,21 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
     } catch (const std::exception& e) {
         std::cerr << "\n[FATAL] Pulse Transient Matrix Sweep Loop Aborted: " << e.what() << std::endl;
     }
+
+    if (!netlist.getMeasureDirectives().empty() && measTimePoints.size() >= 2) {
+        auto tranMeas = MeasureEvaluator::evaluateTransientMeasures(netlist, measTimePoints, measStateHistory);
+        if (!tranMeas.empty()) {
+            std::cout << std::string(columnsWidth + 1, '-') << "\n"
+                      << "                        .MEASURE TRAN RESULTS (PULSE)                             \n"
+                      << std::string(columnsWidth + 1, '-') << "\n";
+            for (const auto& r : tranMeas) {
+                std::cout << "  " << r.summary << (r.passed ? (" [" + r.unit + "]") : "") << "\n";
+            }
+            netlist.setMeasureResults(std::move(tranMeas));
+        }
+    }
+
     std::cout << "=" << std::string(columnsWidth, '=') << "\n" << std::endl;
 }
+
 

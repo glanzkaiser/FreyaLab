@@ -213,6 +213,18 @@ void Netlist::buildSparsityPattern() {
         comp->getSparsityPattern(typedPattern, assignedIdx);
     }
 
+    // 3b. Reserve EM S11 -> Y_EM(omega) back-annotation port non-zero slots
+    if (emBackAnnotation.enabled) {
+        MnaIndex idxP = MnaIndex::fromNetNode(emBackAnnotation.portPos);
+        MnaIndex idxN = MnaIndex::fromNetNode(emBackAnnotation.portNeg);
+        if (idxP.isValid()) typedPattern.push_back({idxP, idxP});
+        if (idxN.isValid()) typedPattern.push_back({idxN, idxN});
+        if (idxP.isValid() && idxN.isValid()) {
+            typedPattern.push_back({idxP, idxN});
+            typedPattern.push_back({idxN, idxP});
+        }
+    }
+
     // 4. Unwrap validated MnaIndex pairs into raw 0-based integers at the CsrMatrix boundary
     std::vector<std::pair<int, int>> rawPattern;
     rawPattern.reserve(typedPattern.size());
@@ -249,6 +261,9 @@ void Netlist::inspectComponents(std::function<void(const Component&, MnaIndex ex
 }
 
 bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol, double absTol) {
+    lastNrIterations = 0;
+    lastResidualNorm = 0.0;
+
     std::vector<double> iterV = stateV;       // Seed guess from current system state vector
     std::vector<double> prevIterV = stateV;   // Prior iteration guess tracker for pnjlim references
 
@@ -302,10 +317,16 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
 
         // 5. Apply SPICE voltage stepping limits and check convergence
         bool converged = true;
+        double maxStepResidual = 0.0;
         prevIterV = iterV;
 
         for (int i = 0; i < totalSize; ++i) {
             double rawDelta = solvedV[i] - prevIterV[i];
+            double absDelta = std::abs(rawDelta);
+            if (absDelta > maxStepResidual) {
+                maxStepResidual = absDelta;
+            }
+
             double limitedDelta = rawDelta;
 
             // Damping logic: restrict node steps from swinging by more than 0.5V per turn
@@ -318,10 +339,13 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
 
             double currentAbsTol = (i < numNodes) ? absTol : 1e-3;
             double allowedTolerance = currentAbsTol + relTol * std::max(std::abs(solvedV[i]), std::abs(prevIterV[i]));
-            if (std::abs(rawDelta) > allowedTolerance) {
+            if (absDelta > allowedTolerance) {
                 converged = false;
             }
         }
+
+        lastNrIterations = iter + 1;
+        lastResidualNorm = maxStepResidual;
 
             if (converged) {
             stateV = iterV; // Commit successful convergence globally
@@ -335,7 +359,6 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
     ctx.historicStepV = &historicV;
     return false; // Loop exceeded max iterations without converging
 }
-
 
 
 // mathematically correct and robust 

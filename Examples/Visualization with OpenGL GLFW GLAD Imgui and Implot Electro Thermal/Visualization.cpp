@@ -1,0 +1,3439 @@
+
+#include "freyalab/VisualizationElectroThermal.h"
+#include "freyalab/Netlist.h"
+#include "freyalab/CircuitComponents.h"
+#include "freyalab/ACCircuit.h"
+#include "freyalab/DCCircuit.h"
+#include "freyalab/ElectroThermal.h"
+#include "freyalab/ElectromagneticSimulation.h"
+#include "freyalab/SimulationWorkspace.h"
+#include "freyalab/LayoutGeometry.h"
+#include <freyalab/glad/glad.h>
+#include <GLFW/glfw3.h>
+#include "freyalab/imgui/imgui.h"
+#include "freyalab/imgui/imgui_impl_glfw.h"
+#include "freyalab/imgui/imgui_impl_opengl3.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <array>
+#include <cfloat>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// ============================================================================
+// FREYALAB VISUALIZER CONSTRUCTORS & PARSER STATE
+// ============================================================================
+FreyaLabVisualizer::FreyaLabVisualizer(Netlist* netlistInstance)
+    : netlistPtr(netlistInstance),
+      selectedCompName(""),
+      zoomLevel(1.0f),
+      scrollOffsetX(0.0f),
+      scrollOffsetY(0.0f),
+      stimPulseWidth(10.0f),
+      stimPulsePeriod(20.0f) {}
+
+FreyaLabVisualizer::FreyaLabVisualizer(Netlist& netlistInstance) : FreyaLabVisualizer(&netlistInstance) {}
+
+static bool g_netlistParseSuccess = true;
+static std::string g_parserErrorMessage = "";
+
+static const char* vertexShaderSource = R"(
+    #version 330 core
+    layout (location = 0) in vec2 aPos;
+    layout (location = 1) in vec3 aColor;
+    out vec3 ourColor;
+    uniform mat4 projection;
+    void main() {
+        gl_Position = projection * vec4(aPos, 0.0, 1.0);
+        ourColor = aColor;
+    }
+)";
+
+static const char* fragmentShaderSource = R"(
+    #version 330 core
+    in vec3 ourColor;
+    out vec4 FragColor;
+    void main() {
+        FragColor = vec4(ourColor, 1.0);
+    }
+)";
+
+static GLuint compileShaders() {
+    GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vertexShader, 1, &vertexShaderSource, NULL);
+    glCompileShader(vertexShader);
+    GLuint fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fragmentShader, 1, &fragmentShaderSource, NULL);
+    glCompileShader(fragmentShader);
+    GLuint shaderProgram = glCreateProgram();
+    glAttachShader(shaderProgram, vertexShader);
+    glAttachShader(shaderProgram, fragmentShader);
+    glLinkProgram(shaderProgram);
+    glDeleteShader(vertexShader);
+    glDeleteShader(fragmentShader);
+    return shaderProgram;
+}
+
+static void appendLineGL(std::vector<Vertex2D>& vertices, float x1, float y1, float x2, float y2, float r, float g, float b, float thickness = 2.0f) {
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1e-6f) return;
+    float nx = -dy / len * (thickness * 0.5f);
+    float ny = dx / len * (thickness * 0.5f);
+    vertices.push_back({x1 + nx, y1 + ny, r, g, b});
+    vertices.push_back({x2 + nx, y2 + ny, r, g, b});
+    vertices.push_back({x2 - nx, y2 - ny, r, g, b});
+    vertices.push_back({x1 + nx, y1 + ny, r, g, b});
+    vertices.push_back({x2 - nx, y2 - ny, r, g, b});
+    vertices.push_back({x1 - nx, y1 - ny, r, g, b});
+}
+
+static void appendCircleGL(std::vector<Vertex2D>& vertices, float cx, float cy, float radius, float r, float g, float b, int segments = 12) {
+    for (int i = 0; i < segments; ++i) {
+        float angle1 = (i / (float)segments) * 2.0f * (float)M_PI;
+        float angle2 = ((i + 1) / (float)segments) * 2.0f * (float)M_PI;
+        vertices.push_back({cx, cy, r, g, b});
+        vertices.push_back({cx + radius * std::cos(angle1), cy + radius * std::sin(angle1), r, g, b});
+        vertices.push_back({cx + radius * std::cos(angle2), cy + radius * std::sin(angle2), r, g, b});
+    }
+}
+
+struct PinWorldPos {
+    float x;
+    float y;
+};
+
+static std::vector<PinWorldPos> getComponentWorldPins(const VisualComponent& vc, float blockW = 120.0f, float blockH = 60.0f) {
+    float cx = vc.posX + blockW * 0.5f;
+    float cy = vc.posY + blockH * 0.5f;
+    float rad = vc.rotationAngle * static_cast<float>(M_PI) / 180.0f;
+    float cosA = std::cos(rad);
+    float sinA = std::sin(rad);
+
+    auto toWorld = [&](float lx, float ly) -> PinWorldPos {
+        return { cx + (lx * cosA - ly * sinA), cy + (lx * sinA + ly * cosA) };
+    };
+
+    bool isTwoInputGate = (
+        vc.typeStr == "AND" || vc.typeStr == "NAND" ||
+        vc.typeStr == "OR"  || vc.typeStr == "NOR"  ||
+        vc.typeStr == "XOR" || vc.typeStr == "XNOR"
+    );
+    bool isThreeTerm = (
+        vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
+        vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
+        vc.typeStr == "BJT"
+    );
+
+    if (isTwoInputGate) {
+        // Pin 0: In A (-60, -12), Pin 1: In B (-60, 12), Pin 2: Out Y (60, 0)
+        return { toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f), toWorld(60.0f, 0.0f) };
+    }
+    if (isThreeTerm) {
+        // Pin 0: Drain/Collector (25, -24), Pin 1: Gate/Base (-60, 0), Pin 2: Source/Emitter (25, 24)
+        return { toWorld(25.0f, -24.0f), toWorld(-60.0f, 0.0f), toWorld(25.0f, 24.0f) };
+    }
+    if (vc.typeStr == "TransmissionLine") {
+        // Pin 0: P1+ (-60, -12), Pin 1: P1- (-60, 12), Pin 2: P2+ (60, -12), Pin 3: P2- (60, 12)
+        return {
+            toWorld(-60.0f, -12.0f),
+            toWorld(-60.0f,  12.0f),
+            toWorld( 60.0f, -12.0f),
+            toWorld( 60.0f,  12.0f)
+        };
+    }
+    // Default 2-Terminal & NOT Gate: Pin 0 Left (-60, 0), Pin 1 Right (60, 0)
+    return { toWorld(-60.0f, 0.0f), toWorld(60.0f, 0.0f) };
+}
+
+static void drawVisualSchematicGL(
+    const std::map<std::string, VisualComponent>& visualComponents,
+    float zoomLevel, float scrollOffsetX, float scrollOffsetY,
+    int schematicWidth, int schematicHeight,
+    GLuint globalVAO, GLuint globalVBO)
+{
+    std::vector<Vertex2D> vertices;
+
+    // 1. Background Grid (40.0f spacing matching grid-snap)
+    float gridStep = 40.0f;
+    float worldLeft   = -scrollOffsetX / zoomLevel;
+    float worldRight  = (static_cast<float>(schematicWidth) - scrollOffsetX) / zoomLevel;
+    float worldTop    = -scrollOffsetY / zoomLevel;
+    float worldBottom = (static_cast<float>(schematicHeight) - scrollOffsetY) / zoomLevel;
+
+    float startX = std::floor(worldLeft / gridStep) * gridStep;
+    float startY = std::floor(worldTop / gridStep) * gridStep;
+
+    for (float gx = startX; gx <= worldRight; gx += gridStep) {
+        appendLineGL(vertices, gx, worldTop, gx, worldBottom, 0.17f, 0.17f, 0.21f, 1.0f / zoomLevel);
+    }
+    for (float gy = startY; gy <= worldBottom; gy += gridStep) {
+        appendLineGL(vertices, worldLeft, gy, worldRight, gy, 0.17f, 0.17f, 0.21f, 1.0f / zoomLevel);
+    }
+
+    // 2. Render Distinct Circuit Symbols
+    float blockW = 120.0f;
+    float blockH = 60.0f;
+
+    for (const auto& pair : visualComponents) {
+        const auto& vc = pair.second;
+        float cx = vc.posX + blockW * 0.5f;
+        float cy = vc.posY + blockH * 0.5f;
+
+        float rad = vc.rotationAngle * static_cast<float>(M_PI) / 180.0f;
+        float cosA = std::cos(rad);
+        float sinA = std::sin(rad);
+
+        auto rotPt = [&](float lx, float ly) -> std::pair<float, float> {
+            return { cx + lx * cosA - ly * sinA, cy + lx * sinA + ly * cosA };
+        };
+
+        auto drawLocalLine = [&](float x1, float y1, float x2, float y2, float r, float g, float b, float thick) {
+            auto p1 = rotPt(x1, y1);
+            auto p2 = rotPt(x2, y2);
+            appendLineGL(vertices, p1.first, p1.second, p2.first, p2.second, r, g, b, thick);
+        };
+
+        auto drawLocalCircle = [&](float lx, float ly, float radius, float r, float g, float b, int segs = 16) {
+            auto p = rotPt(lx, ly);
+            appendCircleGL(vertices, p.first, p.second, radius, r, g, b, segs);
+        };
+
+        float thick = vc.isSelected ? 3.0f : 2.2f;
+        float leadR = 0.78f, leadG = 0.80f, leadB = 0.85f;
+
+        float r = vc.isSelected ? 1.0f : 0.30f;
+        float g = vc.isSelected ? 0.85f : 0.75f;
+        float b = vc.isSelected ? 0.20f : 0.95f;
+
+        bool isThreeTerminal = false;
+
+        // A. RESISTOR
+        if (vc.typeStr == "Resistor") {
+            if (!vc.isSelected) { r = 0.95f; g = 0.65f; b = 0.25f; }
+            drawLocalLine(-60.0f, 0.0f, -30.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 30.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+
+            const float zx[] = { -30.0f, -24.0f, -14.0f, -4.0f, 6.0f, 16.0f, 24.0f, 30.0f };
+            const float zy[] = {   0.0f, -12.0f,  12.0f,-12.0f,12.0f,-12.0f, 12.0f,  0.0f };
+            for (int i = 0; i < 7; ++i) {
+                drawLocalLine(zx[i], zy[i], zx[i + 1], zy[i + 1], r, g, b, thick);
+            }
+        }
+        // B. CAPACITOR
+        else if (vc.typeStr == "Capacitor") {
+            if (!vc.isSelected) { r = 0.25f; g = 0.85f; b = 0.95f; }
+            drawLocalLine(-60.0f, 0.0f, -7.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(  7.0f, 0.0f, 60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-7.0f, -18.0f, -7.0f, 18.0f, r, g, b, thick + 0.6f);
+            drawLocalLine( 7.0f, -18.0f,  7.0f, 18.0f, r, g, b, thick + 0.6f);
+        }
+        // C. INDUCTOR
+        else if (vc.typeStr == "Inductor") {
+            if (!vc.isSelected) { r = 0.45f; g = 0.90f; b = 0.55f; }
+            drawLocalLine(-60.0f, 0.0f, -32.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 32.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+
+            int coils = 4;
+            float coilWidth = 64.0f / coils;
+            int arcSegs = 10;
+            for (int c = 0; c < coils; ++c) {
+                float startCoilX = -32.0f + c * coilWidth;
+                float centerCoilX = startCoilX + coilWidth * 0.5f;
+                float radius = coilWidth * 0.5f;
+                for (int s = 0; s < arcSegs; ++s) {
+                    float a1 = static_cast<float>(M_PI) * (1.0f - (float)s / arcSegs);
+                    float a2 = static_cast<float>(M_PI) * (1.0f - (float)(s + 1) / arcSegs);
+                    drawLocalLine(centerCoilX + radius * std::cos(a1), -radius * 1.3f * std::sin(a1),
+                                  centerCoilX + radius * std::cos(a2), -radius * 1.3f * std::sin(a2),
+                                  r, g, b, thick);
+                }
+            }
+        }
+        // D. VOLTAGE SOURCE
+        else if (vc.typeStr == "V_Source") {
+            if (!vc.isSelected) { r = 0.30f; g = 0.95f; b = 0.50f; }
+            drawLocalLine(-60.0f, 0.0f, -22.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 22.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+
+            int segs = 24;
+            float radCircle = 22.0f;
+            for (int s = 0; s < segs; ++s) {
+                float a1 = (s / (float)segs) * 2.0f * (float)M_PI;
+                float a2 = ((s + 1) / (float)segs) * 2.0f * (float)M_PI;
+                drawLocalLine(radCircle * std::cos(a1), radCircle * std::sin(a1),
+                              radCircle * std::cos(a2), radCircle * std::sin(a2), r, g, b, thick);
+            }
+            drawLocalLine(-14.0f,  0.0f, -6.0f, 0.0f, r, g, b, thick);
+            drawLocalLine(-10.0f, -4.0f,-10.0f, 4.0f, r, g, b, thick);
+            drawLocalLine(  6.0f,  0.0f, 14.0f, 0.0f, r, g, b, thick);
+        }
+        // E. DIODE
+        else if (vc.typeStr == "Diode") {
+            if (!vc.isSelected) { r = 0.95f; g = 0.45f; b = 0.55f; }
+            drawLocalLine(-60.0f, 0.0f, -14.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 14.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-14.0f, -14.0f, -14.0f, 14.0f, r, g, b, thick);
+            drawLocalLine(-14.0f, -14.0f,  14.0f,  0.0f, r, g, b, thick);
+            drawLocalLine(-14.0f,  14.0f,  14.0f,  0.0f, r, g, b, thick);
+            drawLocalLine( 14.0f, -14.0f,  14.0f, 14.0f, r, g, b, thick + 0.5f);
+        }
+        // F. PLANAR MOSFET
+        else if (vc.typeStr == "MOSFET") {
+            isThreeTerminal = true;
+            if (!vc.isSelected) { r = 0.85f; g = 0.50f; b = 1.0f; }
+            drawLocalLine(-60.0f,   0.0f, -16.0f,   0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-16.0f, -16.0f, -16.0f,  16.0f, r, g, b, thick);
+            drawLocalLine( -8.0f, -18.0f,  -8.0f,  18.0f, r, g, b, thick);
+            drawLocalLine( -8.0f, -12.0f,  25.0f, -12.0f, r, g, b, thick);
+            drawLocalLine( 25.0f, -12.0f,  25.0f, -24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( -8.0f,  12.0f,  25.0f,  12.0f, r, g, b, thick);
+            drawLocalLine( 25.0f,  12.0f,  25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(  4.0f,   8.0f,  12.0f,  12.0f, r, g, b, 1.8f);
+            drawLocalLine(  4.0f,  16.0f,  12.0f,  12.0f, r, g, b, 1.8f);
+        }
+        // G. FINFET
+        else if (vc.typeStr == "FinFET") {
+            isThreeTerminal = true;
+            if (!vc.isSelected) { r = 0.20f; g = 0.90f; b = 0.85f; }
+            drawLocalLine(-60.0f,   0.0f, -20.0f,   0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-20.0f, -18.0f, -20.0f,  18.0f, r, g, b, thick + 0.5f);
+            drawLocalLine(-12.0f, -16.0f, -12.0f,  16.0f, 1.0f, 0.75f, 0.30f, 2.0f);
+            drawLocalLine( -6.0f, -16.0f,  -6.0f,  16.0f, 1.0f, 0.75f, 0.30f, 2.0f);
+            drawLocalLine(  0.0f, -16.0f,   0.0f,  16.0f, 1.0f, 0.75f, 0.30f, 2.0f);
+            drawLocalLine(-12.0f, -14.0f,  25.0f, -14.0f, r, g, b, thick);
+            drawLocalLine( 25.0f, -14.0f,  25.0f, -24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-12.0f,  14.0f,  25.0f,  14.0f, r, g, b, thick);
+            drawLocalLine( 25.0f,  14.0f,  25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
+        }
+        // H. GAAFET / RIBBONFET
+        else if (vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET") {
+            isThreeTerminal = true;
+            if (!vc.isSelected) { r = 0.95f; g = 0.35f; b = 0.85f; }
+            drawLocalLine(-60.0f, 0.0f, -22.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            int segs = 20;
+            float outerR = 16.0f;
+            for (int s = 0; s < segs; ++s) {
+                float a1 = (s / (float)segs) * 2.0f * (float)M_PI;
+                float a2 = ((s + 1) / (float)segs) * 2.0f * (float)M_PI;
+                drawLocalLine(-6.0f + outerR * std::cos(a1), outerR * std::sin(a1),
+                              -6.0f + outerR * std::cos(a2), outerR * std::sin(a2), r, g, b, thick);
+            }
+            drawLocalLine(-16.0f, -6.0f,  4.0f, -6.0f, 0.30f, 0.95f, 1.0f, 2.2f);
+            drawLocalLine(-16.0f,  0.0f,  4.0f,  0.0f, 0.30f, 0.95f, 1.0f, 2.2f);
+            drawLocalLine(-16.0f,  6.0f,  4.0f,  6.0f, 0.30f, 0.95f, 1.0f, 2.2f);
+            drawLocalLine(  4.0f, -12.0f, 25.0f, -12.0f, r, g, b, thick);
+            drawLocalLine( 25.0f, -12.0f, 25.0f, -24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(  4.0f,  12.0f, 25.0f,  12.0f, r, g, b, thick);
+            drawLocalLine( 25.0f,  12.0f, 25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
+        }
+        // I. BJT
+        else if (vc.typeStr == "BJT") {
+            isThreeTerminal = true;
+            if (!vc.isSelected) { r = 0.95f; g = 0.60f; b = 0.35f; }
+            drawLocalLine(-60.0f,   0.0f, -12.0f,   0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-12.0f, -16.0f, -12.0f,  16.0f, r, g, b, thick + 0.5f);
+            drawLocalLine(-12.0f,  -7.0f,  25.0f, -20.0f, r, g, b, thick);
+            drawLocalLine( 25.0f, -20.0f,  25.0f, -24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-12.0f,   7.0f,  25.0f,  20.0f, r, g, b, thick);
+            drawLocalLine( 25.0f,  20.0f,  25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 12.0f,  19.0f,  20.0f,  18.0f, r, g, b, 2.0f);
+            drawLocalLine( 16.0f,  12.0f,  20.0f,  18.0f, r, g, b, 2.0f);
+        }
+        // I2. IEEE LOGIC GATES
+        else if (vc.typeStr == "NOT" || vc.typeStr == "AND" || vc.typeStr == "NAND" ||
+                 vc.typeStr == "OR"  || vc.typeStr == "NOR" || vc.typeStr == "XOR"  || vc.typeStr == "XNOR") {
+            if (!vc.isSelected) { r = 0.25f; g = 0.90f; b = 0.70f; }
+
+            bool isSingleInput = (vc.typeStr == "NOT");
+            bool hasBubble = (vc.typeStr == "NOT" || vc.typeStr == "NAND" || vc.typeStr == "NOR" || vc.typeStr == "XNOR");
+            bool isXorFamily = (vc.typeStr == "XOR" || vc.typeStr == "XNOR");
+
+            if (isSingleInput) {
+                drawLocalLine(-60.0f, 0.0f, -20.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            } else {
+                float inputStopX = (vc.typeStr == "OR" || vc.typeStr == "NOR") ? -18.0f : (isXorFamily ? -23.0f : -22.0f);
+                drawLocalLine(-60.0f, -12.0f, inputStopX, -12.0f, leadR, leadG, leadB, 2.0f);
+                drawLocalLine(-60.0f,  12.0f, inputStopX,  12.0f, leadR, leadG, leadB, 2.0f);
+            }
+
+            float outStartX = hasBubble ? 28.0f : 20.0f;
+            drawLocalLine(outStartX, 0.0f, 60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+
+            if (vc.typeStr == "NOT") {
+                drawLocalLine(-20.0f, -18.0f, -20.0f, 18.0f, r, g, b, thick);
+                drawLocalLine(-20.0f, -18.0f,  18.0f,  0.0f, r, g, b, thick);
+                drawLocalLine(-20.0f,  18.0f,  18.0f,  0.0f, r, g, b, thick);
+            } else if (vc.typeStr == "AND" || vc.typeStr == "NAND") {
+                drawLocalLine(-22.0f, -20.0f, -22.0f, 20.0f, r, g, b, thick);
+                drawLocalLine(-22.0f, -20.0f,   0.0f, -20.0f, r, g, b, thick);
+                drawLocalLine(-22.0f,  20.0f,   0.0f,  20.0f, r, g, b, thick);
+                int arcSegs = 20;
+                float radius = 20.0f;
+                for (int s = 0; s < arcSegs; ++s) {
+                    float a1 = -0.5f * static_cast<float>(M_PI) + (s / (float)arcSegs) * static_cast<float>(M_PI);
+                    float a2 = -0.5f * static_cast<float>(M_PI) + ((s + 1) / (float)arcSegs) * static_cast<float>(M_PI);
+                    drawLocalLine(radius * std::cos(a1), radius * std::sin(a1),
+                                  radius * std::cos(a2), radius * std::sin(a2), r, g, b, thick);
+                }
+            } else {
+                int curveSegs = 16;
+                for (int s = 0; s < curveSegs; ++s) {
+                    float t1 = -1.0f + 2.0f * (s / (float)curveSegs);
+                    float t2 = -1.0f + 2.0f * ((s + 1) / (float)curveSegs);
+                    float x1 = -22.0f + 6.0f * (1.0f - t1 * t1);
+                    float y1 = 20.0f * t1;
+                    float x2 = -22.0f + 6.0f * (1.0f - t2 * t2);
+                    float y2 = 20.0f * t2;
+                    drawLocalLine(x1, y1, x2, y2, r, g, b, thick);
+                    if (isXorFamily) {
+                        drawLocalLine(x1 - 6.0f, y1, x2 - 6.0f, y2, r, g, b, thick);
+                    }
+                }
+                for (int s = 0; s < curveSegs; ++s) {
+                    float u1 = s / (float)curveSegs;
+                    float u2 = (s + 1) / (float)curveSegs;
+                    float x1 = -22.0f + 42.0f * u1;
+                    float y1 = 20.0f * (1.0f - u1 * u1);
+                    float x2 = -22.0f + 42.0f * u2;
+                    float y2 = 20.0f * (1.0f - u2 * u2);
+                    drawLocalLine(x1, -y1, x2, -y2, r, g, b, thick);
+                    drawLocalLine(x1,  y1, x2,  y2, r, g, b, thick);
+                }
+            }
+
+            if (hasBubble) {
+                int bSegs = 16;
+                float bRad = 4.5f;
+                float bCenterX = 23.5f;
+                for (int s = 0; s < bSegs; ++s) {
+                    float a1 = (s / (float)bSegs) * 2.0f * static_cast<float>(M_PI);
+                    float a2 = ((s + 1) / (float)bSegs) * 2.0f * static_cast<float>(M_PI);
+                    drawLocalLine(bCenterX + bRad * std::cos(a1), bRad * std::sin(a1),
+                                  bCenterX + bRad * std::cos(a2), bRad * std::sin(a2), r, g, b, thick);
+                }
+            }
+            if (isSingleInput) {
+                drawLocalCircle(-60.0f, 0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+                drawLocalCircle( 60.0f, 0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            } else {
+                drawLocalCircle(-60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+                drawLocalCircle(-60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+                drawLocalCircle( 60.0f,   0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            }
+            continue;
+        }
+        // I3. LOSSY TRANSMISSION LINE (Coaxial / Microstrip 4-Port Glyph)
+        else if (vc.typeStr == "TransmissionLine") {
+            if (!vc.isSelected) { r = 0.25f; g = 0.85f; b = 0.95f; } // RF Cyan-Teal
+
+            // Port 1 (Left: P1+ at y=-12, P1- at y=+12) & Port 2 (Right: P2+ at y=-12, P2- at y=+12)
+            drawLocalLine(-60.0f, -12.0f, -32.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-60.0f,  12.0f, -32.0f,  12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 32.0f, -12.0f,  60.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 32.0f,  12.0f,  60.0f,  12.0f, leadR, leadG, leadB, 2.0f);
+
+            // Outer coaxial shield / microstrip top & bottom planes
+            drawLocalLine(-32.0f, -16.0f,  32.0f, -16.0f, r, g, b, thick);
+            drawLocalLine(-32.0f,  16.0f,  32.0f,  16.0f, r, g, b, thick);
+
+            // Center inner signal conductor bar
+            drawLocalLine(-32.0f,   0.0f,  32.0f,   0.0f, 1.0f, 0.78f, 0.25f, 2.2f);
+
+            // Left & Right elliptical coaxial cross-section rings at x = -32 and x = +32
+            int ringSegs = 20;
+            float rx = 6.5f;
+            float ry = 16.0f;
+            for (int s = 0; s < ringSegs; ++s) {
+                float a1 = (s / (float)ringSegs) * 2.0f * static_cast<float>(M_PI);
+                float a2 = ((s + 1) / (float)ringSegs) * 2.0f * static_cast<float>(M_PI);
+                // Left port aperture
+                drawLocalLine(-32.0f + rx * std::cos(a1), ry * std::sin(a1),
+                              -32.0f + rx * std::cos(a2), ry * std::sin(a2), r, g, b, thick);
+                // Right port aperture
+                drawLocalLine( 32.0f + rx * std::cos(a1), ry * std::sin(a1),
+                               32.0f + rx * std::cos(a2), ry * std::sin(a2), r, g, b, thick);
+            }
+
+            // Four terminal pin dots (P1+, P1-, P2+, P2-)
+            drawLocalCircle(-60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle(-60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            continue;
+        }
+        // J. DEFAULT / GENERIC PRIMITIVE BLOCK
+        else {
+            drawLocalLine(-60.0f,   0.0f, -32.0f,   0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 32.0f,   0.0f,  60.0f,   0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-32.0f, -16.0f,  32.0f, -16.0f, r, g, b, thick);
+            drawLocalLine( 32.0f, -16.0f,  32.0f,  16.0f, r, g, b, thick);
+            drawLocalLine( 32.0f,  16.0f, -32.0f,  16.0f, r, g, b, thick);
+            drawLocalLine(-32.0f,  16.0f, -32.0f, -16.0f, r, g, b, thick);
+        }
+
+        // 3. Terminal Pin Dots
+        if (isThreeTerminal) {
+            drawLocalCircle(-60.0f,   0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 25.0f, -24.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 25.0f,  24.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+        } else {
+            drawLocalCircle(-60.0f, 0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f, 0.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+        }
+    }
+    // 3.5. MANHATTAN ORTHOGONAL NET WIRING
+    std::map<std::string, std::vector<PinWorldPos>> netPinsMap;
+
+    for (const auto& pair : visualComponents) {
+        const auto& vc = pair.second;
+        std::vector<PinWorldPos> worldPins = getComponentWorldPins(vc, blockW, blockH);
+
+        for (size_t i = 0; i < vc.connectedNodes.size() && i < worldPins.size(); ++i) {
+            std::string netName = vc.connectedNodes[i];
+            std::string lowerNet = netName;
+            std::transform(lowerNet.begin(), lowerNet.end(), lowerNet.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowerNet == "0" || lowerNet == "gnd" || lowerNet == "ground") continue;
+            netPinsMap[netName].push_back(worldPins[i]);
+        }
+    }
+
+    float wireR = 0.25f, wireG = 0.85f, wireB = 0.45f;
+    float wireThickness = 2.0f;
+
+    for (const auto& netPair : netPinsMap) {
+        const auto& pins = netPair.second;
+        if (pins.size() < 2) continue;
+
+        std::vector<PinWorldPos> sortedPins = pins;
+        std::sort(sortedPins.begin(), sortedPins.end(), [](const PinWorldPos& a, const PinWorldPos& b) {
+            if (std::abs(a.x - b.x) > 1.0f) return a.x < b.x;
+            return a.y < b.y;
+        });
+
+        for (size_t i = 0; i < sortedPins.size() - 1; ++i) {
+            float x1 = sortedPins[i].x, y1 = sortedPins[i].y;
+            float x2 = sortedPins[i + 1].x, y2 = sortedPins[i + 1].y;
+            float midX = (x1 + x2) * 0.5f;
+
+            appendLineGL(vertices, x1, y1, midX, y1, wireR, wireG, wireB, wireThickness);
+            appendLineGL(vertices, midX, y1, midX, y2, wireR, wireG, wireB, wireThickness);
+            appendLineGL(vertices, midX, y2, x2, y2, wireR, wireG, wireB, wireThickness);
+
+            if (sortedPins.size() > 2 && i > 0) {
+                appendCircleGL(vertices, x1, y1, 4.2f, wireR, wireG, wireB, 12);
+            }
+        }
+    }
+
+    if (vertices.empty()) return;
+
+    // 4. Upload to GPU & Render Batch
+    glBindVertexArray(globalVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, globalVBO);
+    glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(Vertex2D), vertices.data(), GL_DYNAMIC_DRAW);
+
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex2D), (void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex2D), (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
+    glBindVertexArray(0);
+}
+
+// ============================================================================
+// REGENERATE SPICE TEXT & BACKEND SYNCHRONIZATION
+// ============================================================================
+void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
+    // 1. Ekstrak dan simpan kembali baris direktif (.PARAM, .MODEL, .TRAN, dll.) dari buffer lama
+    std::vector<std::string> preservedDirectives;
+    if (!rawNetlistBuffer.empty()) {
+        std::istringstream oldStream(rawNetlistBuffer);
+        std::string line;
+        bool inDirectiveContinuation = false;
+
+        while (std::getline(oldStream, line)) {
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+
+            if (line[first] == '.') {
+                preservedDirectives.push_back(line);
+                inDirectiveContinuation = true;
+            } else if (line[first] == '+' && inDirectiveContinuation) {
+                preservedDirectives.push_back(line);
+            } else {
+                inDirectiveContinuation = false;
+            }
+        }
+    }
+
+    // 2. Bangun ulang daftar komponen dari kanvas visual
+    std::stringstream ss;
+    for (const auto& pair : visualComponents) {
+        const auto& vc = pair.second;
+        ss << vc.name;
+        for (const auto& node : vc.connectedNodes) {
+            std::string lowerNode = node;
+            std::transform(lowerNode.begin(), lowerNode.end(), lowerNode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowerNode == "gnd" || lowerNode == "ground" || lowerNode == "0") ss << " 0";
+            else ss << " " << node;
+        }
+        if (vc.name == "V1") {
+            if (activeStimulus == StimulusType::DC_SINGLE) {
+                ss << " DC " << stimDcVolt;
+            } else if (activeStimulus == StimulusType::AC_SINUSOID) {
+                ss << " AC " << stimAcMag << " " << stimAcPhase;
+            } else if (activeStimulus == StimulusType::PULSE_SQUARE) {
+                float edgeTime = std::max(10e-9f, (stimPulseWidth * 1e-6f) * 0.02f);
+                ss << " PULSE(" << stimPulseLow << " " << stimPulseHigh << " 0 "
+                   << edgeTime << " " << edgeTime << " "
+                   << (stimPulseWidth * 1e-6f) << " " << (stimPulsePeriod * 1e-6f) << ")";
+            }
+        } else if (vc.typeStr == "V_Source") {
+            ss << " DC " << vc.scalarValue;
+        } else if (vc.typeStr == "Resistor" || vc.typeStr == "Capacitor" || vc.typeStr == "Inductor") {
+            ss << " " << std::scientific << vc.scalarValue;
+        } else if (vc.typeStr == "Diode") {
+            ss << " DDEFAULT";
+        } else if (vc.typeStr == "MOSFET") {
+            ss << " nmos";
+        } else if (vc.typeStr == "FinFET") {
+            ss << " FINFET VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "RibbonFET") {
+            ss << " NRIBBON VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "GAAFET") {
+            ss << " NGAA VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "BJT") {
+            ss << " npn";
+        } else if (vc.typeStr == "TransmissionLine") {
+            // Preserve characteristic impedance Z0 = sqrt(L/C) when regenerating default parameters
+            ss << " R=10.0 L=250n G=0 C=100p LEN=0.1";
+        } else if (vc.typeStr == "NOT" || vc.typeStr == "AND" || vc.typeStr == "NAND" ||
+                   vc.typeStr == "OR"  || vc.typeStr == "NOR" || vc.typeStr == "XOR"  || vc.typeStr == "XNOR") {
+            ss << " " << vc.typeStr;
+        }
+        ss << "\n";
+    }
+
+    // 3. Gabungkan kembali direktif SPICE di bagian bawah netlist
+    if (!preservedDirectives.empty()) {
+        ss << "\n";
+        for (const auto& dirLine : preservedDirectives) {
+            ss << dirLine << "\n";
+        }
+    }
+
+    rawNetlistBuffer = ss.str();
+}
+
+void FreyaLabVisualizer::synchronizeVisualsFromNetlist(bool reparseFromBuffer) {
+    if (!netlistPtr) return;
+
+    auto populateVisualsFrom = [this](Netlist& sourceNetlist) {
+        std::map<std::string, VisualComponent> retainedLayouts = visualComponents;
+        visualComponents.clear();
+        int indexOffset = 0;
+
+        sourceNetlist.inspectComponents([this, &sourceNetlist, &indexOffset, &retainedLayouts](Component& comp, MnaIndex) {
+            VisualComponent vc;
+            vc.name = comp.getName();
+            vc.scalarValue = comp.getValue();
+
+            if (auto* gateComp = dynamic_cast<BehaviorLogicGateComponent*>(&comp)) {
+                switch (gateComp->getGateType()) {
+                    case GateType::NOT:  vc.typeStr = "NOT";       break;
+                    case GateType::AND:  vc.typeStr = "AND";       break;
+                    case GateType::NAND: vc.typeStr = "NAND";      break;
+                    case GateType::OR:   vc.typeStr = "OR";        break;
+                    case GateType::NOR:  vc.typeStr = "NOR";       break;
+                    case GateType::XOR:  vc.typeStr = "XOR";       break;
+                    case GateType::XNOR: vc.typeStr = "XNOR";      break;
+                    default:             vc.typeStr = "LogicGate"; break;
+                }
+            } else {
+                switch (comp.getType()) {
+                    case ComponentType::RESISTOR:       vc.typeStr = "Resistor";  break;
+                    case ComponentType::VOLTAGE_SOURCE: vc.typeStr = "V_Source";  break;
+                    case ComponentType::CAPACITOR:      vc.typeStr = "Capacitor"; break;
+                    case ComponentType::INDUCTOR:       vc.typeStr = "Inductor";  break;
+                    case ComponentType::DIODE:          vc.typeStr = "Diode";     break;
+                    case ComponentType::MOSFET:         vc.typeStr = "MOSFET";    break;
+                    case ComponentType::FINFET:         vc.typeStr = "FinFET";    break;
+                    case ComponentType::RIBBONFET:      vc.typeStr = "RibbonFET"; break;
+                    case ComponentType::GAA_FET:        vc.typeStr = "GAAFET";    break;
+                    case ComponentType::BJT:            vc.typeStr = "BJT";       break;
+                    case ComponentType::TRANSMISSION_LINE: vc.typeStr = "TransmissionLine"; break;
+                    case ComponentType::DIGITAL_IC:     vc.typeStr = "LogicGate"; break;
+                    default:                            vc.typeStr = "Primitive"; break;
+                }
+            }
+
+            for (const NetNode& node : comp.getNodes()) {
+                if (node.isGround()) {
+                    vc.connectedNodes.push_back("GND");
+                } else {
+                    std::string nodeLabel = sourceNetlist.getNodeName(node);
+                    if (nodeLabel.rfind("Node_", 0) == 0) nodeLabel = nodeLabel.substr(5);
+                    vc.connectedNodes.push_back(nodeLabel);
+                }
+            }
+
+            auto it = retainedLayouts.find(vc.name);
+            if (it != retainedLayouts.end()) {
+                vc.posX = it->second.posX;
+                vc.posY = it->second.posY;
+                vc.rotationAngle = it->second.rotationAngle;
+                vc.isSelected = it->second.isSelected;
+            } else {
+                vc.posX = 80.0f + (indexOffset % 3) * 200.0f;
+                vc.posY = 60.0f + (indexOffset / 3) * 140.0f;
+                vc.rotationAngle = 0.0f;
+                vc.isSelected = false;
+            }
+            visualComponents[vc.name] = vc;
+            indexOffset++;
+        });
+    };
+
+    if (!reparseFromBuffer) {
+        populateVisualsFrom(*netlistPtr);
+        g_netlistParseSuccess = true;
+        g_parserErrorMessage = "";
+        return;
+    }
+
+    if (rawNetlistBuffer.empty() && netlistPtr->getTotalSystemSize() > 0) {
+        netlistPtr->buildSparsityPattern();
+        populateVisualsFrom(*netlistPtr);
+        regenerateNetlistTextFromVisuals();
+        g_netlistParseSuccess = true;
+        g_parserErrorMessage = "";
+        return;
+    }
+
+    std::ofstream tmpFile("tmp_gui_netlist.ckt");
+    if (!tmpFile.is_open()) {
+        g_netlistParseSuccess = false;
+        g_parserErrorMessage = "Failed to open temporary netlist file stream.";
+        return;
+    }
+    tmpFile << rawNetlistBuffer;
+    tmpFile.close();
+
+    try {
+        netlistPtr->clear();
+        parser.parseNetlistFile("tmp_gui_netlist.ckt", *netlistPtr);
+        netlistPtr->buildSparsityPattern();
+        populateVisualsFrom(*netlistPtr);
+
+        g_netlistParseSuccess = true;
+        g_parserErrorMessage = "";
+    } catch (const std::exception& e) {
+        g_netlistParseSuccess = false;
+        g_parserErrorMessage = e.what();
+    }
+
+}
+
+// ============================================================================
+// CORE DC OPERATING POINT SOLVER DISPATCHER (FEEDS ELECTRO-THERMAL COUPLER)
+// ============================================================================
+//Type .STEP PARAM RLOAD 1k 10k 1k or .STEP TEMP 25 125 25 anywhere in the Live SPICE Editor and click Run / Re-Simulate.
+void FreyaLabVisualizer::executeActiveSimulation() {
+    if (!netlistPtr) return;
+
+    // 1. Write current editor text to a temporary SPICE file
+    const std::string tempFile = "freyalab_live_workspace.cir";
+    {
+        std::ofstream out(tempFile);
+        if (!out.is_open()) return;
+        out << rawNetlistBuffer;
+    }
+
+    try {
+        // 2. Probe parse to detect components, directives, and any .STEP command
+        FileParser probeParser;
+        Netlist probeNetlist;
+        probeParser.parseNetlistFile(tempFile, probeNetlist);
+
+        const StepDirective& step = probeNetlist.getStepDirective();
+        if (step.active && step.stepVal > 1e-18) {
+            double dir = (step.stopVal >= step.startVal) ? 1.0 : -1.0;
+            int numSteps = static_cast<int>(
+                std::floor(std::abs(step.stopVal - step.startVal) / step.stepVal + 1e-9)) + 1;
+            numSteps = std::min(numSteps, 50); // Cap at 50 steps to keep UI responsive
+
+            for (int s = 0; s < numSteps; ++s) {
+                double curVal = step.startVal + dir * s * step.stepVal;
+                FileParser stepParser;
+                netlistPtr->clear();
+
+                if (step.isTempSweep) {
+                    netlistPtr->setTemperatureCelsius(curVal);
+                } else {
+                    stepParser.setParameterOverride(step.paramName, curVal);
+                }
+
+                stepParser.parseNetlistFile(tempFile, *netlistPtr);
+                if (step.isTempSweep) {
+                    netlistPtr->setTemperatureCelsius(curVal);
+                }
+
+                netlistPtr->buildSparsityPattern();
+                if (netlistPtr->getTotalSystemSize() > 0) {
+                    DCCircuit dcSolver(*netlistPtr);
+                    dcSolver.solveMna();
+                }
+                netlistPtr->simulate(NetlistSimulationOptions{});
+            }
+        } else {
+            // Standard single-run execution langsung pada *netlistPtr
+            netlistPtr->clear();
+            parser.parseNetlistFile(tempFile, *netlistPtr);
+            netlistPtr->buildSparsityPattern();
+            if (netlistPtr->getTotalSystemSize() > 0) {
+                DCCircuit dcSolver(*netlistPtr);
+                dcSolver.solveMna();
+            }
+            netlistPtr->simulate(NetlistSimulationOptions{});
+        }
+
+        // 3. Synchronize schematic components & node labels with the updated Netlist
+        synchronizeVisualsFromNetlist(false);
+        g_netlistParseSuccess = true;
+        g_parserErrorMessage = "";
+
+    } catch (const std::exception& e) {
+        g_netlistParseSuccess = false;
+        g_parserErrorMessage = e.what();
+        std::cerr << "[FreyaLab GUI Simulation Error]: " << e.what() << std::endl;
+    }
+            
+}
+
+// ============================================================================
+// ELECTRO-THERMAL JET COLORMAP & ISOMETRIC 3D DIE HEAT-MAP RENDERER
+// ============================================================================
+static ImU32 evaluateThermalJetColor(double tNorm, float alpha = 1.0f) {
+    float t = static_cast<float>(std::max(0.0, std::min(1.0, tNorm)));
+    float r = std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f * t - 3.0f)));
+    float g = std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f * t - 2.0f)));
+    float b = std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f * t - 1.0f)));
+    return IM_COL32(static_cast<int>(r * 255.0f),
+                    static_cast<int>(g * 255.0f),
+                    static_cast<int>(b * 255.0f),
+                    static_cast<int>(alpha * 255.0f));
+}
+
+static void renderIsometricThermalDieMap(
+    ImDrawList* drawList,
+    const ImVec2& canvasOrigin,
+    const ImVec2& canvasSize,
+    const std::vector<double>& sliceTempK,
+    int nx, int ny,
+    double minK, double maxK,
+    float yawDeg, float pitchDeg, float heightExaggeration,
+    const std::vector<ThermalHeatSource>& dieBlocks)
+{
+    if (!drawList || sliceTempK.size() < static_cast<size_t>(nx * ny) || nx < 2 || ny < 2) return;
+
+    double spanK = std::max(maxK - minK, 1e-3);
+    float yawRad   = yawDeg * static_cast<float>(M_PI) / 180.0f;
+    float pitchRad = pitchDeg * static_cast<float>(M_PI) / 180.0f;
+    float cosY = std::cos(yawRad), sinY = std::sin(yawRad);
+    float sinP = std::sin(pitchRad), cosP = std::cos(pitchRad);
+
+    float scale = std::min(canvasSize.x * 0.48f, canvasSize.y * 0.58f);
+    ImVec2 center(canvasOrigin.x + canvasSize.x * 0.45f, canvasOrigin.y + canvasSize.y * 0.56f);
+
+    auto project3D = [&](float u, float v, float z) -> ImVec2 {
+        float rx = u * cosY - v * sinY;
+        float ry = u * sinY + v * cosY;
+        float sx = center.x + rx * scale * 1.45f;
+        float sy = center.y + (ry * sinP - z * cosP) * scale;
+        return ImVec2(sx, sy);
+    };
+
+    auto sampleTempNorm = [&](int ix, int iy) -> double {
+        int cx = std::max(0, std::min(ix, nx - 1));
+        int cy = std::max(0, std::min(iy, ny - 1));
+        return (sliceTempK[cy * nx + cx] - minK) / spanK;
+    };
+
+    // 1. Substrate / Package Base Extruded Side Skirts
+    float slabThick = 0.032f;
+    ImVec2 b00 = project3D(-0.5f, -0.5f, 0.0f);
+    ImVec2 b10 = project3D( 0.5f, -0.5f, 0.0f);
+    ImVec2 b11 = project3D( 0.5f,  0.5f, 0.0f);
+    ImVec2 b01 = project3D(-0.5f,  0.5f, 0.0f);
+
+    ImVec2 d00 = project3D(-0.5f, -0.5f, -slabThick);
+    ImVec2 d10 = project3D( 0.5f, -0.5f, -slabThick);
+    ImVec2 d11 = project3D( 0.5f,  0.5f, -slabThick);
+    ImVec2 d01 = project3D(-0.5f,  0.5f, -slabThick);
+
+    drawList->AddQuadFilled(b01, b11, d11, d01, IM_COL32(70, 95, 110, 230));
+    drawList->AddQuadFilled(b10, b11, d11, d10, IM_COL32(50, 75, 90, 230));
+    drawList->AddQuadFilled(b00, b01, d01, d00, IM_COL32(55, 80, 95, 230));
+
+    // 2. Painter's Algorithm Back-to-Front Isometric FVM Surface Mesh
+    struct QuadCell { int ix, iy; float depth; };
+    std::vector<QuadCell> cells;
+    cells.reserve((nx - 1) * (ny - 1));
+    for (int iy = 0; iy < ny - 1; ++iy) {
+        for (int ix = 0; ix < nx - 1; ++ix) {
+            float u = (static_cast<float>(ix) + 0.5f) / (nx - 1) - 0.5f;
+            float v = (static_cast<float>(iy) + 0.5f) / (ny - 1) - 0.5f;
+            cells.push_back({ ix, iy, u * sinY + v * cosY });
+        }
+    }
+    std::sort(cells.begin(), cells.end(), [](const QuadCell& a, const QuadCell& b) {
+        return a.depth < b.depth;
+    });
+
+    for (const auto& cell : cells) {
+        int ix = cell.ix, iy = cell.iy;
+        float u0 = static_cast<float>(ix) / (nx - 1) - 0.5f;
+        float u1 = static_cast<float>(ix + 1) / (nx - 1) - 0.5f;
+        float v0 = static_cast<float>(iy) / (ny - 1) - 0.5f;
+        float v1 = static_cast<float>(iy + 1) / (ny - 1) - 0.5f;
+
+        double t00 = sampleTempNorm(ix, iy);
+        double t10 = sampleTempNorm(ix + 1, iy);
+        double t11 = sampleTempNorm(ix + 1, iy + 1);
+        double t01 = sampleTempNorm(ix, iy + 1);
+        double tAvg = 0.25 * (t00 + t10 + t11 + t01);
+
+        ImVec2 p00 = project3D(u0, v0, static_cast<float>(t00) * heightExaggeration);
+        ImVec2 p10 = project3D(u1, v0, static_cast<float>(t10) * heightExaggeration);
+        ImVec2 p11 = project3D(u1, v1, static_cast<float>(t11) * heightExaggeration);
+        ImVec2 p01 = project3D(u0, v1, static_cast<float>(t01) * heightExaggeration);
+
+        drawList->AddQuadFilled(p00, p10, p11, p01, evaluateThermalJetColor(tAvg, 0.96f));
+        drawList->AddQuad(p00, p10, p11, p01, IM_COL32(20, 25, 35, 45), 0.6f);
+    }
+
+    // 3. Raised 3D Silicon Die / Chiplet Blocks over Active Hotspot Components
+    for (const auto& src : dieBlocks) {
+        if (src.powerWatts <= 1e-9) continue;
+        float cu = static_cast<float>(src.normX) - 0.5f;
+        float cv = static_cast<float>(src.normY) - 0.5f;
+        float halfW = 0.085f, halfH = 0.065f;
+
+        float uA = std::max(-0.48f, cu - halfW);
+        float uB = std::min( 0.48f, cu + halfW);
+        float vA = std::max(-0.48f, cv - halfH);
+        float vB = std::min( 0.48f, cv + halfH);
+
+        int gx = static_cast<int>(src.normX * (nx - 1));
+        int gy = static_cast<int>(src.normY * (ny - 1));
+        double localT = sampleTempNorm(gx, gy);
+        float baseZ = static_cast<float>(localT) * heightExaggeration;
+        float dieH  = 0.036f;
+
+        ImVec2 bot00 = project3D(uA, vA, baseZ);
+        ImVec2 bot10 = project3D(uB, vA, baseZ);
+        ImVec2 bot11 = project3D(uB, vB, baseZ);
+        ImVec2 bot01 = project3D(uA, vB, baseZ);
+
+        ImVec2 top00 = project3D(uA, vA, baseZ + dieH);
+        ImVec2 top10 = project3D(uB, vA, baseZ + dieH);
+        ImVec2 top11 = project3D(uB, vB, baseZ + dieH);
+        ImVec2 top01 = project3D(uA, vB, baseZ + dieH);
+
+        ImU32 topCol  = evaluateThermalJetColor(localT, 0.92f);
+        ImU32 sideCol = evaluateThermalJetColor(localT * 0.85, 0.95f);
+        ImU32 edgeCol = IM_COL32(25, 30, 40, 210);
+
+        drawList->AddQuadFilled(bot01, bot11, top11, top01, sideCol);
+        drawList->AddQuadFilled(bot10, bot11, top11, top10, sideCol);
+        drawList->AddQuadFilled(top00, top10, top11, top01, topCol);
+
+        drawList->AddQuad(top00, top10, top11, top01, edgeCol, 1.4f);
+        drawList->AddLine(bot01, top01, edgeCol, 1.2f);
+        drawList->AddLine(bot11, top11, edgeCol, 1.2f);
+        drawList->AddLine(bot10, top10, edgeCol, 1.2f);
+
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "%s (%.1f mW)", src.componentName.c_str(), src.powerWatts * 1e3);
+        drawList->AddText(ImVec2(top00.x, top00.y - 15.0f), IM_COL32(255, 255, 255, 235), tag);
+    }
+
+    // 4. Vertical Temperature (K) Jet Colorbar Legend
+    float barX = canvasOrigin.x + 18.0f;
+    float barY = canvasOrigin.y + canvasSize.y - 155.0f;
+    float barW = 16.0f;
+    float barH = 120.0f;
+    int numBands = 32;
+
+    drawList->AddText(ImVec2(barX - 4.0f, barY - 22.0f), IM_COL32(240, 245, 255, 255), "Temperature (K)");
+
+    for (int i = 0; i < numBands; ++i) {
+        double tTop = 1.0 - static_cast<double>(i) / numBands;
+        double tBot = 1.0 - static_cast<double>(i + 1) / numBands;
+        float y0 = barY + (barH * i) / numBands;
+        float y1 = barY + (barH * (i + 1)) / numBands;
+        drawList->AddRectFilled(ImVec2(barX, y0), ImVec2(barX + barW, y1),
+                                evaluateThermalJetColor(0.5 * (tTop + tBot), 1.0f));
+    }
+    drawList->AddRect(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH), IM_COL32(220, 225, 235, 220), 0.0f, 0, 1.0f);
+
+    for (int tick = 0; tick <= 4; ++tick) {
+        double frac = 1.0 - (0.25 * tick);
+        double tempVal = minK + frac * (maxK - minK);
+        float ty = barY + (barH * tick) / 4.0f - 6.0f;
+        char label[32];
+        std::snprintf(label, sizeof(label), "%.2e", tempVal);
+        drawList->AddText(ImVec2(barX + barW + 7.0f, ty), IM_COL32(230, 235, 245, 255), label);
+    }
+}
+
+// ============================================================================
+// 3D FULL-WAVE EM & FAR-FIELD LOBE RENDERER
+// ============================================================================
+static void renderHfss3dRadiationAndFieldMap(
+    ImDrawList* drawList,
+    const ImVec2& canvasOrigin,
+    const ImVec2& canvasSize,
+    const EmSimulationResult& emRes,
+    const EmSimulationConfig& emCfg,
+    float yawDeg, float pitchDeg,
+    bool showFarFieldLobes,
+    bool showSurfaceEField,
+    bool animateWave = false,
+    float wavePhaseRad = 0.0f)
+{
+    if (!drawList || emRes.surfaceEFieldVm.empty()) return;
+
+    int nx = emCfg.nx;
+    int ny = emCfg.ny;
+    double maxE = std::max(emRes.maxEFieldVm, 1e-6);
+
+    float yawRad   = yawDeg * static_cast<float>(M_PI) / 180.0f;
+    float pitchRad = pitchDeg * static_cast<float>(M_PI) / 180.0f;
+    float cosY = std::cos(yawRad), sinY = std::sin(yawRad);
+    float sinP = std::sin(pitchRad), cosP = std::cos(pitchRad);
+
+    float scale = std::min(canvasSize.x * 0.44f, canvasSize.y * 0.56f);
+    ImVec2 center(canvasOrigin.x + canvasSize.x * 0.48f, canvasOrigin.y + canvasSize.y * 0.62f);
+
+    auto project3D = [&](float u, float v, float z) -> ImVec2 {
+        float rx = u * cosY - v * sinY;
+        float ry = u * sinY + v * cosY;
+        float sx = center.x + rx * scale * 1.40f;
+        float sy = center.y + (ry * sinP - z * cosP) * scale;
+        return ImVec2(sx, sy);
+    };
+
+    // 1. Dielectric Substrate Slab Base
+    float subThick = 0.045f;
+    ImVec2 b00 = project3D(-0.55f, -0.45f, 0.0f);
+    ImVec2 b10 = project3D( 0.55f, -0.45f, 0.0f);
+    ImVec2 b11 = project3D( 0.55f,  0.45f, 0.0f);
+    ImVec2 b01 = project3D(-0.55f,  0.45f, 0.0f);
+
+    ImVec2 d00 = project3D(-0.55f, -0.45f, -subThick);
+    ImVec2 d10 = project3D( 0.55f, -0.45f, -subThick);
+    ImVec2 d11 = project3D( 0.55f,  0.45f, -subThick);
+    ImVec2 d01 = project3D(-0.55f,  0.45f, -subThick);
+
+    drawList->AddQuadFilled(b00, b10, b11, b01, IM_COL32(130, 148, 165, 210));
+    drawList->AddQuadFilled(b01, b11, d11, d01, IM_COL32(95, 112, 128, 235));
+    drawList->AddQuadFilled(b10, b11, d11, d10, IM_COL32(75, 92, 108, 235));
+
+    // 2. Surface Electric Field |E| (V/m) Heatmap & Copper Trace Overlay
+    if (showSurfaceEField) {
+        for (int iy = 0; iy < ny - 1; ++iy) {
+            float v0 = (static_cast<float>(iy) / (ny - 1) - 0.5f) * 0.90f;
+            float v1 = (static_cast<float>(iy + 1) / (ny - 1) - 0.5f) * 0.90f;
+            for (int ix = 0; ix < nx - 1; ++ix) {
+                float u0 = (static_cast<float>(ix) / (nx - 1) - 0.5f) * 1.10f;
+                float u1 = (static_cast<float>(ix + 1) / (nx - 1) - 0.5f) * 1.10f;
+
+                int idx = iy * nx + ix;
+                double eNorm = emRes.surfaceEFieldVm[idx] / maxE;
+                bool isCopper = (emRes.conductorMask[idx] > 0.5);
+
+                if (animateWave) {
+                    double uFrac = static_cast<double>(ix) / std::max(1, nx - 1);
+                    double vFrac = static_cast<double>(iy) / std::max(1, ny - 1);
+                    double kWave = (0.45 + 0.08 * emCfg.frequencyGHz) * 2.0 * M_PI;
+                    double phaseRipple = 0.5 + 0.5 * std::cos(static_cast<double>(wavePhaseRad) - kWave * (uFrac + 0.25 * vFrac));
+                    eNorm *= (0.18 + 0.82 * phaseRipple);
+                }
+
+                ImVec2 p00 = project3D(u0, v0, isCopper ? 0.008f : 0.002f);
+                ImVec2 p10 = project3D(u1, v0, isCopper ? 0.008f : 0.002f);
+                ImVec2 p11 = project3D(u1, v1, isCopper ? 0.008f : 0.002f);
+                ImVec2 p01 = project3D(u0, v1, isCopper ? 0.008f : 0.002f);
+
+                ImU32 col = evaluateThermalJetColor(eNorm, isCopper ? 0.92f : 0.65f);
+                drawList->AddQuadFilled(p00, p10, p11, p01, col);
+                if (isCopper) {
+                    drawList->AddQuad(p00, p10, p11, p01, IM_COL32(180, 145, 45, 130), 0.7f);
+                }
+            }
+        }
+    }
+
+    // 3. Spherical Coordinate Rings (Phi & Theta) + X/Y/Z Axes
+    int ringSegs = 64;
+    float ringR = 0.56f;
+    for (int s = 0; s < ringSegs; ++s) {
+        float a1 = (s / (float)ringSegs) * 2.0f * (float)M_PI;
+        float a2 = ((s + 1) / (float)ringSegs) * 2.0f * (float)M_PI;
+        // Azimuth Phi ring (Blue)
+        drawList->AddLine(project3D(ringR * std::cos(a1), ringR * std::sin(a1), 0.02f),
+                          project3D(ringR * std::cos(a2), ringR * std::sin(a2), 0.02f),
+                          IM_COL32(45, 95, 235, 210), 1.6f);
+        // Elevation Theta ring XZ (Red)
+        drawList->AddLine(project3D(ringR * std::cos(a1), 0.0f, ringR * std::sin(a1)),
+                          project3D(ringR * std::cos(a2), 0.0f, ringR * std::sin(a2)),
+                          IM_COL32(225, 55, 55, 200), 1.5f);
+        // Elevation Theta ring YZ (Green)
+        drawList->AddLine(project3D(0.0f, ringR * std::cos(a1), ringR * std::sin(a1)),
+                          project3D(0.0f, ringR * std::cos(a2), ringR * std::sin(a2)),
+                          IM_COL32(45, 200, 75, 200), 1.5f);
+    }
+
+    ImVec2 orig = project3D(0.0f, 0.0f, 0.0f);
+    ImVec2 axX  = project3D(0.68f, 0.0f, 0.0f);
+    ImVec2 axY  = project3D(0.0f, 0.68f, 0.0f);
+    ImVec2 axZ  = project3D(0.0f, 0.0f, 0.68f);
+    drawList->AddLine(orig, axX, IM_COL32(235, 65, 65, 245), 2.0f);
+    drawList->AddLine(orig, axY, IM_COL32(65, 215, 85, 245), 2.0f);
+    drawList->AddLine(orig, axZ, IM_COL32(65, 125, 245, 245), 2.0f);
+    drawList->AddText(ImVec2(axX.x + 4.0f, axX.y - 6.0f), IM_COL32(255, 255, 255, 240), "X");
+    drawList->AddText(ImVec2(axY.x + 4.0f, axY.y - 6.0f), IM_COL32(255, 255, 255, 240), "Y");
+    drawList->AddText(ImVec2(axZ.x + 4.0f, axZ.y - 8.0f), IM_COL32(255, 255, 255, 240), "Z (Theta)");
+
+    // 4. 3D Far-Field Radiation Lobe Surface (Painter's Algorithm Back-to-Front)
+    if (showFarFieldLobes && !emRes.farFieldGrid.empty()) {
+        int nT = emRes.nTheta;
+        int nP = emRes.nPhi;
+        float maxLobeR = 0.58f;
+
+        auto lobePt = [&](int it, int ip) -> std::pair<ImVec2, double> {
+            int pWrapped = ip % nP;
+            const auto& s = emRes.farFieldGrid[it * nP + pWrapped];
+            double normGain = std::pow(s.gainLinear, 0.38);
+            double wavePulse = animateWave
+                ? (0.91 + 0.09 * std::cos(static_cast<double>(wavePhaseRad) - 4.0 * normGain))
+                : 1.0;
+            float r = static_cast<float>(normGain * wavePulse) * maxLobeR;
+            float tRad = static_cast<float>(s.thetaDeg * M_PI / 180.0);
+            float pRad = static_cast<float>(s.phiDeg * M_PI / 180.0);
+            float u = r * std::sin(tRad) * std::cos(pRad);
+            float v = r * std::sin(tRad) * std::sin(pRad);
+            float z = r * std::cos(tRad);
+            return { project3D(u, v, z), normGain };
+        };
+
+        struct LobeQuad { int it, ip; float depth; };
+        std::vector<LobeQuad> quads;
+        quads.reserve((nT - 1) * nP);
+        for (int it = 0; it < nT - 1; ++it) {
+            float tMid = static_cast<float>(emRes.farFieldGrid[it * nP].thetaDeg * M_PI / 180.0);
+            for (int ip = 0; ip < nP; ++ip) {
+                float pMid = static_cast<float>(emRes.farFieldGrid[it * nP + ip].phiDeg * M_PI / 180.0);
+                float u = std::sin(tMid) * std::cos(pMid);
+                float v = std::sin(tMid) * std::sin(pMid);
+                quads.push_back({ it, ip, u * sinY + v * cosY });
+            }
+        }
+        std::sort(quads.begin(), quads.end(), [](const LobeQuad& a, const LobeQuad& b) {
+            return a.depth < b.depth;
+        });
+
+        for (const auto& q : quads) {
+            auto p00 = lobePt(q.it, q.ip);
+            auto p10 = lobePt(q.it + 1, q.ip);
+            auto p11 = lobePt(q.it + 1, q.ip + 1);
+            auto p01 = lobePt(q.it, q.ip + 1);
+            double avgGain = 0.25 * (p00.second + p10.second + p11.second + p01.second);
+
+            ImU32 fill = evaluateThermalJetColor(avgGain, 0.78f);
+            drawList->AddQuadFilled(p00.first, p10.first, p11.first, p01.first, fill);
+            drawList->AddQuad(p00.first, p10.first, p11.first, p01.first, IM_COL32(25, 35, 45, 55), 0.5f);
+        }
+    }
+
+    // 5. HFSS/CST Telemetry Readout Box (Bottom-Left)
+    float boxX = canvasOrigin.x + 12.0f;
+    float boxY = canvasOrigin.y + canvasSize.y - 128.0f;
+    drawList->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + 240.0f, boxY + 118.0f), IM_COL32(22, 26, 34, 225), 4.0f);
+    drawList->AddRect(ImVec2(boxX, boxY), ImVec2(boxX + 240.0f, boxY + 118.0f), IM_COL32(90, 105, 125, 220), 4.0f);
+
+    char infoBuf[256];
+    std::snprintf(infoBuf, sizeof(infoBuf),
+                  "Solver:     Full-Wave FEM/KLU\n"
+                  "Frequency:  %.2f GHz\n"
+                  "Return S11: %.2f dB\n"
+                  "Max |E|:    %.2e V/m\n"
+                  "Rlzd. Gain: %.2f dBi\n"
+                  "Cu Loss:    %.2f dB",
+                  emCfg.frequencyGHz, emRes.s11Db, emRes.maxEFieldVm,
+                  emRes.realizedGainDb, emRes.thermalOhmicLossDb);
+    drawList->AddText(ImVec2(boxX + 8.0f, boxY + 7.0f), IM_COL32(235, 242, 252, 255), infoBuf);
+
+    // 6. Vertical Jet Colorbar Legend (Right Edge)
+    float barX = canvasOrigin.x + canvasSize.x - 88.0f;
+    float barY = canvasOrigin.y + 28.0f;
+    float barW = 14.0f;
+    float barH = std::max(90.0f, canvasSize.y - 60.0f);
+    int bands = 32;
+
+    drawList->AddText(ImVec2(barX - 10.0f, barY - 20.0f), IM_COL32(240, 245, 255, 255),
+                      showFarFieldLobes ? "Gain (dBi)" : "|E| (V/m)");
+
+    for (int i = 0; i < bands; ++i) {
+        double tTop = 1.0 - static_cast<double>(i) / bands;
+        double tBot = 1.0 - static_cast<double>(i + 1) / bands;
+        float y0 = barY + (barH * i) / bands;
+        float y1 = barY + (barH * (i + 1)) / bands;
+        drawList->AddRectFilled(ImVec2(barX, y0), ImVec2(barX + barW, y1),
+                                evaluateThermalJetColor(0.5 * (tTop + tBot), 1.0f));
+    }
+    drawList->AddRect(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH), IM_COL32(220, 225, 235, 220));
+
+    double scaleMax = showFarFieldLobes ? emRes.realizedGainDb : emRes.maxEFieldVm;
+    double scaleMin = showFarFieldLobes ? (emRes.realizedGainDb - 40.0) : 0.0;
+    for (int tick = 0; tick <= 4; ++tick) {
+        double frac = 1.0 - (0.25 * tick);
+        double val = scaleMin + frac * (scaleMax - scaleMin);
+        float ty = barY + (barH * tick) / 4.0f - 6.0f;
+        char lbl[32];
+        if (showFarFieldLobes) std::snprintf(lbl, sizeof(lbl), "%.1f", val);
+        else std::snprintf(lbl, sizeof(lbl), "%.2e", val);
+        drawList->AddText(ImVec2(barX + barW + 6.0f, ty), IM_COL32(230, 235, 245, 255), lbl);
+    }
+}
+
+// ============================================================================
+// INLINE S11 -> AC COUPLED BODE MAGNITUDE PREVIEW (IMDRAWLIST)
+// ============================================================================
+static void renderInlineAcBodePreview(
+    ImDrawList* drawList,
+    const ImVec2& origin,
+    const ImVec2& size,
+    const std::vector<float>& freqGhz,
+    const std::vector<float>& magDb,
+    float activeMarkerFreqGhz)
+{
+    if (!drawList || size.x < 60.0f || size.y < 60.0f) return;
+
+    drawList->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(22, 26, 34, 245), 4.0f);
+    drawList->AddRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(75, 90, 115, 220), 4.0f);
+
+    drawList->AddText(ImVec2(origin.x + 10.0f, origin.y + 6.0f),
+                      IM_COL32(120, 220, 255, 255),
+                      "Closed-Loop S11 -> AC Port Bode |V_port| (dB vs GHz)");
+
+    if (freqGhz.size() < 2 || magDb.size() != freqGhz.size()) {
+        drawList->AddText(ImVec2(origin.x + 14.0f, origin.y + size.y * 0.5f),
+                          IM_COL32(180, 185, 195, 220),
+                          "Waiting for S11 -> AC sweep...");
+        return;
+    }
+
+    float padL = 44.0f, padR = 14.0f, padT = 26.0f, padB = 24.0f;
+    ImVec2 plotMin(origin.x + padL, origin.y + padT);
+    ImVec2 plotMax(origin.x + size.x - padR, origin.y + size.y - padB);
+    float plotW = std::max(10.0f, plotMax.x - plotMin.x);
+    float plotH = std::max(10.0f, plotMax.y - plotMin.y);
+
+    float minDb = *std::min_element(magDb.begin(), magDb.end());
+    float maxDb = *std::max_element(magDb.begin(), magDb.end());
+    if (maxDb - minDb < 6.0f) {
+        float mid = 0.5f * (minDb + maxDb);
+        minDb = mid - 3.0f;
+        maxDb = mid + 3.0f;
+    } else {
+        float margin = 0.1f * (maxDb - minDb);
+        minDb -= margin;
+        maxDb += margin;
+    }
+
+    float logFMin = std::log10(std::max(0.01f, freqGhz.front()));
+    float logFMax = std::log10(std::max(freqGhz.front() + 0.01f, freqGhz.back()));
+    float logFSpan = std::max(1e-4f, logFMax - logFMin);
+
+    auto toScreen = [&](float fGHz, float db) -> ImVec2 {
+        float u = (std::log10(std::max(0.01f, fGHz)) - logFMin) / logFSpan;
+        float v = (db - minDb) / (maxDb - minDb);
+        return ImVec2(plotMin.x + u * plotW, plotMax.y - v * plotH);
+    };
+
+    // Horizontal dB Gridlines & Labels
+    for (int g = 0; g <= 4; ++g) {
+        float frac = g / 4.0f;
+        float y = plotMax.y - frac * plotH;
+        float dbVal = minDb + frac * (maxDb - minDb);
+        drawList->AddLine(ImVec2(plotMin.x, y), ImVec2(plotMax.x, y), IM_COL32(60, 70, 88, 130), 1.0f);
+        char dbLbl[32];
+        std::snprintf(dbLbl, sizeof(dbLbl), "%.1f", dbVal);
+        drawList->AddText(ImVec2(origin.x + 6.0f, y - 6.0f), IM_COL32(180, 190, 205, 230), dbLbl);
+    }
+
+    // Vertical Decade Gridlines (1 GHz, 10 GHz, 100 GHz)
+    const float decades[] = { 1.0f, 10.0f, 100.0f };
+    for (float dFreq : decades) {
+        if (dFreq >= freqGhz.front() * 0.99f && dFreq <= freqGhz.back() * 1.01f) {
+            float x = toScreen(dFreq, minDb).x;
+            drawList->AddLine(ImVec2(x, plotMin.y), ImVec2(x, plotMax.y), IM_COL32(60, 70, 88, 130), 1.0f);
+            char fLbl[32];
+            std::snprintf(fLbl, sizeof(fLbl), "%.0fG", dFreq);
+            drawList->AddText(ImVec2(x - 10.0f, plotMax.y + 5.0f), IM_COL32(180, 190, 205, 230), fLbl);
+        }
+    }
+
+    // Plot Bode Magnitude Polyline
+    for (size_t i = 0; i + 1 < freqGhz.size(); ++i) {
+        ImVec2 p1 = toScreen(freqGhz[i], magDb[i]);
+        ImVec2 p2 = toScreen(freqGhz[i + 1], magDb[i + 1]);
+        drawList->AddLine(p1, p2, IM_COL32(55, 235, 165, 255), 2.2f);
+    }
+
+    // Active EM Frequency Marker Line
+    if (activeMarkerFreqGhz >= freqGhz.front() && activeMarkerFreqGhz <= freqGhz.back()) {
+        float mx = toScreen(activeMarkerFreqGhz, minDb).x;
+        drawList->AddLine(ImVec2(mx, plotMin.y), ImVec2(mx, plotMax.y), IM_COL32(255, 195, 65, 210), 1.4f);
+    }
+
+    // Interactive Mouse Hover Crosshair & Value Tooltip
+    ImVec2 mouse = ImGui::GetMousePos();
+    if (mouse.x >= plotMin.x && mouse.x <= plotMax.x && mouse.y >= plotMin.y && mouse.y <= plotMax.y) {
+        float uMouse = (mouse.x - plotMin.x) / plotW;
+        float hoverF = std::pow(10.0f, logFMin + uMouse * logFSpan);
+        size_t bestIdx = 0;
+        float bestDist = 1e30f;
+        for (size_t i = 0; i < freqGhz.size(); ++i) {
+            float d = std::abs(freqGhz[i] - hoverF);
+            if (d < bestDist) { bestDist = d; bestIdx = i; }
+        }
+        ImVec2 snapPt = toScreen(freqGhz[bestIdx], magDb[bestIdx]);
+        drawList->AddCircleFilled(snapPt, 4.0f, IM_COL32(255, 220, 80, 255));
+        char tip[64];
+        std::snprintf(tip, sizeof(tip), "%.2f GHz : %.2f dB", freqGhz[bestIdx], magDb[bestIdx]);
+        drawList->AddText(ImVec2(plotMin.x + 6.0f, plotMin.y + 4.0f), IM_COL32(255, 235, 130, 255), tip);
+    }
+}
+
+// ============================================================================
+// 3D ISOMETRIC CFD CONJUGATE HEAT TRANSFER & STREAMLINE RENDERER (TAB 3)
+// ============================================================================
+static void renderCfdConjugateCoolingMap(
+    ImDrawList* drawList,
+    const ImVec2& canvasOrigin,
+    const ImVec2& canvasSize,
+    const CfdSimulationResult& cfdRes,
+    const CfdCoolingConfig& cfdCfg,
+    const std::vector<ThermalHeatSource>& heatSources,
+    float yawDeg, float pitchDeg,
+    bool showStreamlines)
+{
+    if (!drawList || cfdRes.cooledDieTempK.empty()) return;
+
+    int nx = cfdCfg.nx;
+    int ny = cfdCfg.ny;
+    double minK = cfdCfg.inletTempK;
+    double maxK = std::max(cfdRes.peakDieTempCooledK, minK + 0.5);
+    double spanK = maxK - minK;
+
+    float yawRad   = yawDeg * static_cast<float>(M_PI) / 180.0f;
+    float pitchRad = pitchDeg * static_cast<float>(M_PI) / 180.0f;
+    float cosY = std::cos(yawRad), sinY = std::sin(yawRad);
+    float sinP = std::sin(pitchRad), cosP = std::cos(pitchRad);
+
+    float scale = std::min(canvasSize.x * 0.45f, canvasSize.y * 0.56f);
+    ImVec2 center(canvasOrigin.x + canvasSize.x * 0.48f, canvasOrigin.y + canvasSize.y * 0.60f);
+
+    auto project3D = [&](float u, float v, float z) -> ImVec2 {
+        float rx = u * cosY - v * sinY;
+        float ry = u * sinY + v * cosY;
+        float sx = center.x + rx * scale * 1.42f;
+        float sy = center.y + (ry * sinP - z * cosP) * scale;
+        return ImVec2(sx, sy);
+    };
+
+    // 1. Package Substrate Base Skirts
+    float subThick = 0.036f;
+    ImVec2 b00 = project3D(-0.5f, -0.5f, 0.0f);
+    ImVec2 b10 = project3D( 0.5f, -0.5f, 0.0f);
+    ImVec2 b11 = project3D( 0.5f,  0.5f, 0.0f);
+    ImVec2 b01 = project3D(-0.5f,  0.5f, 0.0f);
+
+    ImVec2 d00 = project3D(-0.5f, -0.5f, -subThick);
+    ImVec2 d10 = project3D( 0.5f, -0.5f, -subThick);
+    ImVec2 d11 = project3D( 0.5f,  0.5f, -subThick);
+    ImVec2 d01 = project3D(-0.5f,  0.5f, -subThick);
+
+    drawList->AddQuadFilled(b01, b11, d11, d01, IM_COL32(60, 82, 102, 235));
+    drawList->AddQuadFilled(b10, b11, d11, d10, IM_COL32(45, 65, 85, 235));
+    drawList->AddQuadFilled(b00, b01, d01, d00, IM_COL32(50, 70, 90, 235));
+
+    // 2. Cooled Silicon Die Conjugate Interface Surface T_die,CHT(u,v)
+    for (int iy = 0; iy < ny - 1; ++iy) {
+        float v0 = static_cast<float>(iy) / (ny - 1) - 0.5f;
+        float v1 = static_cast<float>(iy + 1) / (ny - 1) - 0.5f;
+        for (int ix = 0; ix < nx - 1; ++ix) {
+            float u0 = static_cast<float>(ix) / (nx - 1) - 0.5f;
+            float u1 = static_cast<float>(ix + 1) / (nx - 1) - 0.5f;
+
+            double t00 = (cfdRes.cooledDieTempK[iy * nx + ix] - minK) / spanK;
+            double t10 = (cfdRes.cooledDieTempK[iy * nx + (ix + 1)] - minK) / spanK;
+            double t11 = (cfdRes.cooledDieTempK[(iy + 1) * nx + (ix + 1)] - minK) / spanK;
+            double t01 = (cfdRes.cooledDieTempK[(iy + 1) * nx + ix] - minK) / spanK;
+            double tAvg = 0.25 * (t00 + t10 + t11 + t01);
+
+            ImVec2 p00 = project3D(u0, v0, static_cast<float>(t00) * 0.045f);
+            ImVec2 p10 = project3D(u1, v0, static_cast<float>(t10) * 0.045f);
+            ImVec2 p11 = project3D(u1, v1, static_cast<float>(t11) * 0.045f);
+            ImVec2 p01 = project3D(u0, v1, static_cast<float>(t01) * 0.045f);
+
+            drawList->AddQuadFilled(p00, p10, p11, p01, evaluateThermalJetColor(tAvg, 0.94f));
+            drawList->AddQuad(p00, p10, p11, p01, IM_COL32(20, 28, 38, 40), 0.5f);
+        }
+    }
+
+    // 3. Raised Chiplet Blocks on the Cooled Die
+    for (const auto& src : heatSources) {
+        if (src.powerWatts <= 1e-9) continue;
+        float cu = static_cast<float>(src.normX) - 0.5f;
+        float cv = static_cast<float>(src.normY) - 0.5f;
+        float hw = 0.075f, hh = 0.055f;
+
+        ImVec2 c00 = project3D(cu - hw, cv - hh, 0.015f);
+        ImVec2 c10 = project3D(cu + hw, cv - hh, 0.015f);
+        ImVec2 c11 = project3D(cu + hw, cv + hh, 0.015f);
+        ImVec2 c01 = project3D(cu - hw, cv + hh, 0.015f);
+
+        ImVec2 t00 = project3D(cu - hw, cv - hh, 0.048f);
+        ImVec2 t10 = project3D(cu + hw, cv - hh, 0.048f);
+        ImVec2 t11 = project3D(cu + hw, cv + hh, 0.048f);
+        ImVec2 t01 = project3D(cu - hw, cv + hh, 0.048f);
+
+        drawList->AddQuadFilled(c01, c11, t11, t01, IM_COL32(140, 160, 180, 180));
+        drawList->AddQuadFilled(t00, t10, t11, t01, IM_COL32(185, 205, 225, 190));
+        drawList->AddQuad(t00, t10, t11, t01, IM_COL32(30, 40, 55, 220), 1.2f);
+    }
+
+    // 4. Translucent Top Fluid Channel Enclosure Wireframe + Inlet/Outlet Arrows
+    float chHeight = 0.14f;
+    ImVec2 f00 = project3D(-0.5f, -0.5f, chHeight);
+    ImVec2 f10 = project3D( 0.5f, -0.5f, chHeight);
+    ImVec2 f11 = project3D( 0.5f,  0.5f, chHeight);
+    ImVec2 f01 = project3D(-0.5f,  0.5f, chHeight);
+
+    ImU32 ductCol = IM_COL32(110, 190, 255, 110);
+    drawList->AddQuad(f00, f10, f11, f01, ductCol, 1.1f);
+    drawList->AddLine(b00, f00, ductCol, 1.0f);
+    drawList->AddLine(b10, f10, ductCol, 1.0f);
+    drawList->AddLine(b11, f11, ductCol, 1.0f);
+    drawList->AddLine(b01, f01, ductCol, 1.0f);
+
+    ImVec2 inLbl = project3D(-0.56f, 0.0f, 0.08f);
+    ImVec2 outLbl = project3D(0.54f, 0.0f, 0.08f);
+    drawList->AddText(ImVec2(inLbl.x - 42.0f, inLbl.y - 6.0f), IM_COL32(90, 210, 255, 245), "INLET ->");
+    drawList->AddText(ImVec2(outLbl.x + 6.0f, outLbl.y - 6.0f), IM_COL32(255, 145, 90, 245), "-> OUTLET");
+
+    // 5. Elevated 3D Lagrangian Coolant Streamlines Colored by Fluid Temperature
+    if (showStreamlines) {
+        double maxFluidSpan = std::max(cfdRes.maxFluidTempK - minK, 0.25);
+        for (const auto& line : cfdRes.streamlines) {
+            if (line.size() < 2) continue;
+            for (size_t i = 0; i + 1 < line.size(); ++i) {
+                float uA = static_cast<float>(line[i].u) - 0.5f;
+                float vA = static_cast<float>(line[i].v) - 0.5f;
+                float uB = static_cast<float>(line[i + 1].u) - 0.5f;
+                float vB = static_cast<float>(line[i + 1].v) - 0.5f;
+
+                double tNorm = (line[i].tempK - minK) / maxFluidSpan;
+                float zStream = 0.075f + static_cast<float>(tNorm) * 0.045f;
+
+                ImVec2 pA = project3D(uA, vA, zStream);
+                ImVec2 pB = project3D(uB, vB, zStream);
+                ImU32 sCol = evaluateThermalJetColor(tNorm, 0.95f);
+                drawList->AddLine(pA, pB, sCol, 2.4f);
+
+                // Draw directional chevron arrowhead at midpoint of each streamline
+                if (i == line.size() / 2) {
+                    ImVec2 dir(pB.x - pA.x, pB.y - pA.y);
+                    float len = std::hypot(dir.x, dir.y);
+                    if (len > 1e-3f) {
+                        dir.x /= len; dir.y /= len;
+                        ImVec2 perp(-dir.y, dir.x);
+                        ImVec2 tip(pB.x + dir.x * 4.0f, pB.y + dir.y * 4.0f);
+                        ImVec2 w1(pB.x - dir.x * 5.0f + perp.x * 3.5f, pB.y - dir.y * 5.0f + perp.y * 3.5f);
+                        ImVec2 w2(pB.x - dir.x * 5.0f - perp.x * 3.5f, pB.y - dir.y * 5.0f - perp.y * 3.5f);
+                        drawList->AddTriangleFilled(tip, w1, w2, sCol);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. CFD Telemetry Readout Box (Bottom-Left)
+    float boxX = canvasOrigin.x + 12.0f;
+    float boxY = canvasOrigin.y + canvasSize.y - 142.0f;
+    drawList->AddRectFilled(ImVec2(boxX, boxY), ImVec2(boxX + 258.0f, boxY + 132.0f), IM_COL32(22, 26, 34, 225), 4.0f);
+    drawList->AddRect(ImVec2(boxX, boxY), ImVec2(boxX + 258.0f, boxY + 132.0f), IM_COL32(85, 110, 135, 220), 4.0f);
+
+    char cfdInfo[256];
+    std::snprintf(cfdInfo, sizeof(cfdInfo),
+                  "Conv. Coeff h:  %.1f W/m2K\n"
+                  "Cooled Peak T:  %.2f K\n"
+                  "Outlet Fluid T: %.2f K\n"
+                  "Pressure Drop:  %.1f Pa\n"
+                  "Pump Power:     %.2f mW\n"
+                  "Heat Removed:   %.2f mW\n"
+                  "Cool-Down t95%%: %.2f s (tau=%.2fs)",
+                  cfdRes.avgConvectiveCoeffWm2K,
+                  cfdRes.peakDieTempCooledK,
+                  cfdRes.outletAvgTempK,
+                  cfdRes.pressureDropPa,
+                  cfdRes.pumpingPowerMw,
+                  cfdRes.totalHeatRemovedW * 1e3,
+                  cfdRes.cooldownTime95Sec,
+                  cfdRes.thermalTimeConstantSec);
+    drawList->AddText(ImVec2(boxX + 8.0f, boxY + 7.0f), IM_COL32(235, 245, 255, 255), cfdInfo);
+
+    // 7. Vertical Die Temperature Jet Colorbar (Right Edge)
+    float barX = canvasOrigin.x + canvasSize.x - 92.0f;
+    float barY = canvasOrigin.y + 28.0f;
+    float barW = 14.0f;
+    float barH = std::max(90.0f, canvasSize.y - 60.0f);
+    int bands = 32;
+
+    drawList->AddText(ImVec2(barX - 16.0f, barY - 20.0f), IM_COL32(240, 245, 255, 255), "Die Temp (K)");
+    for (int i = 0; i < bands; ++i) {
+        double tTop = 1.0 - static_cast<double>(i) / bands;
+        double tBot = 1.0 - static_cast<double>(i + 1) / bands;
+        float y0 = barY + (barH * i) / bands;
+        float y1 = barY + (barH * (i + 1)) / bands;
+        drawList->AddRectFilled(ImVec2(barX, y0), ImVec2(barX + barW, y1),
+                                evaluateThermalJetColor(0.5 * (tTop + tBot), 1.0f));
+    }
+    drawList->AddRect(ImVec2(barX, barY), ImVec2(barX + barW, barY + barH), IM_COL32(220, 225, 235, 220));
+
+    for (int tick = 0; tick <= 4; ++tick) {
+        double frac = 1.0 - (0.25 * tick);
+        double val = minK + frac * spanK;
+        float ty = barY + (barH * tick) / 4.0f - 6.0f;
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), "%.2f", val);
+        drawList->AddText(ImVec2(barX + barW + 6.0f, ty), IM_COL32(230, 235, 245, 255), lbl);
+    }
+}
+
+static LayoutDesign buildLayoutDesignFromSchematic(
+    const std::map<std::string, VisualComponent>& visualComponents)
+{
+    LayoutDesign design;
+    design.designName = "FreyaLab_Schematic_PCB";
+    if (visualComponents.empty()) return design;
+
+    float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+    for (const auto& kv : visualComponents) {
+        minX = std::min(minX, kv.second.posX);
+        maxX = std::max(maxX, kv.second.posX + 120.0f);
+        minY = std::min(minY, kv.second.posY);
+        maxY = std::max(maxY, kv.second.posY + 60.0f);
+    }
+
+    // Scale schematic pixels to physical mm (10 px = 1.0 mm) with 2 mm board margin
+    constexpr double pxToMm = 0.1;
+    design.boardMinXMm = 0.0;
+    design.boardMinYMm = 0.0;
+    design.boardMaxXMm = std::max(10.0, (maxX - minX) * pxToMm + 4.0);
+    design.boardMaxYMm = std::max(8.0,  (maxY - minY) * pxToMm + 4.0);
+
+    auto toMmX = [&](float wx) { return (wx - minX) * pxToMm + 2.0; };
+    auto toMmY = [&](float wy) { return (wy - minY) * pxToMm + 2.0; };
+
+    struct PinMm { double x, y; };
+    std::map<std::string, std::vector<PinMm>> netPins;
+
+    for (const auto& kv : visualComponents) {
+        const auto& vc = kv.second;
+        std::vector<PinWorldPos> worldPins = getComponentWorldPins(vc);
+        std::vector<PinMm> pins;
+        pins.reserve(worldPins.size());
+        for (const auto& wp : worldPins) {
+            pins.push_back({ toMmX(wp.x), toMmY(wp.y) });
+        }
+
+        // Add component SMD pads
+        for (size_t i = 0; i < pins.size(); ++i) {
+            std::string net = (i < vc.connectedNodes.size()) ? vc.connectedNodes[i] : "";
+            LayoutPadOrPolygon pad;
+            pad.netName = net;
+            pad.componentRef = vc.name;
+            pad.layerId = 0;
+            pad.vertices = {
+                { pins[i].x - 0.5, pins[i].y - 0.4 },
+                { pins[i].x + 0.5, pins[i].y - 0.4 },
+                { pins[i].x + 0.5, pins[i].y + 0.4 },
+                { pins[i].x - 0.5, pins[i].y + 0.4 }
+            };
+            design.polygons.push_back(std::move(pad));
+
+            if (!net.empty() && net != "0" && net != "GND") {
+                netPins[net].push_back(pins[i]);
+            }
+        }
+    }
+
+    // Add Manhattan Z-routed copper traces
+    for (const auto& kv : netPins) {
+        auto pts = kv.second;
+        if (pts.size() < 2) continue;
+        std::sort(pts.begin(), pts.end(), [](const PinMm& a, const PinMm& b) {
+            return (std::abs(a.x - b.x) > 1e-3) ? (a.x < b.x) : (a.y < b.y);
+        });
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            double midX = 0.5 * (pts[i].x + pts[i + 1].x);
+            design.traces.push_back({ kv.first, 0, 0.25, { pts[i].x, pts[i].y }, { midX, pts[i].y } });
+            design.traces.push_back({ kv.first, 0, 0.25, { midX, pts[i].y },     { midX, pts[i + 1].y } });
+            design.traces.push_back({ kv.first, 0, 0.25, { midX, pts[i + 1].y }, { pts[i + 1].x, pts[i + 1].y } });
+        }
+    }
+
+    return design;
+}
+
+// ============================================================================
+// TRUE 3D HARDWARE-ACCELERATED OPENGL FBO + BLINN-PHONG RENDERER
+// ============================================================================
+struct Vertex3DPhong {
+    float px, py, pz;
+    float nx, ny, nz;
+    float r, g, b, a;
+};
+
+class Phong3DViewportRenderer {
+public:
+    GLuint fbo = 0;
+    GLuint colorTex = 0;
+    GLuint depthRbo = 0;
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    GLuint shader = 0;
+    int width = 0;
+    int height = 0;
+
+    void ensureInitialized() {
+        if (shader != 0) return;
+
+        const char* vsSrc = R"(#version 330 core
+            layout(location = 0) in vec3 aPos;
+            layout(location = 1) in vec3 aNormal;
+            layout(location = 2) in vec4 aColor;
+
+            uniform mat4 uMVP;
+            uniform mat4 uModel;
+
+            out vec3 vFragPos;
+            out vec3 vNormal;
+            out vec4 vColor;
+
+            void main() {
+                vec4 worldPos = uModel * vec4(aPos, 1.0);
+                vFragPos = worldPos.xyz;
+                vNormal = mat3(uModel) * aNormal;
+                vColor = aColor;
+                gl_Position = uMVP * vec4(aPos, 1.0);
+            }
+        )";
+
+        const char* fsSrc = R"(#version 330 core
+            in vec3 vFragPos;
+            in vec3 vNormal;
+            in vec4 vColor;
+
+            uniform vec3 uLightDir;
+            uniform vec3 uViewPos;
+            uniform float uShininess;
+
+            out vec4 FragColor;
+
+            void main() {
+                vec3 N = normalize(vNormal);
+                if (!gl_FrontFacing) N = -N;
+                vec3 L = normalize(uLightDir);
+                vec3 V = normalize(uViewPos - vFragPos);
+                vec3 H = normalize(L + V);
+
+                float ambient = 0.28;
+                float diff = max(dot(N, L), 0.0) * 0.65;
+                float spec = pow(max(dot(N, H), 0.0), uShininess) * 0.35;
+
+                vec3 litColor = vColor.rgb * (ambient + diff) + vec3(spec);
+                FragColor = vec4(litColor, vColor.a);
+            }
+        )";
+
+        auto compile = [](GLenum type, const char* src) -> GLuint {
+            GLuint id = glCreateShader(type);
+            glShaderSource(id, 1, &src, nullptr);
+            glCompileShader(id);
+            return id;
+        };
+
+        GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+        shader = glCreateProgram();
+        glAttachShader(shader, vs);
+        glAttachShader(shader, fs);
+        glLinkProgram(shader);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+
+        glGenVertexArrays(1, &vao);
+        glGenBuffers(1, &vbo);
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3DPhong), (void*)offsetof(Vertex3DPhong, px));
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex3DPhong), (void*)offsetof(Vertex3DPhong, nx));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex3DPhong), (void*)offsetof(Vertex3DPhong, r));
+        glEnableVertexAttribArray(2);
+        glBindVertexArray(0);
+    }
+
+    void resizeFbo(int reqW, int reqH) {
+        int w = std::max(64, reqW);
+        int h = std::max(64, reqH);
+        if (w == width && h == height && fbo != 0) return;
+        width = w;
+        height = h;
+
+        if (fbo == 0) glGenFramebuffers(1, &fbo);
+        if (colorTex == 0) glGenTextures(1, &colorTex);
+        if (depthRbo == 0) glGenRenderbuffers(1, &depthRbo);
+
+        glBindTexture(GL_TEXTURE_2D, colorTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+        glBindRenderbuffer(GL_RENDERBUFFER, depthRbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void renderMesh(const std::vector<Vertex3DPhong>& tris,
+                    float yawDeg, float pitchDeg, float distance,
+                    float shininess = 32.0f) {
+        if (tris.empty() || fbo == 0) return;
+
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(0, 0, width, height);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glClearColor(0.09f, 0.11f, 0.15f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        float aspect = static_cast<float>(width) / static_cast<float>(std::max(1, height));
+        float fovRad = 42.0f * static_cast<float>(M_PI) / 180.0f;
+        float f = 1.0f / std::tan(fovRad * 0.5f);
+        float zNear = 0.05f, zFar = 25.0f;
+
+        float proj[16] = {
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, (zFar + zNear) / (zNear - zFar), -1.0f,
+            0, 0, (2.0f * zFar * zNear) / (zNear - zFar), 0
+        };
+
+        float yaw = yawDeg * static_cast<float>(M_PI) / 180.0f;
+        float pitch = pitchDeg * static_cast<float>(M_PI) / 180.0f;
+        float camX = distance * std::cos(pitch) * std::sin(yaw);
+        float camY = -distance * std::cos(pitch) * std::cos(yaw);
+        float camZ = distance * std::sin(pitch);
+
+        // LookAt(eye=(camX,camY,camZ), center=(0,0,0.12), up=(0,0,1))
+        float fx = -camX, fy = -camY, fz = 0.12f - camZ;
+        float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+        fx /= flen; fy /= flen; fz /= flen;
+
+        // s = f x up(0,0,1) = (fy, -fx, 0)
+        float sx = fy, sy = -fx, sz = 0.0f;
+        float slen = std::hypot(sx, sy);
+        if (slen > 1e-6f) { sx /= slen; sy /= slen; }
+
+        // u = s x f
+        float ux = sy * fz - sz * fy;
+        float uy = sz * fx - sx * fz;
+        float uz = sx * fy - sy * fx;
+
+        float view[16] = {
+            sx, ux, -fx, 0,
+            sy, uy, -fy, 0,
+            sz, uz, -fz, 0,
+            -(sx * camX + sy * camY + sz * camZ),
+            -(ux * camX + uy * camY + uz * camZ),
+             (fx * camX + fy * camY + fz * camZ), 1.0f
+        };
+
+        float mvp[16] = {};
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < 4; ++k) {
+                    mvp[c * 4 + r] += proj[k * 4 + r] * view[c * 4 + k];
+                }
+            }
+        }
+
+        float model[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+
+        glUseProgram(shader);
+        glUniformMatrix4fv(glGetUniformLocation(shader, "uMVP"), 1, GL_FALSE, mvp);
+        glUniformMatrix4fv(glGetUniformLocation(shader, "uModel"), 1, GL_FALSE, model);
+        glUniform3f(glGetUniformLocation(shader, "uLightDir"), 0.45f, -0.55f, 0.75f);
+        glUniform3f(glGetUniformLocation(shader, "uViewPos"), camX, camY, camZ);
+        glUniform1f(glGetUniformLocation(shader, "uShininess"), shininess);
+
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, tris.size() * sizeof(Vertex3DPhong), tris.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(tris.size()));
+        glBindVertexArray(0);
+        
+
+        glDisable(GL_DEPTH_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void cleanup() {
+        if (vbo) { glDeleteBuffers(1, &vbo); vbo = 0; }
+        if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
+        if (shader) { glDeleteProgram(shader); shader = 0; }
+        if (depthRbo) { glDeleteRenderbuffers(1, &depthRbo); depthRbo = 0; }
+        if (colorTex) { glDeleteTextures(1, &colorTex); colorTex = 0; }
+        if (fbo) { glDeleteFramebuffers(1, &fbo); fbo = 0; }
+    }
+};
+
+static inline void jetRgbFloat(double tNorm, float& r, float& g, float& b) {
+    ImU32 col = evaluateThermalJetColor(tNorm, 1.0f);
+    r = ((col >> IM_COL32_R_SHIFT) & 0xFF) / 255.0f;
+    g = ((col >> IM_COL32_G_SHIFT) & 0xFF) / 255.0f;
+    b = ((col >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f;
+}
+
+static void appendLitQuad(std::vector<Vertex3DPhong>& out,
+                          const float p0[3], const float p1[3],
+                          const float p2[3], const float p3[3],
+                          float r, float g, float b, float a = 1.0f) {
+    float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+    float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+    float nx = uy * vz - uz * vy;
+    float ny = uz * vx - ux * vz;
+    float nz = ux * vy - uy * vx;
+    float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 1e-7f) { nx /= len; ny /= len; nz /= len; }
+
+    Vertex3DPhong v0{ p0[0], p0[1], p0[2], nx, ny, nz, r, g, b, a };
+    Vertex3DPhong v1{ p1[0], p1[1], p1[2], nx, ny, nz, r, g, b, a };
+    Vertex3DPhong v2{ p2[0], p2[1], p2[2], nx, ny, nz, r, g, b, a };
+    Vertex3DPhong v3{ p3[0], p3[1], p3[2], nx, ny, nz, r, g, b, a };
+    out.push_back(v0); out.push_back(v1); out.push_back(v2);
+    out.push_back(v0); out.push_back(v2); out.push_back(v3);
+}
+
+static void appendLitBox(std::vector<Vertex3DPhong>& out,
+                         float x0, float y0, float z0,
+                         float x1, float y1, float z1,
+                         float r, float g, float b) {
+    float p000[3] = {x0, y0, z0}, p100[3] = {x1, y0, z0};
+    float p110[3] = {x1, y1, z0}, p010[3] = {x0, y1, z0};
+    float p001[3] = {x0, y0, z1}, p101[3] = {x1, y0, z1};
+    float p111[3] = {x1, y1, z1}, p011[3] = {x0, y1, z1};
+
+    appendLitQuad(out, p001, p101, p111, p011, r, g, b); // +Z top
+
+    appendLitQuad(out, p010, p110, p100, p000, r * 0.75f, g * 0.75f, b * 0.75f); // -Z bottom
+    appendLitQuad(out, p000, p100, p101, p001, r * 0.88f, g * 0.88f, b * 0.88f); // -Y front
+    appendLitQuad(out, p110, p010, p011, p111, r * 0.88f, g * 0.88f, b * 0.88f); // +Y back
+    appendLitQuad(out, p100, p110, p111, p101, r * 0.82f, g * 0.82f, b * 0.82f); // +X right
+    appendLitQuad(out, p010, p000, p001, p011, r * 0.82f, g * 0.82f, b * 0.82f); // -X left
+}
+// ============================================================================
+// MAIN GUI GRAPHICAL INTEGRATION WORKSPACE LOOP
+// ============================================================================
+void FreyaLabVisualizer::runInterfaceWorkspace() {
+    if (!glfwInit()) return;
+
+    int windowWidth = 1440, windowHeight = 900;
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#ifdef __APPLE__
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+#endif
+
+    GLFWwindow* window = glfwCreateWindow(windowWidth, windowHeight, "FreyaLab Electro-Thermal CFD Electromagnetic Simulator", nullptr, nullptr);
+    if (!window) { glfwTerminate(); return; }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+    gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    ImGui::StyleColorsDark();
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 330 core");
+
+    GLuint shaderProgram = compileShaders();
+    GLint projLoc = glGetUniformLocation(shaderProgram, "projection");
+    GLuint globalVAO, globalVBO;
+    glGenVertexArrays(1, &globalVAO);
+    glGenBuffers(1, &globalVBO);
+
+    if (stimPulseWidth < 0.01f) stimPulseWidth = 10.0f;
+    if (stimPulsePeriod < 0.02f) stimPulsePeriod = 20.0f;
+
+    synchronizeVisualsFromNetlist();
+    if (g_netlistParseSuccess) executeActiveSimulation();
+
+    static char textBuffer[16384];
+    std::memset(textBuffer, 0, sizeof(textBuffer));
+    std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+
+    static bool isDraggingComponent = false;
+    static std::string activeDraggedCompKey = "";
+    static float dragGrabOffsetWorldX = 0.0f, dragGrabOffsetWorldY = 0.0f;
+    static bool isSimulationPaused = false;
+    static Phong3DViewportRenderer phong3dRenderer;
+
+    auto syncEditorAndRun = [&]() {
+        regenerateNetlistTextFromVisuals();
+        std::memset(textBuffer, 0, sizeof(textBuffer));
+        std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+        if (!isSimulationPaused) {
+            executeActiveSimulation();
+        } else {
+            synchronizeVisualsFromNetlist();
+        }
+    };
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        glfwGetFramebufferSize(window, &windowWidth, &windowHeight);
+
+        int schematicWidth = windowWidth - 420;
+        int schematicHeight = static_cast<int>(windowHeight * 0.55f);
+        ImVec2 schematicWindowPos = ImVec2(420.0f, 0.0f);
+
+        float blockW = 120.0f, blockH = 60.0f;
+        ImVec2 mousePosGlobal = ImGui::GetMousePos();
+        float localMouseX = mousePosGlobal.x - schematicWindowPos.x;
+        float localMouseY = mousePosGlobal.y - schematicWindowPos.y;
+        float worldGridX = (localMouseX - scrollOffsetX) / zoomLevel;
+        float worldGridY = (localMouseY - scrollOffsetY) / zoomLevel;
+
+        if (!io.WantCaptureMouse) {
+            zoomLevel += io.MouseWheel * 0.05f;
+            if (zoomLevel < 0.2f) zoomLevel = 0.2f;
+
+            if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+                scrollOffsetX += io.MouseDelta.x;
+                scrollOffsetY += io.MouseDelta.y;
+            }
+
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                bool componentHitFound = false;
+                for (auto& pair : visualComponents) {
+                    auto& vc = pair.second;
+                    if (worldGridX >= vc.posX && worldGridX <= (vc.posX + blockW) &&
+                        worldGridY >= vc.posY && worldGridY <= (vc.posY + blockH)) {
+                        componentHitFound = true;
+                        isDraggingComponent = true;
+                        activeDraggedCompKey = pair.first;
+                        dragGrabOffsetWorldX = worldGridX - vc.posX;
+                        dragGrabOffsetWorldY = worldGridY - vc.posY;
+                        vc.isSelected = true;
+                        selectedCompName = pair.first;
+                    } else {
+                        vc.isSelected = false;
+                    }
+                }
+                if (!componentHitFound) {
+                    for (auto& pair : visualComponents) pair.second.isSelected = false;
+                    activeDraggedCompKey = "";
+                    isDraggingComponent = false;
+                }
+            }
+
+            if (isDraggingComponent && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                if (!activeDraggedCompKey.empty() && visualComponents.find(activeDraggedCompKey) != visualComponents.end()) {
+                    auto& vc = visualComponents[activeDraggedCompKey];
+                    float targetWorldX = worldGridX - dragGrabOffsetWorldX;
+                    float targetWorldY = worldGridY - dragGrabOffsetWorldY;
+
+                    float minAllowedWorldX = (0.0f - scrollOffsetX) / zoomLevel;
+                    float minAllowedWorldY = (0.0f - scrollOffsetY) / zoomLevel;
+                    float maxAllowedWorldX = (static_cast<float>(schematicWidth) - scrollOffsetX) / zoomLevel;
+                    float maxAllowedWorldY = (static_cast<float>(schematicHeight) - scrollOffsetY) / zoomLevel;
+
+                    vc.posX = std::max(minAllowedWorldX, std::min(targetWorldX, maxAllowedWorldX - blockW));
+                    vc.posY = std::max(minAllowedWorldY, std::min(targetWorldY, maxAllowedWorldY - blockH));
+                }
+            }
+            if (isDraggingComponent && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                if (!activeDraggedCompKey.empty() && visualComponents.find(activeDraggedCompKey) != visualComponents.end()) {
+                    auto& vc = visualComponents[activeDraggedCompKey];
+                    vc.posX = std::round(vc.posX / 40.0f) * 40.0f;
+                    vc.posY = std::round(vc.posY / 40.0f) * 40.0f;
+                }
+                isDraggingComponent = false;
+                activeDraggedCompKey = "";
+            }
+
+        }
+
+        if (!io.WantCaptureKeyboard && !ImGui::IsAnyItemHovered()) {
+            if (localMouseX >= 0 && localMouseX <= (float)schematicWidth && localMouseY >= 0 && localMouseY <= (float)schematicHeight) {
+                char componentKeyTriggered = '\0';
+                std::string namePrefix = "", defaultClassType = "";
+                double defaultScalarValue = 0.0;
+
+                if (ImGui::IsKeyPressed(ImGuiKey_R)) {
+                    componentKeyTriggered = 'R'; namePrefix = "R"; defaultClassType = "Resistor"; defaultScalarValue = 1000.0;
+                } else if (ImGui::IsKeyPressed(ImGuiKey_C)) {
+                    componentKeyTriggered = 'C'; namePrefix = "C"; defaultClassType = "Capacitor"; defaultScalarValue = 10e-6;
+                } else if (ImGui::IsKeyPressed(ImGuiKey_L)) {
+                    componentKeyTriggered = 'L'; namePrefix = "L"; defaultClassType = "Inductor"; defaultScalarValue = 1e-3;
+                } else if (ImGui::IsKeyPressed(ImGuiKey_V)) {
+                    componentKeyTriggered = 'V'; namePrefix = "V"; defaultClassType = "V_Source"; defaultScalarValue = 5.0;
+                }
+
+                if (componentKeyTriggered != '\0') {
+                    int uniqueID = 1;
+                    std::string finalName = namePrefix + std::to_string(uniqueID);
+                    while (visualComponents.find(finalName) != visualComponents.end()) {
+                        uniqueID++;
+                        finalName = namePrefix + std::to_string(uniqueID);
+                    }
+                    VisualComponent newComponent;
+                    newComponent.name = finalName;
+                    newComponent.typeStr = defaultClassType;
+                    newComponent.scalarValue = defaultScalarValue;
+                    newComponent.rotationAngle = 0.0f;
+                    newComponent.isSelected = true;
+
+                    for (auto& pair : visualComponents) pair.second.isSelected = false;
+
+                    float targetX = worldGridX - blockW * 0.5f;
+                    float targetY = worldGridY - blockH * 0.5f;
+                    newComponent.posX = std::round(targetX / 40.0f) * 40.0f;
+                    newComponent.posY = std::round(targetY / 40.0f) * 40.0f;
+
+                    int maxNodeNumericId = 0;
+                    for (const auto& pair : visualComponents) {
+                        for (const std::string& nodeStr : pair.second.connectedNodes) {
+                            try {
+                                int nodeVal = std::stoi(nodeStr);
+                                if (nodeVal > maxNodeNumericId) maxNodeNumericId = nodeVal;
+                            } catch (...) {}
+                        }
+                    }
+
+                    if (namePrefix == "V") {
+                        newComponent.connectedNodes = { std::to_string(maxNodeNumericId + 1), "GND" };
+                    } else {
+                        newComponent.connectedNodes = { std::to_string(maxNodeNumericId + 1), std::to_string(maxNodeNumericId + 2) };
+                    }
+
+                    visualComponents[finalName] = newComponent;
+                    selectedCompName = finalName;
+
+                    syncEditorAndRun();
+                }
+
+                if (ImGui::IsKeyPressed(ImGuiKey_Tab)) {
+                    std::string componentToRotate = "";
+                    for (const auto& pair : visualComponents) {
+                        if (pair.second.isSelected) { componentToRotate = pair.first; break; }
+                    }
+                    if (componentToRotate.empty() && !visualComponents.empty()) componentToRotate = selectedCompName;
+
+                    if (!componentToRotate.empty() && visualComponents.find(componentToRotate) != visualComponents.end()) {
+                        auto& vc = visualComponents[componentToRotate];
+                        vc.rotationAngle = std::fmod(vc.rotationAngle + 90.0f, 360.0f);
+                    }                  
+                }
+
+                if (ImGui::IsKeyPressed(ImGuiKey_Delete) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+                    std::string componentToDelete = "";
+                    for (const auto& pair : visualComponents) {
+                        if (pair.second.isSelected) { componentToDelete = pair.first; break; }
+                    }
+                    if (componentToDelete.empty() && !visualComponents.empty()) componentToDelete = selectedCompName;
+
+                    if (!componentToDelete.empty() && visualComponents.find(componentToDelete) != visualComponents.end()) {
+                        visualComponents.erase(componentToDelete);
+                        selectedCompName = "";
+
+                        regenerateNetlistTextFromVisuals();
+                        std::memset(textBuffer, 0, sizeof(textBuffer));
+                        std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+                        synchronizeVisualsFromNetlist();
+                        if (g_netlistParseSuccess) executeActiveSimulation();
+                    }
+                }
+            }
+        }
+
+        // --- PANEL 1: NETLIST TEXT WORKSPACE EDITOR ---
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, static_cast<float>(windowHeight)), ImGuiCond_Always);
+        ImGui::Begin("FreyaLab Simulation Blueprint Layer", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
+
+        int totalEqs = netlistPtr ? netlistPtr->getTotalSystemSize() : 0;
+        ImGui::Text("MNA Matrix Size: %d equations", totalEqs);
+        ImGui::TextColored(ImVec4(0.2f, 0.85f, 0.65f, 1.0f), "Linear Solver: %s", getActiveSolverBackendName());
+        ImGui::Separator();
+
+        ImGui::SeparatorText("Live Text Compiler");
+        if (ImGui::InputTextMultiline("##editor", textBuffer, sizeof(textBuffer), ImVec2(-1.0f, 320.0f), ImGuiInputTextFlags_AllowTabInput)) {
+            rawNetlistBuffer = textBuffer;
+            if (!isSimulationPaused) {
+                executeActiveSimulation();
+            } else {
+                synchronizeVisualsFromNetlist();
+            }
+        }
+
+
+        if (!g_netlistParseSuccess) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
+            ImGui::TextWrapped("Syntax Compilation Failure:\n%s", g_parserErrorMessage.c_str());
+            ImGui::PopStyleColor();
+        } else {
+            if (isSimulationPaused) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Engine Paused (Calculations Frozen)");
+            else ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Netlist Synced Successfully");
+        }
+
+        ImGui::SeparatorText("Workspace Mutators");
+        if (ImGui::Checkbox("Pause Engine Background Solver", &isSimulationPaused)) {
+            if (!isSimulationPaused && g_netlistParseSuccess) executeActiveSimulation();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::Button("Manual Solver Execution Override", ImVec2(-1.0f, 35.0f))) {
+            executeActiveSimulation();
+        }
+
+
+        ImGui::Spacing();
+        ImGui::SeparatorText("Input Stimulus Source Configuration");
+
+        const char* stimulusNames[] = { "Pure DC Voltage Source", "AC Sinusoidal Phasor", "Transient Pulse Wave" };
+        int currentStimIdx = static_cast<int>(activeStimulus);
+
+        if (ImGui::BeginCombo("Stimulus Type", stimulusNames[currentStimIdx])) {
+            for (int n = 0; n < 3; n++) {
+                bool isSelected = (currentStimIdx == n);
+                if (ImGui::Selectable(stimulusNames[n], isSelected)) {
+                    activeStimulus = static_cast<StimulusType>(n);
+                    syncEditorAndRun();
+
+                }
+                if (isSelected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+
+        bool paramChanged = false;
+        bool sliderReleased = false;
+        if (activeStimulus == StimulusType::DC_SINGLE) {
+            if (ImGui::DragFloat("DC Voltage (V)", &stimDcVolt, 0.1f, -100.0f, 100.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        } else if (activeStimulus == StimulusType::AC_SINUSOID) {
+            if (ImGui::DragFloat("AC Magnitude", &stimAcMag, 0.1f, 0.0f, 100.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("AC Phase (Deg)", &stimAcPhase, 1.0f, -360.0f, 360.0f, "%.1f deg")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        } else if (activeStimulus == StimulusType::PULSE_SQUARE) {
+            if (ImGui::DragFloat("V_Low (V)", &stimPulseLow, 0.1f, -100.0f, 100.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("V_High (V)", &stimPulseHigh, 0.1f, -100.0f, 100.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+
+            float maxAllowedWidth = std::max(0.001f, stimPulsePeriod - 0.001f);
+            if (ImGui::DragFloat("Pulse Width (us)", &stimPulseWidth, 0.1f, 0.001f, maxAllowedWidth, "%.3f us")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+
+            if (ImGui::DragFloat("Period (us)", &stimPulsePeriod, 0.1f, 0.002f, 2000.0f, "%.3f us")) {
+                if (stimPulseWidth >= stimPulsePeriod) stimPulseWidth = std::max(0.001f, stimPulsePeriod * 0.5f);
+                paramChanged = true;
+            }
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        }
+
+        static double lastSimTriggerTime = 0.0;
+        if (paramChanged || sliderReleased) {
+            regenerateNetlistTextFromVisuals();
+            std::memset(textBuffer, 0, sizeof(textBuffer));
+            std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+
+            double now = glfwGetTime();
+            if (sliderReleased || (now - lastSimTriggerTime) > 0.12) {
+                lastSimTriggerTime = now;
+                if (!isSimulationPaused) {
+                    executeActiveSimulation();
+                } else {
+                    synchronizeVisualsFromNetlist();
+                }
+            }
+
+        }
+
+        ImGui::End();
+
+        // --- PANEL 4: TRANSPARENT GRAPHICAL TEXT HUD LAYER ---
+        ImGui::SetNextWindowPos(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(static_cast<float>(schematicWidth), static_cast<float>(schematicHeight)), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::Begin("OverlayCanvasLabelHUD", nullptr, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs);
+
+        for (const auto& pair : visualComponents) {
+            const auto& vc = pair.second;
+            float canvasX = (vc.posX * zoomLevel) + scrollOffsetX;
+            float canvasY = (vc.posY * zoomLevel) + scrollOffsetY;
+
+            ImGui::SetCursorPos(ImVec2(canvasX + 45.0f * zoomLevel, canvasY - 16.0f * zoomLevel));
+            ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 1.0f), "%s", vc.name.c_str());
+
+            ImGui::SetCursorPos(ImVec2(canvasX + 32.0f * zoomLevel, canvasY + blockH * zoomLevel + 4.0f));
+            ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "%.2e", vc.scalarValue);
+        }
+
+        std::map<std::string, std::vector<std::pair<float, float>>> rotatedNodePositions;
+        for (const auto& pair : visualComponents) {
+            const auto& vc = pair.second;
+            std::vector<PinWorldPos> worldPins = getComponentWorldPins(vc, blockW, blockH);
+
+            for (size_t i = 0; i < vc.connectedNodes.size() && i < worldPins.size(); ++i) {
+                rotatedNodePositions[vc.connectedNodes[i]].push_back({
+                    (worldPins[i].x * zoomLevel) + scrollOffsetX,
+                    (worldPins[i].y * zoomLevel) + scrollOffsetY
+                });
+            }
+        }
+
+        for (const auto& nodePair : rotatedNodePositions) {
+            const std::string& nodeName = nodePair.first;
+            std::string lowerNodeName = nodeName;
+            std::transform(lowerNodeName.begin(), lowerNodeName.end(), lowerNodeName.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+            for (const auto& pt : nodePair.second) {
+                ImGui::SetCursorPos(ImVec2(pt.first + 6.0f * zoomLevel, pt.second - 16.0f * zoomLevel));
+                if (lowerNodeName == "0" || lowerNodeName == "gnd" || lowerNodeName == "ground") {
+                    ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 0.85f), "GND");
+                } else {
+                    ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 0.85f), "N:%s", nodeName.c_str());
+                }
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar();
+
+        // --- PANEL 4B: SCHEMATIC VIEWPORT PAN D-PAD & ZOOM CONTROLS ---
+        float dpadWidth = 108.0f, dpadHeight = 144.0f;
+        ImGui::SetNextWindowPos(ImVec2(static_cast<float>(windowWidth) - dpadWidth - 15.0f, 15.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(dpadWidth, dpadHeight), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.65f);
+        ImGui::Begin("##SchematicPanDpad", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                     ImGuiWindowFlags_NoSavedSettings);
+
+        float panSpeed = 25.0f, btnSize = 28.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
+        ImGui::PushButtonRepeat(true);
+
+        ImGui::SetCursorPosX((dpadWidth - btnSize) * 0.5f);
+        if (ImGui::ArrowButton("##pan_up", ImGuiDir_Up)) scrollOffsetY += panSpeed;
+
+        ImGui::SetCursorPosX((dpadWidth - (btnSize * 3.0f + 8.0f)) * 0.5f);
+        if (ImGui::ArrowButton("##pan_left", ImGuiDir_Left)) scrollOffsetX += panSpeed;
+        ImGui::SameLine();
+        if (ImGui::Button("R", ImVec2(btnSize, btnSize))) {
+            scrollOffsetX = 0.0f; scrollOffsetY = 0.0f; zoomLevel = 1.0f;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset View & Zoom");
+        ImGui::SameLine();
+        if (ImGui::ArrowButton("##pan_right", ImGuiDir_Right)) scrollOffsetX -= panSpeed;
+
+        ImGui::SetCursorPosX((dpadWidth - btnSize) * 0.5f);
+        if (ImGui::ArrowButton("##pan_down", ImGuiDir_Down)) scrollOffsetY -= panSpeed;
+
+        auto applyViewportCenteredZoom = [&](float zoomDelta) {
+            float oldZoom = zoomLevel;
+            float newZoom = std::max(0.2f, std::min(zoomLevel + zoomDelta, 5.0f));
+            if (std::abs(newZoom - oldZoom) > 1e-5f) {
+                float viewCenterX = static_cast<float>(schematicWidth) * 0.5f;
+                float viewCenterY = static_cast<float>(schematicHeight) * 0.5f;
+                scrollOffsetX = viewCenterX - ((viewCenterX - scrollOffsetX) / oldZoom) * newZoom;
+                scrollOffsetY = viewCenterY - ((viewCenterY - scrollOffsetY) / oldZoom) * newZoom;
+                zoomLevel = newZoom;
+            }
+        };
+
+        float zoomBtnWidth = (btnSize * 3.0f + 4.0f) * 0.5f;
+        ImGui::SetCursorPosX((dpadWidth - (zoomBtnWidth * 2.0f + 4.0f)) * 0.5f);
+        if (ImGui::Button("-", ImVec2(zoomBtnWidth, btnSize))) applyViewportCenteredZoom(-0.08f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom Out (%.0f%%)", zoomLevel * 100.0f);
+        ImGui::SameLine();
+        if (ImGui::Button("+", ImVec2(zoomBtnWidth, btnSize))) applyViewportCenteredZoom(+0.08f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom In (%.0f%%)", zoomLevel * 100.0f);
+
+        ImGui::PopButtonRepeat();
+        ImGui::PopStyleVar();
+        ImGui::End();
+
+        // --- PANEL 5: SCHEMATIC INSPECTOR AND COMPONENT MUTATOR ---
+        ImGui::SetNextWindowPos(ImVec2(435.0f, 25.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(340.0f, 180.0f), ImGuiCond_FirstUseEver);
+        ImGui::Begin("Schematic Component Inspector");
+
+        if (visualComponents.empty()) {
+            ImGui::Text("No active elements map loaded.");
+        } else {
+            if (selectedCompName.empty() || visualComponents.find(selectedCompName) == visualComponents.end()) {
+                selectedCompName = visualComponents.begin()->first;
+            }
+            if (ImGui::BeginCombo("Select Target", selectedCompName.c_str())) {
+                for (const auto& pair : visualComponents) {
+                    if (ImGui::Selectable(pair.first.c_str(), selectedCompName == pair.first)) {
+                        selectedCompName = pair.first;
+                        for (auto& p : visualComponents) p.second.isSelected = (p.first == selectedCompName);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            auto& activeComp = visualComponents[selectedCompName];
+            float valTemp = static_cast<float>(activeComp.scalarValue);
+            if (ImGui::InputFloat("Param Value", &valTemp, 0.1f, 1.0f, "%.3e")) {
+                activeComp.scalarValue = valTemp;
+                syncEditorAndRun();
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Delete Selected Primitive Component", ImVec2(-1.0f, 30.0f))) {
+                visualComponents.erase(selectedCompName);
+                syncEditorAndRun();
+
+
+                if (!visualComponents.empty()) {
+                    selectedCompName = visualComponents.begin()->first;
+                    visualComponents[selectedCompName].isSelected = true;
+                } else {
+                    selectedCompName = "";
+                }
+            }
+
+        }
+        ImGui::End();
+
+        // --- PANEL 3: NATIVE CORE SCHEMATIC VIEWPORT VIEW ---
+        glViewport(420, windowHeight - schematicHeight, schematicWidth, schematicHeight);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(420, windowHeight - schematicHeight, schematicWidth, schematicHeight);
+        glClearColor(0.10f, 0.10f, 0.13f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+
+        glUseProgram(shaderProgram);
+        float left   = -scrollOffsetX / zoomLevel;
+        float right  = (static_cast<float>(schematicWidth) - scrollOffsetX) / zoomLevel;
+        float top    = -scrollOffsetY / zoomLevel;
+        float bottom = (static_cast<float>(schematicHeight) - scrollOffsetY) / zoomLevel;
+
+        float orthoMatrix[16] = {
+            2.0f / (right - left),           0.0f,                            0.0f,  0.0f,
+            0.0f,                            2.0f / (top - bottom),           0.0f,  0.0f,
+            0.0f,                            0.0f,                           -1.0f,  0.0f,
+           -(right + left) / (right - left), -(top + bottom) / (top - bottom),0.0f,  1.0f
+        };
+        glUniformMatrix4fv(projLoc, 1, GL_FALSE, orthoMatrix);
+        drawVisualSchematicGL(visualComponents, zoomLevel, scrollOffsetX, scrollOffsetY, schematicWidth, schematicHeight, globalVAO, globalVBO);
+
+        // --- PANEL 2: DASHBOARD METRICS ANALYSIS TABS ---
+        ImGui::SetNextWindowPos(ImVec2(420.0f, static_cast<float>(windowHeight) * 0.55f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(static_cast<float>(windowWidth) - 420.0f, static_cast<float>(windowHeight) * 0.45f), ImGuiCond_Always);
+        ImGui::Begin("Analysis Output Metrics Dashboard", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
+	// Shared Layer-0 Silicon Die temperature state published by Tab 1 and consumed by Tab 2
+        static SimulationWorkspace workspace;
+
+        // Keep workspace synchronized with the active GUI Netlist pointer
+        if (workspace.getNetlist().get() != netlistPtr) {
+            workspace.setNetlist(std::shared_ptr<Netlist>(netlistPtr, [](Netlist*) {}));
+        }
+
+        // Helper to extract lightweight floorplan hints from visualComponents
+        auto buildLayoutHints = [&]() -> std::map<std::string, ComponentLayoutHint> {
+            std::map<std::string, ComponentLayoutHint> hints;
+            for (const auto& kv : visualComponents) {
+                hints[kv.first] = {
+                    kv.second.typeStr,
+                    kv.second.posX,
+                    kv.second.posY,
+                    kv.second.rotationAngle,
+                    kv.second.connectedNodes
+                };
+            }
+            return hints;
+        };
+
+        if (ImGui::BeginTabBar("MetricDashboardTabs")) {
+            // ================================================================
+            // TAB 1: ELECTRO-THERMAL & IR-DROP 3D FVM HEAT MAP
+            // ================================================================
+            if (ImGui::BeginTabItem("Electro-Thermal 3D Heat Map")) {
+                static float viewYawDeg = -34.0f;
+                static float viewPitchDeg = 28.0f;
+                static float reliefHeight = 0.06f;
+                const char* gridPresets[] = {
+                    "Fast 12x8x6 (576 cells - KLU)",
+                    "Standard 48x32x6 (9216 cells - KLU)",
+                    "Fine 64x48x6 (18.4k - BiCGSTAB)",
+                    "Ultra 128x96x6 (73.7k - OMP BiCGSTAB)"
+                };
+                ImGui::SetNextItemWidth(220.0f);
+                if (ImGui::Combo("Grid", &workspace.thermalSettings.gridPresetIdx, gridPresets, 4)) {
+                    ThermalGridConfig newCfg = workspace.thermalSolver.getConfig();
+                    if (workspace.thermalSettings.gridPresetIdx == 0) { newCfg.nx = 12; newCfg.ny = 8; }
+                    else if (workspace.thermalSettings.gridPresetIdx == 1) { newCfg.nx = 48; newCfg.ny = 32; }
+                    else if (workspace.thermalSettings.gridPresetIdx == 2) { newCfg.nx = 64; newCfg.ny = 48; }
+                    else { newCfg.nx = 128; newCfg.ny = 96; }
+                    if (newCfg.stackup.empty()) newCfg.stackup = ThermalGridConfig::createDefault3DIcStackup();
+                    workspace.thermalSolver.setConfig(newCfg);
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+
+                const char* layerNames[] = {
+                    "Layer 0: Silicon Active Die (50 um, 148 W/mK)",
+                    "Layer 1: BEOL Metallization (12 um, 4.2 W/mK)",
+                    "Layer 2: Micro-Bumps + Underfill (45 um, 6.5 W/mK)",
+                    "Layer 3: Thermal Interface - TIM (35 um, 4.5 W/mK)",
+                    "Layer 4: Copper Lid / Spreader (500 um, 385 W/mK)",
+                    "Layer 5: Heatsink Base + Fins (1.2 mm, 205 W/mK)"
+                };
+                int numStackupSlices = std::min(6, std::max(1, workspace.thermalSolver.getTotalSlicesZ()));
+                workspace.thermalSettings.selectedLayerZ = std::max(0, std::min(workspace.thermalSettings.selectedLayerZ, numStackupSlices - 1));
+
+                ImGui::SetNextItemWidth(265.0f);
+                ImGui::Combo("Layer", &workspace.thermalSettings.selectedLayerZ, layerNames, numStackupSlices);
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Gain", &workspace.thermalSettings.powerScaleMultiplier, 1.0f, 200.0f, "%.1fx");
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(80.0f);
+                ImGui::SliderFloat("Yaw", &viewYawDeg, -85.0f, 85.0f, "%.0f deg");
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(80.0f);
+                ImGui::SliderFloat("Pitch", &viewPitchDeg, 12.0f, 65.0f, "%.0f deg");
+                ImGui::SameLine();
+
+                ImGui::Checkbox("Live", &workspace.thermalSettings.autoSolve);
+
+                ImGui::SameLine();
+                if (workspace.cfdCoolingActive && workspace.sharedCfdAvgH > 0.0) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.48f, 0.68f, 0.90f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f, 0.58f, 0.80f, 1.0f));
+                    std::string badgeText = "CFD Active: " + workspace.sharedCfdMediumLabel +
+                                            " (h=" + std::to_string(static_cast<int>(std::round(workspace.sharedCfdAvgH))) + ")";
+                    if (ImGui::SmallButton(badgeText.c_str())) {
+                        workspace.cfdCoolingActive = false;
+                        workspace.cfdSettings.coolTab2Em = false;
+                        workspace.invalidateAllCaches();
+                    }
+                    ImGui::PopStyleColor(2);
+                } else {
+                    ImGui::TextDisabled("[6-Layer Stackup]");
+                }
+
+                bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                workspace.updateElectroThermal(buildLayoutHints(), stimV, isAcStim);
+
+                const auto& cfg = workspace.thermalSolver.getConfig();
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 canvasSize(avail.x, std::max(140.0f, avail.y - 24.0f));
+                ImVec2 canvasPos = ImGui::GetCursorScreenPos();
+
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y),
+                                        IM_COL32(28, 32, 42, 255), 4.0f);
+                drawList->AddRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y),
+                                  IM_COL32(70, 80, 100, 255), 4.0f);
+
+                std::vector<double> sliceK = workspace.thermalSolver.getLayerSliceK(workspace.thermalSettings.selectedLayerZ);
+                double layerMinK = cfg.ambientTempK, layerMaxK = cfg.ambientTempK;
+                if (!sliceK.empty()) {
+                    layerMinK = *std::min_element(sliceK.begin(), sliceK.end());
+                    layerMaxK = *std::max_element(sliceK.begin(), sliceK.end());
+                }
+
+                drawList->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
+                renderIsometricThermalDieMap(
+                    drawList, canvasPos, canvasSize,
+                    sliceK, cfg.nx, cfg.ny,
+                    workspace.thermalSolver.getMinTempK(), workspace.thermalSolver.getMaxTempK(),
+                    viewYawDeg, viewPitchDeg, reliefHeight,
+                    workspace.activeHeatSources
+                );
+
+                if (workspace.cfdCoolingActive && workspace.sharedCfdAvgH > 0.0) {
+                    std::string overlayBanner = "TAB 3 CFD OVERRIDE: " + workspace.sharedCfdMediumLabel +
+                                                " | h = " + std::to_string(static_cast<int>(std::round(workspace.sharedCfdAvgH))) + " W/m2K";
+                    ImVec2 txtSize = ImGui::CalcTextSize(overlayBanner.c_str());
+                    float pillW = txtSize.x + 18.0f, pillH = txtSize.y + 10.0f;
+                    ImVec2 pillMin(canvasPos.x + canvasSize.x - pillW - 12.0f, canvasPos.y + 10.0f);
+                    ImVec2 pillMax(pillMin.x + pillW, pillMin.y + pillH);
+                    drawList->AddRectFilled(pillMin, pillMax, IM_COL32(18, 78, 112, 230), 4.0f);
+                    drawList->AddRect(pillMin, pillMax, IM_COL32(85, 200, 255, 240), 4.0f);
+                    drawList->AddText(ImVec2(pillMin.x + 9.0f, pillMin.y + 5.0f),
+                                      IM_COL32(225, 248, 255, 255), overlayBanner.c_str());
+                }
+                drawList->PopClipRect();
+                ImGui::Dummy(canvasSize);
+
+                int nzEff = std::max(1, workspace.thermalSolver.getTotalSlicesZ());
+                int totalVoxels = cfg.nx * cfg.ny * nzEff;
+		const char* thermalBackend = (totalVoxels >= 1500) ? "OMP ILU(0)-BiCGSTAB"
+                           : (totalVoxels >= 300)   ? "BTF+AMD KLU"
+                                                    : "Left-Looking CSR LU";
+                ImGui::Text("3D FVM: %dx%dx%d [%s] | Power: %.2f mW | Layer %d Peak: %.2f K (Min: %.2f K) | Die Max: %.2f K (+%.2f K)",
+                            cfg.nx, cfg.ny, nzEff, thermalBackend,
+                            workspace.totalDiePowerW * 1e3,
+                            workspace.thermalSettings.selectedLayerZ, layerMaxK, layerMinK,
+                            workspace.thermalSolver.getMaxTempK(),
+                            workspace.thermalSolver.getMaxTempK() - cfg.ambientTempK);
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 2: 3D HIGH-FREQUENCY EM SIMULATOR (SPICE CO-SIMULATED)
+            // ================================================================
+            if (ImGui::BeginTabItem("HFSS 3D EM Simulator")) {
+                static float emYawDeg = -38.0f;
+                static float emPitchDeg = 26.0f;
+                static bool showLobes = true;
+                static bool showSurfaceE = true;
+                static bool animateEmWave = false;
+                static float emWavePhaseDeg = 0.0f;
+
+                static std::array<char, 256> layoutFilePath = { "board_layout.kicad_pcb" };
+                static std::string layoutStatusMsg = "Ready";
+
+                const char* presets[] = {
+                    "Active Schematic PCB (Live)",
+                    "Imported Layout (.kicad_pcb/.gbr/.gds)",
+                    "2x4 Patch Array (62 GHz)",
+                    "5-Way Radial Divider",
+                    "4x6 Phased Array Grid"
+                };
+                ImGui::SetNextItemWidth(205.0f);
+                if (ImGui::Combo("Structure", &workspace.emSettings.structureIdx, presets, 5)) {
+                    workspace.invalidateAllCaches();
+                }
+            
+                const char* emMeshPresets[] = {
+                    "Mesh: Fast 20x15x6 (5.2k DOFs)",
+                    "Mesh: Standard 40x30x12 (47k DOFs)",
+                    "Mesh: Fine 64x48x28 (267k DOFs)"
+                };
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(195.0f);
+                if (ImGui::Combo("##EmMesh", &workspace.emSettings.meshPresetIdx, emMeshPresets, 3)) {
+                    workspace.invalidateAllCaches();
+                }
+
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(85.0f);
+                ImGui::SliderFloat("Freq", &workspace.emSettings.freqGHz, 1.0f, 100.0f, "%.1f GHz");
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(75.0f);
+                if (ImGui::SliderFloat("Steer", &workspace.emSettings.steerThetaDeg, -45.0f, 45.0f, "%.0f deg")) {
+                    workspace.applyInstantBeamSteer(static_cast<double>(workspace.emSettings.steerThetaDeg));
+                }
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(65.0f);
+                ImGui::SliderFloat("Yaw", &emYawDeg, -85.0f, 85.0f, "%.0f");
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(65.0f);
+                ImGui::SliderFloat("Pitch", &emPitchDeg, 12.0f, 65.0f, "%.0f");
+                ImGui::SameLine();
+
+                ImGui::Checkbox("3D Lobes", &showLobes);
+                ImGui::SameLine();
+                ImGui::Checkbox("|E| Field", &showSurfaceE);
+                ImGui::SameLine();
+
+                ImGui::Checkbox("Animate Wave", &animateEmWave);
+                if (animateEmWave) {
+                    emWavePhaseDeg = std::fmod(emWavePhaseDeg + ImGui::GetIO().DeltaTime * 240.0f, 360.0f);
+                }
+                ImGui::SameLine();
+
+                if (ImGui::Checkbox("S11->AC", &workspace.emSettings.backAnnotateToAc)) {
+                    workspace.invalidateAllCaches();
+                    if (!workspace.emSettings.backAnnotateToAc && netlistPtr) {
+                        netlistPtr->setEmBackAnnotation(NetNode{0}, NetNode{0}, nullptr, false);
+                        workspace.acBodeFreqGhz.clear();
+                        workspace.acBodeMagDb.clear();
+                    }
+                }
+
+                if (netlistPtr && netlistPtr->getNumNodes() >= 1) {
+                    int numNodes = netlistPtr->getNumNodes();
+                    if (workspace.emSettings.portPosNodeId < 1 || workspace.emSettings.portPosNodeId > numNodes) {
+                        workspace.emSettings.portPosNodeId = numNodes;
+                    }
+                    if (workspace.emSettings.portNegNodeId < 0 || workspace.emSettings.portNegNodeId > numNodes ||
+                        workspace.emSettings.portNegNodeId == workspace.emSettings.portPosNodeId) {
+                        workspace.emSettings.portNegNodeId = 0;
+                    }
+
+                    auto formatNodeShort = [&](int nodeId) -> std::string {
+                        if (nodeId == 0) return "GND";
+                        std::string lbl = netlistPtr->getNodeName(NetNode{nodeId});
+                        if (lbl.rfind("Node_", 0) == 0) return "N:" + lbl.substr(5);
+                        return lbl;
+                    };
+
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(72.0f);
+                    if (ImGui::BeginCombo("Port+", formatNodeShort(workspace.emSettings.portPosNodeId).c_str())) {
+                        for (int n = 1; n <= numNodes; ++n) {
+                            std::string itemLabel = formatNodeShort(n) + " (idx " + std::to_string(n) + ")";
+                            if (ImGui::Selectable(itemLabel.c_str(), workspace.emSettings.portPosNodeId == n)) {
+                                workspace.emSettings.portPosNodeId = n;
+                                if (workspace.emSettings.portNegNodeId == n) workspace.emSettings.portNegNodeId = 0;
+                                workspace.invalidateAllCaches();
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(72.0f);
+                    if (ImGui::BeginCombo("Port-", formatNodeShort(workspace.emSettings.portNegNodeId).c_str())) {
+                        for (int n = 0; n <= numNodes; ++n) {
+                            if (n == workspace.emSettings.portPosNodeId) continue;
+                            std::string itemLabel = (n == 0) ? "GND (0)" : (formatNodeShort(n) + " (idx " + std::to_string(n) + ")");
+                            if (ImGui::Selectable(itemLabel.c_str(), workspace.emSettings.portNegNodeId == n)) {
+                                workspace.emSettings.portNegNodeId = n;
+                                workspace.invalidateAllCaches();
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+
+                ImGui::SameLine();
+                if (ImGui::Button("Export .s1p")) {
+                    workspace.emSolver.exportTouchstoneS1p("freyalab_em_port1.s1p");
+                }
+
+                // CAD Layout Import / Export Bar
+                ImGui::SetNextItemWidth(210.0f);
+                ImGui::InputText("##LayoutPath", layoutFilePath.data(), layoutFilePath.size());
+                ImGui::SameLine();
+                if (ImGui::Button("Import Layout")) {
+                    workspace.importCadLayout(layoutFilePath.data(), layoutStatusMsg);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export .kicad_pcb")) {
+                    LayoutDesign exp = (workspace.emSettings.structureIdx == 1 && !workspace.importedCopperMask.empty())
+                                       ? workspace.activeLayoutDesign
+                                       : buildLayoutDesignFromSchematic(visualComponents);
+                    layoutStatusMsg = LayoutGeometryEngine::exportKiCadPcb("freyalab_export.kicad_pcb", exp)
+                                      ? "Exported freyalab_export.kicad_pcb" : "Export failed";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export .gbr")) {
+                    LayoutDesign exp = (workspace.emSettings.structureIdx == 1 && !workspace.importedCopperMask.empty())
+                                       ? workspace.activeLayoutDesign
+                                       : buildLayoutDesignFromSchematic(visualComponents);
+                    layoutStatusMsg = LayoutGeometryEngine::exportGerberRs274x("freyalab_export_F_Cu.gbr", exp, 0)
+                                      ? "Exported freyalab_export_F_Cu.gbr" : "Export failed";
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Export .gds")) {
+                    LayoutDesign exp = (workspace.emSettings.structureIdx == 1 && !workspace.importedCopperMask.empty())
+                                       ? workspace.activeLayoutDesign
+                                       : buildLayoutDesignFromSchematic(visualComponents);
+                    layoutStatusMsg = LayoutGeometryEngine::exportGdsii("freyalab_export.gds", exp)
+                                      ? "Exported freyalab_export.gds" : "Export failed";
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("| %s", layoutStatusMsg.c_str());
+
+                bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                workspace.updateElectromagnetics(buildLayoutHints(), stimV, isAcStim);
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                float totalH = std::max(140.0f, avail.y - 46.0f);
+                ImVec2 originPos = ImGui::GetCursorScreenPos();
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+                float emCanvasW = workspace.emSettings.backAnnotateToAc ? (avail.x * 0.62f - 4.0f) : avail.x;
+                ImVec2 emCanvasSize(emCanvasW, totalH);
+
+                drawList->AddRectFilled(originPos, ImVec2(originPos.x + emCanvasSize.x, originPos.y + emCanvasSize.y),
+                                        IM_COL32(34, 38, 48, 255), 4.0f);
+                drawList->PushClipRect(originPos, ImVec2(originPos.x + emCanvasSize.x, originPos.y + emCanvasSize.y), true);
+                float wavePhaseRad = emWavePhaseDeg * static_cast<float>(M_PI) / 180.0f;
+                renderHfss3dRadiationAndFieldMap(
+                    drawList, originPos, emCanvasSize,
+                    workspace.latestEmResult, workspace.emSolver.getConfig(),
+                    emYawDeg, emPitchDeg, showLobes, showSurfaceE,
+                    animateEmWave, wavePhaseRad
+                );
+
+                drawList->PopClipRect();
+
+                if (workspace.emSettings.backAnnotateToAc) {
+                    ImVec2 bodeOrigin(originPos.x + emCanvasW + 8.0f, originPos.y);
+                    ImVec2 bodeSize(avail.x - emCanvasW - 8.0f, totalH);
+                    drawList->PushClipRect(bodeOrigin, ImVec2(bodeOrigin.x + bodeSize.x, bodeOrigin.y + bodeSize.y), true);
+                    renderInlineAcBodePreview(drawList, bodeOrigin, bodeSize,
+                                              workspace.acBodeFreqGhz, workspace.acBodeMagDb,
+                                              workspace.emSettings.freqGHz);
+                    drawList->PopClipRect();
+                }
+
+                ImGui::Dummy(ImVec2(avail.x, totalH));
+                ImGui::Text("3D Maxwell Edge-FEM (%d DOFs) [%s] | Z_load: %.1f Ohm | S11: %.2f dB | Gain: %.2f dBi | Max |E|: %.2e V/m",
+                            workspace.latestEmResult.activeUnknowns,
+                            workspace.emSettings.backAnnotateToAc ? "S11->AC Active" : "Open-Loop",
+                            workspace.coupledZLoadOhms,
+                            workspace.latestEmResult.s11Db,
+                            workspace.latestEmResult.realizedGainDb,
+                            workspace.latestEmResult.maxEFieldVm);
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 3: 3D NAVIER-STOKES CFD CONJUGATE HEAT TRANSFER
+            // ================================================================
+            if (ImGui::BeginTabItem("CFD Conjugate Cooling")) {
+                static float cfdYawDeg = -34.0f;
+                static float cfdPitchDeg = 28.0f;
+                static bool showStreams = true;
+
+                const char* mediaNames[] = {
+                    "Forced Air Heatsink (k=0.026)",
+                    "Water Microchannel (k=0.606)",
+                    "Dielectric FC-72 Immersion"
+                };
+                ImGui::SetNextItemWidth(195.0f);
+                if (ImGui::Combo("Coolant", &workspace.cfdSettings.mediumIdx, mediaNames, 3)) {
+                    workspace.invalidateAllCaches();
+                }
+                const char* cfdMeshPresets[] = {
+                    "Mesh: 28x20x5 (2.8k - KLU)",
+                    "Mesh: 80x60x52 (250k - OMP BiCGSTAB)"
+                };
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(175.0f);
+                if (ImGui::Combo("##CfdMesh", &workspace.cfdSettings.meshPresetIdx, cfdMeshPresets, 2)) {
+                    workspace.invalidateAllCaches();
+                }
+
+                const char* flowPresets[] = { "Weak (0.5 m/s)", "Medium (3.0 m/s)", "Strong (12.0 m/s)", "Custom" };
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(130.0f);
+                if (ImGui::Combo("Fan/Pump", &workspace.cfdSettings.flowStrengthIdx, flowPresets, 4)) {
+                    if (workspace.cfdSettings.flowStrengthIdx == 0) workspace.cfdSettings.inletVelocityMs = 0.5f;
+                    else if (workspace.cfdSettings.flowStrengthIdx == 1) workspace.cfdSettings.inletVelocityMs = 3.0f;
+                    else if (workspace.cfdSettings.flowStrengthIdx == 2) workspace.cfdSettings.inletVelocityMs = 12.0f;
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(85.0f);
+                if (ImGui::SliderFloat("Flow", &workspace.cfdSettings.inletVelocityMs, 0.1f, 15.0f, "%.1f m/s")) {
+                    workspace.cfdSettings.flowStrengthIdx = 3;
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(85.0f);
+                if (ImGui::SliderFloat("T_in", &workspace.cfdSettings.inletTempC, 5.0f, 65.0f, "%.1f C")) {
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(70.0f);
+                ImGui::SliderFloat("Yaw", &cfdYawDeg, -85.0f, 85.0f, "%.0f");
+                ImGui::SameLine();
+
+                ImGui::Checkbox("Streamlines", &showStreams);
+                ImGui::SameLine();
+
+                if (ImGui::Checkbox("Cool Tab 2 EM", &workspace.cfdSettings.coolTab2Em)) {
+                    workspace.invalidateAllCaches();
+                }
+
+                auto hints = buildLayoutHints();
+                bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                workspace.updateElectroThermal(hints, stimV, isAcStim);
+                workspace.updateFluidThermalCfd(hints);
+
+                // Transient Cool-Down Playback Controls (Red/Orange Uncooled -> Blue Cooled over t = 0 .. t_95%)
+                static bool cooldownPlaying = true;
+                static float cooldownSimTimeSec = 0.0f;
+                static double lastCooldownFrameWall = 0.0;
+
+                double nowWall = glfwGetTime();
+                double dtWall = (lastCooldownFrameWall > 0.0) ? std::min(0.1, nowWall - lastCooldownFrameWall) : 0.0;
+                lastCooldownFrameWall = nowWall;
+
+                float maxCooldownTime = std::max(0.5f, static_cast<float>(workspace.latestCfdResult.cooldownTime95Sec));
+                if (cooldownPlaying) {
+                    // Advance at 3x real-time so multi-second cool-down completes smoothly in ~4-6 seconds
+                    cooldownSimTimeSec += static_cast<float>(dtWall * 3.0);
+                    if (cooldownSimTimeSec > maxCooldownTime) {
+                        cooldownSimTimeSec = maxCooldownTime;
+                        cooldownPlaying = false;
+                    }
+                }
+
+                if (ImGui::SmallButton("Replay Cool-Down")) {
+                    cooldownSimTimeSec = 0.0f;
+                    cooldownPlaying = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(cooldownPlaying ? "Pause" : "Resume")) {
+                    cooldownPlaying = !cooldownPlaying;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SliderFloat("Cool Time", &cooldownSimTimeSec, 0.0f, maxCooldownTime, "%.2f s");
+                ImGui::SameLine();
+                ImGui::TextDisabled("/ t95%% = %.2f s", maxCooldownTime);
+
+                // Build time-interpolated die temperature field T(x,y,t) = T_cooled + (T_hot - T_cooled) * exp(-t / tau)
+                CfdSimulationResult animatedCfdRes = workspace.latestCfdResult;
+                const auto& cfdCfg = workspace.cfdSolver.getConfig();
+                const auto& thCfg  = workspace.thermalSolver.getConfig();
+                std::vector<double> hotSlice = workspace.thermalSolver.getLayerSliceK(0);
+
+                double tau = std::max(1e-3, workspace.latestCfdResult.thermalTimeConstantSec);
+                double decay = std::exp(-static_cast<double>(cooldownSimTimeSec) / tau);
+
+                if (!hotSlice.empty() && thCfg.nx >= 2 && thCfg.ny >= 2 &&
+                    animatedCfdRes.cooledDieTempK.size() == static_cast<size_t>(cfdCfg.nx * cfdCfg.ny)) {
+                    double transientPeakK = cfdCfg.inletTempK;
+                    for (int iy = 0; iy < cfdCfg.ny; ++iy) {
+                        double vNorm = static_cast<double>(iy) / std::max(1, cfdCfg.ny - 1);
+                        int ty = std::max(0, std::min(thCfg.ny - 1, static_cast<int>(std::round(vNorm * (thCfg.ny - 1)))));
+                        for (int ix = 0; ix < cfdCfg.nx; ++ix) {
+                            double uNorm = static_cast<double>(ix) / std::max(1, cfdCfg.nx - 1);
+                            int tx = std::max(0, std::min(thCfg.nx - 1, static_cast<int>(std::round(uNorm * (thCfg.nx - 1)))));
+
+                            double tHot  = hotSlice[ty * thCfg.nx + tx];
+                            double tCool = workspace.latestCfdResult.cooledDieTempK[iy * cfdCfg.nx + ix];
+                            double tNow  = tCool + (tHot - tCool) * decay;
+                            animatedCfdRes.cooledDieTempK[iy * cfdCfg.nx + ix] = tNow;
+                            transientPeakK = std::max(transientPeakK, tNow);
+                        }
+                    }
+                    // Keep colorbar anchored to initial uncooled peak so the die visibly transitions from Red -> Blue
+                    animatedCfdRes.peakDieTempCooledK = std::max(transientPeakK, workspace.thermalSolver.getMaxTempK());
+                }
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 canvasSize(avail.x, std::max(140.0f, avail.y - 22.0f));
+                ImVec2 canvasPos = ImGui::GetCursorScreenPos();
+
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y),
+                                        IM_COL32(26, 32, 42, 255), 4.0f);
+                drawList->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
+                renderCfdConjugateCoolingMap(
+                    drawList, canvasPos, canvasSize,
+                    animatedCfdRes, cfdCfg,
+                    workspace.activeHeatSources,
+                    cfdYawDeg, cfdPitchDeg, showStreams
+                );
+                drawList->PopClipRect();
+                ImGui::Dummy(canvasSize);
+
+                ImGui::Text("3D Navier-Stokes CHT (%d cells, %d SIMPLE iters, res=%.1e) | h_avg: %.1f W/m2K | Cooled Peak T: %.2f K | dP: %.1f Pa | Pump: %.2f mW",
+                            workspace.latestCfdResult.activeCells,
+                            workspace.latestCfdResult.simpleIterations,
+                            workspace.latestCfdResult.continuityResidual,
+                            workspace.latestCfdResult.avgConvectiveCoeffWm2K,
+                            workspace.latestCfdResult.peakDieTempCooledK,
+                            workspace.latestCfdResult.pressureDropPa,
+                            workspace.latestCfdResult.pumpingPowerMw);
+		/*ImGui::Text("3D Navier-Stokes CHT (%d cells, %d SIMPLE iters, res=%.1e) | h_avg: %.1f W/m2K | Cooled Peak T: %.2f K |  Cool-Down t95%%: %.2f s  | dP: %.1f Pa | Pump: %.2f mW",
+                            cfdResult.activeCells,
+                            cfdResult.simpleIterations,
+                            cfdResult.continuityResidual,
+                            cfdResult.avgConvectiveCoeffWm2K,
+                            cfdResult.peakDieTempCooledK,
+			    cfdResult.cooldownTime95Sec,
+                            cfdResult.pressureDropPa,
+                            cfdResult.pumpingPowerMw);*/
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 4: TRUE 3D OPENGL FBO — 6-LAYER IC STACKUP + 3D CFD PLUMES
+            // ================================================================
+            if (ImGui::BeginTabItem("3D Thermal & CFD Studio")) {
+                static int viewModeIdx = 0;
+                static float explodeGap = 0.085f;
+                static float camYaw3D = -36.0f, camPitch3D = 26.0f, camDist3D = 1.85f;
+                static bool showHeatsinkFins = true;
+
+                const char* modes[] = {
+                    "Coupled: 6-Layer 3D IC + CFD Plumes",
+                    "6-Layer 3D IC Stackup (Exploded)",
+                    "3D CFD Channel Plumes & Streamlines"
+                };
+                ImGui::SetNextItemWidth(245.0f);
+                ImGui::Combo("Scene", &viewModeIdx, modes, 3);
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(105.0f);
+                ImGui::SliderFloat("Explode", &explodeGap, 0.01f, 0.20f, "%.2f");
+                ImGui::SameLine();
+                ImGui::Checkbox("Heatsink Fins", &showHeatsinkFins);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset Cam")) {
+                    camYaw3D = -36.0f; camPitch3D = 26.0f; camDist3D = 1.85f;
+                }
+
+                auto hints = buildLayoutHints();
+                bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                workspace.updateElectroThermal(hints, stimV, isAcStim);
+                if (!workspace.hasCfdResult) workspace.updateFluidThermalCfd(hints);
+
+                // Transient 3D Stackup Cool-Down Controls (Red/Orange Uncooled -> Blue Cooled)
+                static bool tab4CooldownPlaying = false;
+                static float tab4CoolTimeSec = 0.0f;
+                static double tab4LastWallTime = 0.0;
+
+                double nowWall4 = glfwGetTime();
+                double dtWall4 = (tab4LastWallTime > 0.0) ? std::min(0.1, nowWall4 - tab4LastWallTime) : 0.0;
+                tab4LastWallTime = nowWall4;
+
+                float maxCoolSec4 = std::max(0.5f, static_cast<float>(workspace.latestCfdResult.cooldownTime95Sec));
+                if (tab4CooldownPlaying) {
+                    tab4CoolTimeSec += static_cast<float>(dtWall4 * 3.0);
+                    if (tab4CoolTimeSec > maxCoolSec4) {
+                        tab4CoolTimeSec = maxCoolSec4;
+                        tab4CooldownPlaying = false;
+                    }
+                }
+
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Replay Cool-Down")) {
+                    tab4CoolTimeSec = 0.0f;
+                    tab4CooldownPlaying = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(tab4CooldownPlaying ? "Pause" : "Resume")) {
+                    tab4CooldownPlaying = !tab4CooldownPlaying;
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(130.0f);
+                ImGui::SliderFloat("##Tab4CoolTime", &tab4CoolTimeSec, 0.0f, maxCoolSec4, "t=%.2fs");
+
+                std::vector<Vertex3DPhong> sceneTris;
+                const auto& tCfg = workspace.thermalSolver.getConfig();
+                const auto& cCfg = workspace.cfdSolver.getConfig();
+                int nx = tCfg.nx, ny = tCfg.ny;
+                int numSlices = workspace.thermalSolver.getTotalSlicesZ();
+                double minT = workspace.thermalSolver.getMinTempK();
+                double spanT = std::max(workspace.thermalSolver.getMaxTempK() - minT, 0.25);
+
+                double tau4 = std::max(1e-3, workspace.latestCfdResult.thermalTimeConstantSec);
+                double decay4 = std::exp(-static_cast<double>(tab4CoolTimeSec) / tau4);
+                std::vector<double> dieHot0 = workspace.thermalSolver.getLayerSliceK(0);
+                double live3DPeakK = minT;
+
+                auto evalCooledSliceCell = [&](const std::vector<double>& slice, int iz, int ix, int iy) -> double {
+                    double tHotCell = slice[iy * nx + ix];
+                    if (!workspace.hasCfdResult || dieHot0.empty() || cCfg.nx < 2 || cCfg.ny < 2 ||
+                        workspace.latestCfdResult.cooledDieTempK.size() != static_cast<size_t>(cCfg.nx * cCfg.ny)) {
+                        return tHotCell;
+                    }
+                    double uNorm = static_cast<double>(ix) / std::max(1, nx - 1);
+                    double vNorm = static_cast<double>(iy) / std::max(1, ny - 1);
+                    int cx = std::max(0, std::min(cCfg.nx - 1, static_cast<int>(std::round(uNorm * (cCfg.nx - 1)))));
+                    int cy = std::max(0, std::min(cCfg.ny - 1, static_cast<int>(std::round(vNorm * (cCfg.ny - 1)))));
+
+                    double tHot0  = dieHot0[iy * nx + ix];
+                    double tCool0 = workspace.latestCfdResult.cooledDieTempK[cy * cCfg.nx + cx];
+                    double hotRise0  = std::max(tHot0 - tCfg.ambientTempK, 1e-3);
+                    double coolRatio = std::max(0.0, std::min(1.0, (tCool0 - cCfg.inletTempK) / hotRise0));
+
+                    double tCoolCell = (iz == 0)
+                        ? tCool0
+                        : (cCfg.inletTempK + (tHotCell - tCfg.ambientTempK) * coolRatio);
+
+                    return tCoolCell + (tHotCell - tCoolCell) * decay4;
+                };
+
+                if (viewModeIdx == 0 || viewModeIdx == 1) {
+                    for (int iz = 0; iz < numSlices; ++iz) {
+                        std::vector<double> slice = workspace.thermalSolver.getLayerSliceK(iz);
+                        float zBase = -0.22f + iz * explodeGap;
+                        for (int iy = 0; iy < ny - 1; ++iy) {
+                            float y0 = -0.55f + 1.10f * (static_cast<float>(iy) / (ny - 1));
+                            float y1 = -0.55f + 1.10f * (static_cast<float>(iy + 1) / (ny - 1));
+                            for (int ix = 0; ix < nx - 1; ++ix) {
+                                float x0 = -0.75f + 1.50f * (static_cast<float>(ix) / (nx - 1));
+                                float x1 = -0.75f + 1.50f * (static_cast<float>(ix + 1) / (nx - 1));
+
+                                double k00 = evalCooledSliceCell(slice, iz, ix, iy);
+                                double k10 = evalCooledSliceCell(slice, iz, ix + 1, iy);
+                                double k11 = evalCooledSliceCell(slice, iz, ix + 1, iy + 1);
+                                double k01 = evalCooledSliceCell(slice, iz, ix, iy + 1);
+                                live3DPeakK = std::max({ live3DPeakK, k00, k10, k11, k01 });
+
+                                double t00 = (k00 - minT) / spanT;
+                                double t10 = (k10 - minT) / spanT;
+                                double t11 = (k11 - minT) / spanT;
+                                double t01 = (k01 - minT) / spanT;
+                                float relief = (iz == 0) ? 0.045f : 0.018f;
+                                std::array<float, 3> p0 = { x0, y0, zBase + static_cast<float>(t00) * relief };
+                                std::array<float, 3> p1 = { x1, y0, zBase + static_cast<float>(t10) * relief };
+                                std::array<float, 3> p2 = { x1, y1, zBase + static_cast<float>(t11) * relief };
+                                std::array<float, 3> p3 = { x0, y1, zBase + static_cast<float>(t01) * relief };
+                                float r, g, b;
+                                jetRgbFloat(0.25 * (t00 + t10 + t11 + t01), r, g, b);
+                                appendLitQuad(sceneTris, p0.data(), p1.data(), p2.data(), p3.data(), r, g, b, 1.0f);
+                            }
+                        }
+                    }
+
+                    if (showHeatsinkFins) {
+                        float zFinBase = -0.22f + (numSlices - 1) * explodeGap + 0.015f;
+                        int numFins = 9;
+                        for (int f = 0; f < numFins; ++f) {
+                            float fy = -0.48f + (0.96f * f) / (numFins - 1);
+                            appendLitBox(sceneTris, -0.72f, fy - 0.016f, zFinBase,
+                                         0.72f, fy + 0.016f, zFinBase + 0.095f,
+                                         0.62f, 0.72f, 0.84f);
+                        }
+                    }
+                }
+
+                if ((viewModeIdx == 0 || viewModeIdx == 2) && workspace.hasCfdResult) {
+                    float zStreamBase = (viewModeIdx == 0) ? (-0.22f + (numSlices - 1) * explodeGap + 0.03f) : -0.10f;
+                    float zStreamSpan = (viewModeIdx == 0) ? 0.22f : 0.42f;
+                    double fMin = 300.15;
+                    double fSpan = std::max(workspace.latestCfdResult.maxFluidTempK - fMin, 0.25);
+                    for (const auto& line : workspace.latestCfdResult.streamlines) {
+                        for (size_t i = 0; i + 1 < line.size(); ++i) {
+                            float xA = -0.75f + 1.50f * static_cast<float>(line[i].u);
+                            float yA = -0.55f + 1.10f * static_cast<float>(line[i].v);
+                            float zA = zStreamBase + zStreamSpan * static_cast<float>(line[i].w);
+                            float xB = -0.75f + 1.50f * static_cast<float>(line[i + 1].u);
+                            float yB = -0.55f + 1.10f * static_cast<float>(line[i + 1].v);
+                            float zB = zStreamBase + zStreamSpan * static_cast<float>(line[i + 1].w);
+                            float r, g, b;
+                            jetRgbFloat((line[i].tempK - fMin) / fSpan, r, g, b);
+                            float hw = 0.014f;
+                            std::array<float, 3> q0 = { xA, yA - hw, zA };
+                            std::array<float, 3> q1 = { xB, yB - hw, zB };
+                            std::array<float, 3> q2 = { xB, yB + hw, zB };
+                            std::array<float, 3> q3 = { xA, yA + hw, zA };
+                            appendLitQuad(sceneTris, q0.data(), q1.data(), q2.data(), q3.data(), r, g, b, 1.0f);
+                        }
+                    }
+                }
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 viewSize(avail.x, std::max(140.0f, avail.y - 22.0f));
+                phong3dRenderer.ensureInitialized();
+                phong3dRenderer.resizeFbo(static_cast<int>(viewSize.x), static_cast<int>(viewSize.y));
+                phong3dRenderer.renderMesh(sceneTris, camYaw3D, camPitch3D, camDist3D, 36.0f);
+
+                ImVec2 imgPos = ImGui::GetCursorScreenPos();
+                ImGui::Image((ImTextureID)(intptr_t)phong3dRenderer.colorTex, viewSize, ImVec2(0, 1), ImVec2(1, 0));
+                ImGui::SetCursorScreenPos(imgPos);
+                ImGui::InvisibleButton("##3dThermalOrbitZone", viewSize);
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    camYaw3D   -= ImGui::GetIO().MouseDelta.x * 0.55f;
+                    camPitch3D  = std::max(-80.0f, std::min(85.0f, camPitch3D + ImGui::GetIO().MouseDelta.y * 0.45f));
+                }
+                if (ImGui::IsItemHovered()) {
+                    camDist3D = std::max(0.75f, std::min(5.0f, camDist3D - ImGui::GetIO().MouseWheel * 0.15f));
+                }
+
+                ImGui::Text("3D OpenGL FBO (%d tris) | Uncooled Peak: %.2f K | Live Peak T(t): %.2f K | Steady Cooled: %.2f K | Drag: Orbit, Wheel: Zoom",
+                            static_cast<int>(sceneTris.size() / 3),
+                            workspace.thermalSolver.getMaxTempK(),
+                            live3DPeakK,
+                            workspace.latestCfdResult.peakDieTempCooledK);
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 5: TRUE 3D OPENGL FBO — HFSS 3D RADIATION LOBES & PCB SUBSTRATE
+            // ================================================================
+            if (ImGui::BeginTabItem("3D HFSS Radiation Studio")) {
+                static float emCamYaw = -40.0f, emCamPitch = 28.0f, emCamDist = 1.95f;
+                static float lobeScale = 0.65f;
+                static bool showSubstrate3D = true;
+                static bool animate3dWave = false;
+                static float wave3dPhaseDeg = 0.0f;
+
+                ImGui::SetNextItemWidth(120.0f);
+                ImGui::SliderFloat("Lobe Scale", &lobeScale, 0.25f, 1.15f, "%.2f");
+                ImGui::SameLine();
+                ImGui::Checkbox("3D PCB & Traces", &showSubstrate3D);
+                ImGui::SameLine();
+                ImGui::Checkbox("Animate Wave", &animate3dWave);
+                if (animate3dWave) {
+                    wave3dPhaseDeg = std::fmod(wave3dPhaseDeg + ImGui::GetIO().DeltaTime * 240.0f, 360.0f);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Reset 3D View")) {
+                    emCamYaw = -40.0f; emCamPitch = 28.0f; emCamDist = 1.95f;
+                }
+
+                if (!workspace.hasEmResult) {
+                    bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                    double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                    workspace.updateElectromagnetics(buildLayoutHints(), stimV, isAcStim);
+                }
+
+                std::vector<Vertex3DPhong> emTris;
+                const auto& emRes = workspace.latestEmResult;
+
+                double phaseRad3D = static_cast<double>(wave3dPhaseDeg) * M_PI / 180.0;
+
+                if (showSubstrate3D) {
+                    appendLitBox(emTris, -0.72f, -0.56f, -0.06f, 0.72f, 0.56f, 0.0f, 0.14f, 0.34f, 0.24f);
+                    int nx = workspace.emSolver.getConfig().nx;
+                    int ny = workspace.emSolver.getConfig().ny;
+                    double maxE = std::max(emRes.maxEFieldVm, 1e-6);
+
+                    if (emRes.conductorMask.size() == static_cast<size_t>(nx * ny)) {
+                        for (int j = 0; j < ny; ++j) {
+                            for (int i = 0; i < nx; ++i) {
+                                int idx = j * nx + i;
+                                if (emRes.conductorMask[idx] > 0.5) {
+                                    float x0 = -0.72f + (1.44f * i) / nx, x1 = -0.72f + (1.44f * (i + 1)) / nx;
+                                    float y0 = -0.56f + (1.12f * j) / ny, y1 = -0.56f + (1.12f * (j + 1)) / ny;
+                                    if (animate3dWave && idx < static_cast<int>(emRes.surfaceEFieldVm.size())) {
+                                        double uFrac = static_cast<double>(i) / std::max(1, nx - 1);
+                                        double vFrac = static_cast<double>(j) / std::max(1, ny - 1);
+                                        double kWave = (0.45 + 0.08 * workspace.emSettings.freqGHz) * 2.0 * M_PI;
+                                        double ripple = 0.5 + 0.5 * std::cos(phaseRad3D - kWave * (uFrac + 0.25 * vFrac));
+                                        double eNorm = (emRes.surfaceEFieldVm[idx] / maxE) * (0.20 + 0.80 * ripple);
+                                        float tr, tg, tb;
+                                        jetRgbFloat(eNorm, tr, tg, tb);
+                                        appendLitBox(emTris, x0, y0, 0.0f, x1, y1, 0.015f, tr, tg, tb);
+                                    } else {
+                                        appendLitBox(emTris, x0, y0, 0.0f, x1, y1, 0.015f, 0.88f, 0.56f, 0.22f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                int nT = emRes.nTheta, nP = emRes.nPhi;
+                if (emRes.farFieldGrid.size() == static_cast<size_t>(nT * nP) && nT >= 2 && nP >= 3) {
+                    auto lobePoint = [&](int it, int ip, std::array<float, 3>& outP, float& gainNorm) {
+                        int ipWrap = ip % nP;
+                        const auto& s = emRes.farFieldGrid[it * nP + ipWrap];
+                        double th = s.thetaDeg * M_PI / 180.0;
+                        double ph = s.phiDeg * M_PI / 180.0;
+                        gainNorm = static_cast<float>(std::max(0.03, s.gainLinear));
+                        double pulse = animate3dWave
+                            ? (0.90 + 0.10 * std::cos(phaseRad3D - 4.5 * gainNorm))
+                            : 1.0;
+                        float r = lobeScale * (0.12f + 0.88f * gainNorm * static_cast<float>(pulse));
+                        outP.at(0) = r * static_cast<float>(std::sin(th) * std::cos(ph));
+                        outP.at(1) = r * static_cast<float>(std::sin(th) * std::sin(ph));
+                        outP.at(2) = 0.02f + r * static_cast<float>(std::cos(th));
+                    };
+                    for (int it = 0; it < nT - 1; ++it) {
+                        for (int ip = 0; ip < nP; ++ip) {
+                            std::array<float, 3> p0, p1, p2, p3;
+                            float g0, g1, g2, g3;
+                            lobePoint(it, ip, p0, g0);
+                            lobePoint(it + 1, ip, p1, g1);
+                            lobePoint(it + 1, ip + 1, p2, g2);
+                            lobePoint(it, ip + 1, p3, g3);
+                            float r, g, b;
+                            double avgG = 0.25 * (g0 + g1 + g2 + g3);
+                            if (animate3dWave) {
+                                avgG *= (0.78 + 0.22 * std::cos(phaseRad3D - 4.0 * avgG));
+                            }
+                            jetRgbFloat(avgG, r, g, b);
+                            appendLitQuad(emTris, p0.data(), p1.data(), p2.data(), p3.data(), r, g, b, 1.0f);
+                        }
+                    }
+                }                
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 viewSize(avail.x, std::max(140.0f, avail.y - 22.0f));
+                phong3dRenderer.ensureInitialized();
+                phong3dRenderer.resizeFbo(static_cast<int>(viewSize.x), static_cast<int>(viewSize.y));
+                phong3dRenderer.renderMesh(emTris, emCamYaw, emCamPitch, emCamDist, 48.0f);
+
+                ImVec2 imgPos = ImGui::GetCursorScreenPos();
+                ImGui::Image((ImTextureID)(intptr_t)phong3dRenderer.colorTex, viewSize, ImVec2(0, 1), ImVec2(1, 0));
+                ImGui::SetCursorScreenPos(imgPos);
+                ImGui::InvisibleButton("##3dHfssOrbitZone", viewSize);
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    emCamYaw   -= ImGui::GetIO().MouseDelta.x * 0.55f;
+                    emCamPitch  = std::max(-80.0f, std::min(85.0f, emCamPitch + ImGui::GetIO().MouseDelta.y * 0.45f));
+                }
+                if (ImGui::IsItemHovered()) {
+                    emCamDist = std::max(0.75f, std::min(5.0f, emCamDist - ImGui::GetIO().MouseWheel * 0.15f));
+                }
+
+                ImGui::Text("3D Huygens OpenGL FBO (%d tris) | Peak Gain: %.2f dBi | S11: %.2f dB | S21: %.2f dB | Drag: Orbit, Wheel: Zoom",
+                            static_cast<int>(emTris.size() / 3), emRes.realizedGainDb, emRes.s11Db, emRes.s21Db);
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 6: .MEASURE WAVEFORM METRICS & MONTE CARLO (.MC) STUDIO
+            // ================================================================
+            if (ImGui::BeginTabItem("Measure & Monte Carlo (.MC)")) {
+                static int mcTrialsInput = 50;
+                static int mcSeedInput = 20261123;
+                static int selectedMetricIdx = 0;
+                static std::array<char, 256> mcDeckPath = { "active_circuit.sp" };
+                static std::string statStatusMsg = "Ready";
+
+                ImGui::SetNextItemWidth(175.0f);
+                ImGui::InputText("##McDeckPath", mcDeckPath.data(), mcDeckPath.size());
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(85.0f);
+                ImGui::InputInt("Trials", &mcTrialsInput, 10, 50);
+                mcTrialsInput = std::max(2, std::min(5000, mcTrialsInput));
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::InputInt("Seed", &mcSeedInput, 0, 0);
+                ImGui::SameLine();
+
+                if (ImGui::Button("Run .MC Sweep")) {
+                    try {
+                        workspace.runMonteCarloSweep(mcDeckPath.data(), mcTrialsInput, static_cast<uint64_t>(std::max(1, mcSeedInput)));
+                        selectedMetricIdx = 0;
+                        statStatusMsg = "Completed " + std::to_string(workspace.latestStatReport.totalRuns) + " MC trials";
+                    } catch (const std::exception& e) {
+                        statStatusMsg = std::string("MC Error: ") + e.what();
+                    }
+                }
+                ImGui::SameLine();
+
+                if (ImGui::Button("Run .ALTER")) {
+                    try {
+                        workspace.runAlterCornerSweep(mcDeckPath.data(), static_cast<uint64_t>(std::max(1, mcSeedInput)));
+                        selectedMetricIdx = 0;
+                        statStatusMsg = "Completed " + std::to_string(workspace.latestStatReport.totalRuns) + " .ALTER corners";
+                    } catch (const std::exception& e) {
+                        statStatusMsg = std::string("ALTER Error: ") + e.what();
+                    }
+                }
+                ImGui::SameLine();
+
+                if (workspace.hasStatReport && ImGui::Button("Export CSV")) {
+                    statStatusMsg = StatisticalSweepRunner::exportReportCsv("freyalab_mc_summary.csv", workspace.latestStatReport)
+                                    ? "Exported freyalab_mc_summary.csv" : "CSV export failed";
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("| %s", statStatusMsg.c_str());
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                float leftW = avail.x * 0.36f;
+
+                ImGui::BeginChild("##ActiveMeasurePane", ImVec2(leftW, avail.y), true);
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Active Run .MEASURE Results");
+                ImGui::Separator();
+
+                if (netlistPtr && !netlistPtr->getMeasureResults().empty()) {
+                    if (ImGui::BeginTable("##MeasTable", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Metric");
+                        ImGui::TableSetupColumn("Value");
+                        ImGui::TableSetupColumn("Status");
+                        ImGui::TableHeadersRow();
+                        for (const auto& m : netlistPtr->getMeasureResults()) {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(m.measureName.c_str());
+                            ImGui::TableSetColumnIndex(1);
+                            if (m.passed) ImGui::Text("%.4g %s", m.value, m.unit.c_str());
+                            else ImGui::TextDisabled("--");
+                            ImGui::TableSetColumnIndex(2);
+                            if (m.passed) ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f), "PASS");
+                            else ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "FAIL");
+                        }
+                        ImGui::EndTable();
+                    }
+                } else {
+                    ImGui::TextWrapped("No .MEASURE results recorded on the active netlist yet.");
+                }
+                ImGui::EndChild();
+
+                ImGui::SameLine();
+
+                ImGui::BeginChild("##McSummaryPane", ImVec2(0.0f, avail.y), true);
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "Statistical Corner & Yield Summary (Mean, Sigma, +/-3 Sigma)");
+                ImGui::Separator();
+
+                if (workspace.hasStatReport && !workspace.latestStatReport.summaries.empty()) {
+                    if (ImGui::BeginTable("##McStatsTable", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Measure");
+                        ImGui::TableSetupColumn("Valid");
+                        ImGui::TableSetupColumn("Mean (mu)");
+                        ImGui::TableSetupColumn("StdDev (sigma)");
+                        ImGui::TableSetupColumn("-3 Sigma");
+                        ImGui::TableSetupColumn("+3 Sigma");
+                        ImGui::TableHeadersRow();
+                        for (int idx = 0; idx < static_cast<int>(workspace.latestStatReport.summaries.size()); ++idx) {
+                            const auto& s = workspace.latestStatReport.summaries[idx];
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            if (ImGui::Selectable(s.measureName.c_str(), selectedMetricIdx == idx, ImGuiSelectableFlags_SpanAllColumns)) {
+                                selectedMetricIdx = idx;
+                            }
+                            ImGui::TableSetColumnIndex(1); ImGui::Text("%d/%d", s.validTrials, workspace.latestStatReport.totalRuns);
+                            ImGui::TableSetColumnIndex(2); ImGui::Text("%.4g %s", s.mean, s.unit.c_str());
+                            ImGui::TableSetColumnIndex(3); ImGui::Text("%.4g", s.stdDev);
+                            ImGui::TableSetColumnIndex(4); ImGui::Text("%.4g", s.minus3Sigma);
+                            ImGui::TableSetColumnIndex(5); ImGui::Text("%.4g", s.plus3Sigma);
+                        }
+                        ImGui::EndTable();
+                    }
+
+                    selectedMetricIdx = std::max(0, std::min(selectedMetricIdx, static_cast<int>(workspace.latestStatReport.summaries.size()) - 1));
+                    const auto& selMetric = workspace.latestStatReport.summaries[selectedMetricIdx];
+                    if (selMetric.samples.size() >= 2) {
+                        constexpr int numBins = 16;
+                        std::array<float, numBins> bins{};
+                        double span = std::max(1e-30, selMetric.maxVal - selMetric.minVal);
+                        for (double v : selMetric.samples) {
+                            int b = static_cast<int>(((v - selMetric.minVal) / span) * (numBins - 1));
+                            b = std::max(0, std::min(numBins - 1, b));
+                            bins[b] += 1.0f;
+                        }
+                        ImGui::Spacing();
+                        std::string histHeader = "Distribution: " + selMetric.measureName +
+                                                 " [Min=" + std::to_string(selMetric.minVal) +
+                                                 ", Max=" + std::to_string(selMetric.maxVal) +
+                                                 " " + selMetric.unit + "]";
+                        ImGui::PlotHistogram(histHeader.c_str(), bins.data(), numBins, 0, nullptr, 0.0f, FLT_MAX,
+                                             ImVec2(ImGui::GetContentRegionAvail().x, std::max(60.0f, ImGui::GetContentRegionAvail().y - 6.0f)));
+                    }
+                } else {
+                    ImGui::TextWrapped("Enter a SPICE deck path with .PARAM GAUSS(...) or .ALTER blocks, then click 'Run .MC Sweep' or 'Run .ALTER'.");
+                }
+                ImGui::EndChild();
+
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
+        }
+        ImGui::End();
+
+        // Swap full viewport back-buffer states
+        glViewport(0, 0, windowWidth, windowHeight);
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(window);
+    }
+
+    // ============================================================================
+    // APPLICATION TERMINATION RECOVERY AND RESOURCE CLEANUP PROTOCOLS
+    // ============================================================================
+    glfwMakeContextCurrent(window);
+    phong3dRenderer.cleanup();
+    visualComponents.clear();
+
+    if (globalVBO != 0) {
+        glDeleteBuffers(1, &globalVBO);
+        globalVBO = 0;
+    }
+    if (globalVAO != 0) {
+        glDeleteVertexArrays(1, &globalVAO);
+        globalVAO = 0;
+    }
+    if (shaderProgram != 0) {
+        glDeleteProgram(shaderProgram);
+        shaderProgram = 0;
+    }
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+
+    ImGui::DestroyContext();
+    ImGui::SetCurrentContext(nullptr);
+
+    glfwDestroyWindow(window);
+    window = nullptr;
+    glfwTerminate();
+
+    std::remove("tmp_gui_netlist.ckt");
+    std::remove("freyalab_live_workspace.cir");
+}
+

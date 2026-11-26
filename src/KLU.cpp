@@ -1,4 +1,4 @@
-// KLU.cpp
+
 #include "freyalab/KLU.h"
 #include <algorithm>
 #include <cmath>
@@ -6,8 +6,33 @@
 #include <stack>
 #include <utility>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace {
 
+struct BlockThreadScratch {
+    int epoch = 1;
+    std::vector<double> workX;
+    std::vector<std::complex<double>> workX_c;
+    std::vector<int> visitedEpoch;
+    std::vector<int> touchedEpoch;
+    std::vector<int> touchedCols;
+    std::vector<int> xi;
+
+    void ensureCapacity(int maxBlockSize) {
+        if (static_cast<int>(workX.size()) < maxBlockSize) {
+            workX.assign(maxBlockSize, 0.0);
+            workX_c.assign(maxBlockSize, std::complex<double>(0.0, 0.0));
+            visitedEpoch.assign(maxBlockSize, 0);
+            touchedEpoch.assign(maxBlockSize, 0);
+            touchedCols.reserve(maxBlockSize);
+            xi.assign(maxBlockSize, 0);
+            epoch = 1;
+        }
+    }
+};
 // ============================================================================
 // 1. MAXIMUM TRANSVERSAL MATCHING (AUGMENTING PATHS) FOR ZERO-FREE DIAGONAL
 // ============================================================================
@@ -396,7 +421,7 @@ KluSymbolicContext KluSolver::analyzeSymbolic(const CsrMatrix& pattern) {
 }
 
 // ============================================================================
-// KLU FAST REAL NUMERIC FACTORIZATION
+// KLU FAST REAL NUMERIC FACTORIZATION (OPENMP PARALLEL BTF BLOCKS)
 // ============================================================================
 bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
     if (!sym.isAnalyzed || sym.n != A.numRows) {
@@ -406,15 +431,23 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
     if (n <= 0) return true;
 
     std::fill(sym.offDiagUpper.values.begin(), sym.offDiagUpper.values.end(), 0.0);
+    const int numBlocks = static_cast<int>(sym.blocks.size());
+
     std::vector<int> vertToBlock(n, 0);
-    for (int bIdx = 0; bIdx < static_cast<int>(sym.blocks.size()); ++bIdx) {
+    for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
         const auto& blk = sym.blocks[bIdx];
         for (int k = 0; k < blk.size; ++k) {
             vertToBlock[blk.startIdx + k] = bIdx;
         }
     }
 
-    for (int bIdx = 0; bIdx < static_cast<int>(sym.blocks.size()); ++bIdx) {
+    const int maxBlkSz = sym.maxBlockSize;
+
+    #pragma omp parallel for schedule(dynamic, 1) if(numBlocks >= 16 && n >= 300)
+    for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
+        thread_local BlockThreadScratch scratch;
+        scratch.ensureCapacity(maxBlkSz);
+
         auto& blk = sym.blocks[bIdx];
         int bStart = blk.startIdx;
         int bSize  = blk.size;
@@ -493,35 +526,39 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
         blk.localPivotRow.resize(bSize);
 
         for (int k = 0; k < bSize; ++k) {
-            int epoch = ++sym.currentEpoch;
+            int epoch = ++scratch.epoch;
+            if (epoch >= 1000000000) {
+                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.end(), 0);
+                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.end(), 0);
+                scratch.epoch = 1;
+                epoch = 1;
+            }
             int top = bSize;
-            sym.touchedCols.clear();
+            scratch.touchedCols.clear();
 
             auto markAndAccumulate = [&](int row, double val) {
-                if (sym.touchedEpoch[row] != epoch) {
-                    sym.touchedEpoch[row] = epoch;
-                    sym.workX[row] = val;
-                    sym.touchedCols.push_back(row);
+                if (scratch.touchedEpoch[row] != epoch) {
+                    scratch.touchedEpoch[row] = epoch;
+                    scratch.workX[row] = val;
+                    scratch.touchedCols.push_back(row);
                 } else {
-                    sym.workX[row] += val;
+                    scratch.workX[row] += val;
                 }
             };
 
-            // 1. Scatter column k entries & find topological reach across already-pivoted rows
             for (const auto& entry : colEntries[k]) {
                 int r = entry.first;
                 markAndAccumulate(r, entry.second);
                 int step = rowToStep[r];
-                if (step != -1 && sym.visitedEpoch[step] != epoch) {
-                    blockReachDfsCol(step, lRows, sym.visitedEpoch, epoch, sym.xi, top);
+                if (step != -1 && scratch.visitedEpoch[step] != epoch) {
+                    blockReachDfsCol(step, lRows, scratch.visitedEpoch, epoch, scratch.xi, top);
                 }
             }
 
-            // 2. Triangular solve L(:, 0..k-1) * x = a_k in topological order
             for (int idx = top; idx < bSize; ++idx) {
-                int j = sym.xi[idx];
+                int j = scratch.xi[idx];
                 int pivRow = blk.localPivotRow[j];
-                double xj = (sym.touchedEpoch[pivRow] == epoch) ? sym.workX[pivRow] : 0.0;
+                double xj = (scratch.touchedEpoch[pivRow] == epoch) ? scratch.workX[pivRow] : 0.0;
 
                 if (std::abs(xj) > 1e-18) {
                     for (size_t p = 0; p < lRows[j].size(); ++p) {
@@ -530,15 +567,14 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                 }
             }
 
-            // 3. Threshold Partial Pivoting among unpivoted rows (rowToStep[r] == -1)
             int bestRow = -1;
             double maxAbs = 0.0;
             double diagCandAbs = 0.0;
             int diagCandRow = -1;
 
-            for (int r : sym.touchedCols) {
+            for (int r : scratch.touchedCols) {
                 if (rowToStep[r] == -1) {
-                    double absVal = std::abs(sym.workX[r]);
+                    double absVal = std::abs(scratch.workX[r]);
                     if (absVal > maxAbs) {
                         maxAbs = absVal;
                         bestRow = r;
@@ -562,15 +598,14 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
             rowToStep[bestRow] = k;
             blk.localPivotRow[k] = bestRow;
 
-            double pivotVal = (sym.touchedEpoch[bestRow] == epoch) ? sym.workX[bestRow] : 0.0;
+            double pivotVal = (scratch.touchedEpoch[bestRow] == epoch) ? scratch.workX[bestRow] : 0.0;
             if (std::abs(pivotVal) < 1e-14) {
                 pivotVal = (pivotVal < 0.0) ? -1e-14 : 1e-14;
             }
             blk.diagU[k] = pivotVal;
 
-            // 4. Separate U(:, k) (pivoted rows step < k) and L(:, k) (unpivoted rows / pivotVal)
-            for (int r : sym.touchedCols) {
-                double val = sym.workX[r];
+            for (int r : scratch.touchedCols) {
+                double val = scratch.workX[r];
                 if (r != bestRow && std::abs(val) > 1e-18) {
                     int step = rowToStep[r];
                     if (step != -1 && step < k) {
@@ -581,11 +616,10 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                         lVals[k].push_back(val / pivotVal);
                     }
                 }
-                sym.workX[r] = 0.0;
+                scratch.workX[r] = 0.0;
             }
         }
 
-        // 5. Pack L and U into row-major CSR for fast block substitution in solveNumeric
         std::vector<std::vector<std::pair<int, double>>> rowL(bSize), rowU(bSize);
         for (int col = 0; col < bSize; ++col) {
             for (size_t p = 0; p < lRows[col].size(); ++p) {
@@ -693,8 +727,9 @@ std::vector<double> KluSolver::solveNumeric(KluSymbolicContext& sym, const std::
 }
 
 // ============================================================================
-// KLU FAST COMPLEX NUMERIC FACTORIZATION (AC PHASOR / BODE SWEEPS)
+// KLU FAST COMPLEX NUMERIC FACTORIZATION (OPENMP PARALLEL BTF BLOCKS)
 // ============================================================================
+
 bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicContext& sym) {
     int n = sym.n;
     if (!sym.isAnalyzed || n != A.numRows || n <= 0) return false;
@@ -745,11 +780,9 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
 
             if (rBlk == cBlk) {
                 const auto& blk = sym.blocks[rBlk];
-                int rawRow = btfRow - blk.startIdx;
-                int rawCol = btfCol - blk.startIdx;
-                int amdRow = blk.amdInvOrder.empty() ? rawRow : blk.amdInvOrder[rawRow];
-                int amdCol = blk.amdInvOrder.empty() ? rawCol : blk.amdInvOrder[rawCol];
-                blockCols[rBlk][amdCol].push_back({amdRow, val});
+                int localRow = btfRow - blk.startIdx;
+                int localCol = btfCol - blk.startIdx;
+                blockCols[rBlk][localCol].push_back({localRow, val});
             } else if (cBlk > rBlk) {
                 auto it = std::lower_bound(sym.offDiagUpper_c.colIndices.begin() + offStart,
                                            sym.offDiagUpper_c.colIndices.begin() + offEnd,
@@ -762,9 +795,16 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
     }
 
     // 3. Faktorisasi LU Column-Oriented Gilbert-Peierls per Blok BTF
-    for (int bIdx = 0; bIdx < static_cast<int>(sym.blocks.size()); ++bIdx) {
+    const int numBlocks = static_cast<int>(sym.blocks.size());
+    const int maxBlkSz  = sym.maxBlockSize;
+
+    #pragma omp parallel for schedule(dynamic, 1) if(numBlocks >= 16 && n >= 300)
+    for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
+        thread_local BlockThreadScratch scratch;
+        scratch.ensureCapacity(maxBlkSz);
+
         auto& blk = sym.blocks[bIdx];
-        int bSize = blk.size;
+        int bSize = blk.size;    
 
         blk.diagU_c.assign(bSize, std::complex<double>(1.0, 0.0));
         blk.localPivotRow.resize(bSize);
@@ -801,24 +841,24 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
         std::vector<int> rowToStep(bSize, -1);
 
         for (int k = 0; k < bSize; ++k) {
-            int epoch = ++sym.currentEpoch;
+            int epoch = ++scratch.epoch;
             if (epoch >= 1000000000) {
-                std::fill(sym.visitedEpoch.begin(), sym.visitedEpoch.end(), 0);
-                std::fill(sym.touchedEpoch.begin(), sym.touchedEpoch.end(), 0);
-                sym.currentEpoch = 1;
+                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.end(), 0);
+                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.end(), 0);
+                scratch.epoch = 1;
                 epoch = 1;
             }
 
             int top = bSize;
-            sym.touchedCols.clear();
+            scratch.touchedCols.clear();
 
             auto markAndAccumulate = [&](int row, std::complex<double> val) {
-                if (sym.touchedEpoch[row] != epoch) {
-                    sym.touchedEpoch[row] = epoch;
-                    sym.workX_c[row] = val;
-                    sym.touchedCols.push_back(row);
+                if (scratch.touchedEpoch[row] != epoch) {
+                    scratch.touchedEpoch[row] = epoch;
+                    scratch.workX_c[row] = val;
+                    scratch.touchedCols.push_back(row);
                 } else {
-                    sym.workX_c[row] += val;
+                    scratch.workX_c[row] += val;
                 }
             };
 
@@ -829,16 +869,16 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
 
                 // Jika baris r sudah dipivot pada langkah j < k, telusuri reachability kolom L
                 int j = rowToStep[r];
-                if (j != -1 && sym.visitedEpoch[j] != epoch) {
-                    blockReachDfsCol(j, lRows, sym.visitedEpoch, epoch, sym.xi, top);
+                if (j != -1 && scratch.visitedEpoch[j] != epoch) {
+                    blockReachDfsCol(j, lRows, scratch.visitedEpoch, epoch, scratch.xi, top);
                 }
             }
 
             // Triangular solve L * u_k = a_k sesuai urutan topologis dari stack xi
             for (int idx = top; idx < bSize; ++idx) {
-                int j = sym.xi[idx];
+                int j = scratch.xi[idx];
                 int pivOrigRow = blk.localPivotRow[j];
-                std::complex<double> u_jk = sym.workX_c[pivOrigRow];
+                std::complex<double> u_jk = scratch.workX_c[pivOrigRow];
 
                 if (std::abs(u_jk) > 1e-18) {
                     uRows[k].push_back(j);
@@ -850,21 +890,30 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
                     }
                 }
             }
-
-            // Partial pivoting pada baris yang belum terpilih (rowToStep[r] == -1)
+            // Threshold partial pivoting (PIVOT_TOL = 0.1) matching real KLU path
+            constexpr double PIVOT_TOL = 0.1;
             int bestOrigRow = -1;
-            double maxAbs = -1.0;
-            for (int r : sym.touchedCols) {
+            double maxAbs = 0.0;
+            double diagCandAbs = 0.0;
+            int diagCandRow = -1;
+
+            for (int r : scratch.touchedCols) {
                 if (rowToStep[r] == -1) {
-                    double mag = std::abs(sym.workX_c[r]);
+                    double mag = std::abs(scratch.workX_c[r]);
                     if (mag > maxAbs) {
                         maxAbs = mag;
                         bestOrigRow = r;
                     }
+                    if (r == k) {
+                        diagCandAbs = mag;
+                        diagCandRow = r;
+                    }
                 }
-            }
+            }        
 
-            // Fallback jika semua baris yang tersentuh bernilai 0 (matriks singular struktural)
+            if (diagCandRow != -1 && diagCandAbs >= PIVOT_TOL * maxAbs && diagCandAbs > 1e-14) {
+                bestOrigRow = diagCandRow;
+            }
             if (bestOrigRow == -1) {
                 for (int r = 0; r < bSize; ++r) {
                     if (rowToStep[r] == -1) {
@@ -874,13 +923,13 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
                 }
             }
 
-            // Catat pivot untuk langkah k
+            // Record pivot for elimination step k
             blk.localPivotRow[k] = bestOrigRow;
             rowToStep[bestOrigRow] = k;
 
-            std::complex<double> diagVal = (sym.touchedEpoch[bestOrigRow] == epoch)
-                                               ? sym.workX_c[bestOrigRow]
-                                               : std::complex<double>(0.0, 0.0);
+            std::complex<double> diagVal = (scratch.touchedEpoch[bestOrigRow] == epoch)
+                                               ? scratch.workX_c[bestOrigRow]
+                                               : std::complex<double>(0.0, 0.0);            
 
             if (std::abs(diagVal) < 1e-14) {
                 diagVal = (diagVal.real() < 0.0) ? std::complex<double>(-1e-14, 0.0)
@@ -888,20 +937,32 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
             }
             blk.diagU_c[k] = diagVal;
 
-            // Normalisasi kolom ke-k dari L (semua baris yang belum dipivot selain bestOrigRow)
-            for (int r : sym.touchedCols) {
+            // Normalize column k of L (all unpivoted rows other than bestOrigRow)
+            for (int r : scratch.touchedCols) {
                 if (rowToStep[r] == -1) {
-                    std::complex<double> l_rk = sym.workX_c[r] / diagVal;
+                    std::complex<double> l_rk = scratch.workX_c[r] / diagVal;
                     if (std::abs(l_rk) > 1e-18) {
                         lRows[k].push_back(r);
                         lVals[k].push_back(l_rk);
                     }
                 }
-                sym.workX_c[r] = std::complex<double>(0.0, 0.0);
+                scratch.workX_c[r] = std::complex<double>(0.0, 0.0);
+            }
+        }            
+
+        // 4. Pack L_c and U_c into row-major CSR matching solveNumericComplex
+        std::vector<std::vector<std::pair<int, std::complex<double>>>> rowL(bSize), rowU(bSize);
+        for (int col = 0; col < bSize; ++col) {
+            for (size_t p = 0; p < lRows[col].size(); ++p) {
+                int pivStepRow = rowToStep[lRows[col][p]];
+                rowL[pivStepRow].push_back({col, lVals[col][p]});
+            }
+            for (size_t p = 0; p < uRows[col].size(); ++p) {
+                int pivStepRow = uRows[col][p];
+                rowU[pivStepRow].push_back({col, uVals[col][p]});
             }
         }
 
-        // 4. Simpan faktor L_c dan U_c ke format CSR per-kolom
         blk.L_c.numRows = bSize;
         blk.L_c.rowPointers.assign(bSize + 1, 0);
         blk.L_c.colIndices.clear();
@@ -912,19 +973,22 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
         blk.U_c.colIndices.clear();
         blk.U_c.values.clear();
 
-        for (int k = 0; k < bSize; ++k) {
-            for (size_t p = 0; p < lRows[k].size(); ++p) {
-                // Simpan indeks step pivot-nya atau indeks baris lokal sesuai konvensi solveNumericComplex
-                blk.L_c.colIndices.push_back(rowToStep[lRows[k][p]]);
-                blk.L_c.values.push_back(lVals[k][p]);
+        for (int i = 0; i < bSize; ++i) {
+            std::sort(rowL[i].begin(), rowL[i].end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& kv : rowL[i]) {
+                blk.L_c.colIndices.push_back(kv.first);
+                blk.L_c.values.push_back(kv.second);
             }
-            blk.L_c.rowPointers[k + 1] = static_cast<int>(blk.L_c.colIndices.size());
+            blk.L_c.rowPointers[i + 1] = static_cast<int>(blk.L_c.colIndices.size());
 
-            for (size_t p = 0; p < uRows[k].size(); ++p) {
-                blk.U_c.colIndices.push_back(uRows[k][p]);
-                blk.U_c.values.push_back(uVals[k][p]);
+            std::sort(rowU[i].begin(), rowU[i].end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& kv : rowU[i]) {
+                blk.U_c.colIndices.push_back(kv.first);
+                blk.U_c.values.push_back(kv.second);
             }
-            blk.U_c.rowPointers[k + 1] = static_cast<int>(blk.U_c.colIndices.size());
+            blk.U_c.rowPointers[i + 1] = static_cast<int>(blk.U_c.colIndices.size());
         }
     }
 
@@ -969,8 +1033,7 @@ std::vector<std::complex<double>> KluSolver::solveNumericComplex(KluSymbolicCont
             sym.btfSol_c[bStart] = sym.btfRhs_c[bStart] / blk.diagU_c[0];
             continue;
         }
-
-        // Forward substitution inside block: L_c * y = rhs_blk
+        // Forward substitution inside block using intra-block row pivot permutation: L_c * y = P_blk * rhs_blk
         for (int i = 0; i < bSize; ++i) {
             std::complex<double> sum(0.0, 0.0);
             int lStart = blk.L_c.rowPointers[i];
@@ -978,7 +1041,8 @@ std::vector<std::complex<double>> KluSolver::solveNumericComplex(KluSymbolicCont
             for (int idx = lStart; idx < lEnd; ++idx) {
                 sum += blk.L_c.values[idx] * sym.btfSol_c[bStart + blk.L_c.colIndices[idx]];
             }
-            sym.btfSol_c[bStart + i] = sym.btfRhs_c[bStart + i] - sum;
+            int pivRow = blk.localPivotRow[i];
+            sym.btfSol_c[bStart + i] = sym.btfRhs_c[bStart + pivRow] - sum;
         }
 
         // Backward substitution inside block: U_c * x_blk = y

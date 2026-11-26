@@ -489,7 +489,9 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
 
     // Use separate temporary buffer to avoid aliasing prev_state and next_state
     std::vector<double> nextState(osdiDesc->num_states, 0.0);
-    DefaultOsdiSimParas simEnv(params.ambientTempCelsius);
+    double localTempC = getEffectiveTempC(params.ambientTempCelsius);
+    DefaultOsdiSimParas simEnv(localTempC);
+
 
     OsdiSimInfo simInfo{};
     simInfo.paras      = simEnv.paras;
@@ -571,7 +573,8 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
     }
 
     std::vector<double> dummyState(osdiDesc->num_states, 0.0);
-    DefaultOsdiSimParas simEnv(params.ambientTempCelsius);
+    double localTempC = getEffectiveTempC(params.ambientTempCelsius);
+    DefaultOsdiSimParas simEnv(localTempC);
 
     OsdiSimInfo simInfo{};
     simInfo.paras      = simEnv.paras;
@@ -662,7 +665,9 @@ double BsimCmgFet::calculateVoltageDrop(const std::vector<double>& state) const 
 double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
     if (simCtx.state.empty() || nodes.size() < 3) return 0.0;
 
-    if (osdiReady && osdiDesc) {
+    bool canUseOsdi = (osdiReady && osdiDesc && extraIdx.isValid());
+
+    if (canUseOsdi) {
         const uint32_t totalNodes = osdiDesc->num_nodes;
         std::vector<double> solveV(totalNodes, 0.0);
         for (uint32_t n = 0; n < totalNodes; ++n) {

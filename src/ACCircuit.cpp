@@ -1,4 +1,5 @@
 #include "freyalab/ACCircuit.h"
+#include "freyalab/MeasureEvaluator.h"
 #include "freyalab/math.h"
 #include "freyalab/KLU.h"
 #include "freyalab/CircuitComponents.h"
@@ -154,6 +155,9 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
     double stopT = options.stopTime;
     const double gamma = 2.0 - std::sqrt(2.0);
 
+    std::vector<double> measTimePoints;
+    std::vector<std::vector<double>> measStateHistory;
+
     MnaMatrixContext ctx{
         netlist.getGMatrix(),
         netlist.getBVector(),
@@ -183,9 +187,11 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
             ctx.assignedExtraIdx = extraIdx;
             comp.updateHistory(ctx);
         });
-
         const auto& initialState = netlist.getCurrentState();
+        measTimePoints.push_back(t);
+        measStateHistory.push_back(initialState);
         std::cout << std::left << std::setw(14) << t;
+
         if (acTransCsv.is_open()) acTransCsv << t;
         for (const auto& pair : monitorPairs) {
             double vDiff = getSafeVoltage(initialState, pair.first) - getSafeVoltage(initialState, pair.second);
@@ -270,9 +276,11 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
 
             netlist.getHistoricV() = netlist.getStateV();
             t += dt;
-
             const auto& state = netlist.getCurrentState();
+            measTimePoints.push_back(t);
+            measStateHistory.push_back(state);
             std::cout << std::left << std::setw(14) << t;
+
             if (acTransCsv.is_open()) acTransCsv << t;
             for (const auto& pair : monitorPairs) {
                 double vDiff = getSafeVoltage(state, pair.first) - getSafeVoltage(state, pair.second);
@@ -289,8 +297,22 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
     } catch (const std::exception& e) {
         std::cerr << "Transient Waveform Generation Aborted: " << e.what() << std::endl;
     }
+
+    if (!netlist.getMeasureDirectives().empty() && measTimePoints.size() >= 2) {
+        auto tranMeas = MeasureEvaluator::evaluateTransientMeasures(netlist, measTimePoints, measStateHistory);
+        if (!tranMeas.empty()) {
+            std::cout << "                        .MEASURE TRAN RESULTS                                     \n"
+                      << dashLine << "\n";
+            for (const auto& r : tranMeas) {
+                std::cout << "  " << r.summary << (r.passed ? (" [" + r.unit + "]") : "") << "\n";
+            }
+            netlist.setMeasureResults(std::move(tranMeas));
+        }
+    }
+
     std::cout << dashLine << "\n" << std::endl;
 }
+
 
 void ACCircuit::runFrequencySweepAnalysis(double startFreq, double stopFreq, int pointsCount) {
     std::vector<std::pair<NetNode, NetNode>> autoPairs;
@@ -396,6 +418,10 @@ void ACCircuit::runFrequencySweepAnalysis(double startFreq,
         return std::complex<double>(0.0, 0.0);
     };
 
+    std::vector<double> measFreqPoints;
+    std::vector<std::vector<double>> measNodeMagDbHistory;
+    measFreqPoints.reserve(pointsCount);
+    measNodeMagDbHistory.reserve(pointsCount);
     // 3. Loop sapuan frekuensi logaritmik
     for (int i = 0; i < pointsCount; ++i) {
         double freq  = std::pow(10.0, logStart + i * logStep);
@@ -409,6 +435,23 @@ void ACCircuit::runFrequencySweepAnalysis(double startFreq,
             comp.stampAC(A_complex, B_complex, omega, dcState);
         });
 
+	// --- HFSS S11 -> Y_EM(omega) BACK-ANNOTATION STAMP ---
+	const auto& emPort = netlist.getEmBackAnnotation();
+	if (emPort.enabled && emPort.emSolver != nullptr) {
+                std::complex<double> yEm = emPort.emSolver->evaluatePortAdmittance(omega, 50.0);
+
+                MnaIndex idxP = MnaIndex::fromNetNode(emPort.portPos);
+                MnaIndex idxN = MnaIndex::fromNetNode(emPort.portNeg);
+
+                if (idxP.isValid()) A_complex.addValue(idxP.idx, idxP.idx,  yEm);
+                if (idxN.isValid()) A_complex.addValue(idxN.idx, idxN.idx,  yEm);
+                if (idxP.isValid() && idxN.isValid()) {
+                    A_complex.addValue(idxP.idx, idxN.idx, -yEm);
+                    A_complex.addValue(idxN.idx, idxP.idx, -yEm);
+                }
+	}
+            // -----------------------------------------------------
+	
         try {
             std::vector<std::complex<double>> X_complex;
 
@@ -437,18 +480,40 @@ void ACCircuit::runFrequencySweepAnalysis(double startFreq,
                 std::cout << std::setw(16) << mag << std::setw(16) << deg;
                 bodeCsv << "," << db << "," << deg;
             }
-
             std::cout << "\n";
             bodeCsv << "\n";
+
+            // Record per-node dB magnitude for .MEASURE AC evaluation (index 0 = GND = 0.0 dB)
+            std::vector<double> nodeDbRow(numNodes + 1, -120.0);
+            nodeDbRow[0] = 0.0;
+            for (int n = 1; n <= numNodes; ++n) {
+                double mNode = std::abs(getSafePhasor(X_complex, NetNode{n}));
+                nodeDbRow[n] = 20.0 * std::log10(std::max(mNode, 1e-12));
+            }
+            measFreqPoints.push_back(freq);
+            measNodeMagDbHistory.push_back(std::move(nodeDbRow));
 
         } catch (const std::exception& e) {
             std::cerr << "Warning: Frequency step failure at " << freq
                       << " Hz due to solver abort: " << e.what() << std::endl;
         }
     }
+    if (!netlist.getMeasureDirectives().empty() && measFreqPoints.size() >= 2) {
+        auto acMeas = MeasureEvaluator::evaluateAcMeasures(netlist, measFreqPoints, measNodeMagDbHistory);
+        if (!acMeas.empty()) {
+            std::cout << dashLine << "\n"
+                      << "                                   .MEASURE AC RESULTS                                        \n"
+                      << dashLine << "\n";
+            for (const auto& r : acMeas) {
+                std::cout << "  " << r.summary << (r.passed ? (" [" + r.unit + "]") : "") << "\n";
+            }
+            netlist.setMeasureResults(std::move(acMeas));
+        }
+    }
 
     std::cout << dashLine << "\n";
     std::cout << "Automated AC Sweep analysis finished. Bode datasets exported to bode_plot_data.csv" << std::endl;
 }
+
 
 

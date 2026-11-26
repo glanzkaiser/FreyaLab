@@ -2,6 +2,7 @@
 #include "freyalab/BehavioralSource.h"
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/BSIM.h"
+#include "freyalab/TransmissionLine.h"
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -157,8 +158,7 @@ private:
         return 0.0;
     }
 };
-// Menggabungkan token berurutan jika berada di dalam kurung kurawal { ... } yang mengandung spasi,
-// lalu memajukan indeks `idx` ke token tepat setelah ekspresi selesai.
+
 std::string extractBracedExpr(const std::vector<std::string>& tokens, size_t& idx) {
     if (idx >= tokens.size()) return "";
 
@@ -181,6 +181,21 @@ std::string extractBracedExpr(const std::vector<std::string>& tokens, size_t& id
 
     return combined;
 }
+
+size_t findSubcktNameIdx(const std::vector<std::string>& toks) {
+        size_t idx = toks.size() - 1;
+        while (idx > 1) {
+            std::string up = toks[idx];
+            std::transform(up.begin(), up.end(), up.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (up.find('=') != std::string::npos || up == "PARAMS:" || up == "PARAMS") {
+                --idx;
+            } else {
+                break;
+            }
+        }
+        return idx;
+    }
 
 } // namespace
 
@@ -338,7 +353,9 @@ void FileParser::parseParamDirective(const std::vector<std::string>& tokens) {
 
         std::string expr = joined.substr(valStart, valEnd - valStart);
         if (!key.empty() && !expr.empty()) {
-            paramRegistry[key] = evaluateExpression(expr);
+            if (lockedParams.find(key) == lockedParams.end()) {
+                paramRegistry[key] = evaluateExpression(expr);
+            }
         }
         i = valEnd;
     }
@@ -599,7 +616,13 @@ void FileParser::parseBsimInlineParams(const std::vector<std::string>& tokens,
             std::string upperVal = valStr;
             std::transform(upperVal.begin(), upperVal.end(), upperVal.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            params.isNChannel = (upperVal != "PMOS" && evaluateExpression(valStr) >= 0.0);
+            if (upperVal == "PMOS" || upperVal == "PFINFET" || upperVal == "PFET") {
+                params.isNChannel = false;
+            } else if (upperVal == "NMOS" || upperVal == "NFINFET" || upperVal == "NFET") {
+                params.isNChannel = true;
+            } else {
+                params.isNChannel = (evaluateExpression(valStr) >= 0.0);
+            }
             continue;
         }
 
@@ -681,19 +704,22 @@ void FileParser::flattenSubcircuitInstance(
         if (lineTokens.empty()) continue;
 
         char firstChar = static_cast<char>(std::tolower(static_cast<unsigned char>(lineTokens.front().front())));
-
         if (firstChar == 'x') {
             if (lineTokens.size() < 3) {
                 throw std::runtime_error("Hierarchical Error: Malformed nested subcircuit call inside " + subcircuitTypeName);
             }
+
+            // ==================== REPLACE OLD LINES 689-696 WITH THIS ====================
+            size_t subNameIdx = findSubcktNameIdx(lineTokens);
             std::string nestedInstance = lineTokens.front();
-            std::string nestedType = lineTokens.back();
+            std::string nestedType     = lineTokens[subNameIdx];
 
             std::vector<std::string> nestedActualNodes;
-            nestedActualNodes.reserve(lineTokens.size() - 2);
-            for (size_t i = 1; i < lineTokens.size() - 1; ++i) {
-                nestedActualNodes.push_back(resolveNode(lineTokens.at(i)));
+            nestedActualNodes.reserve(subNameIdx - 1);
+            for (size_t i = 1; i < subNameIdx; ++i) {
+                nestedActualNodes.push_back(resolveNode(lineTokens[i]));
             }
+            // =============================================================================
 
             flattenSubcircuitInstance(nestedInstance, nestedType, nestedActualNodes, newPrefix, globalFlattenedTokens);
         } else {
@@ -743,6 +769,47 @@ void FileParser::flattenSubcircuitInstance(
             for (size_t i = 1; i <= nodeCount && i < expandedLine.size(); ++i) {
                 expandedLine.at(i) = resolveNode(expandedLine.at(i));
             }
+
+            if (firstChar == 'b' && expandedLine.size() > 3) {
+                for (size_t k = 3; k < expandedLine.size(); ++k) {
+                    std::string& tok = expandedLine[k];
+                    std::string rewritten;
+                    size_t pos = 0;
+                    while (pos < tok.size()) {
+                        bool isVFunc = (tok[pos] == 'v' || tok[pos] == 'V') &&
+                                       (pos == 0 || !std::isalnum(static_cast<unsigned char>(tok[pos - 1])));
+                        if (isVFunc && pos + 1 < tok.size() && tok[pos + 1] == '(') {
+                            size_t closeParen = tok.find(')', pos + 2);
+                            if (closeParen != std::string::npos) {
+                                std::string inner = tok.substr(pos + 2, closeParen - (pos + 2));
+                                size_t comma = inner.find(',');
+                                if (comma == std::string::npos) {
+                                    std::string n1 = inner;
+                                    n1.erase(std::remove_if(n1.begin(), n1.end(),
+                                                            [](unsigned char c) { return std::isspace(c); }),
+                                             n1.end());
+                                    rewritten += "V(" + resolveNode(n1) + ")";
+                                } else {
+                                    std::string n1 = inner.substr(0, comma);
+                                    std::string n2 = inner.substr(comma + 1);
+                                    n1.erase(std::remove_if(n1.begin(), n1.end(),
+                                                            [](unsigned char c) { return std::isspace(c); }),
+                                             n1.end());
+                                    n2.erase(std::remove_if(n2.begin(), n2.end(),
+                                                            [](unsigned char c) { return std::isspace(c); }),
+                                             n2.end());
+                                    rewritten += "V(" + resolveNode(n1) + "," + resolveNode(n2) + ")";
+                                }
+                                pos = closeParen + 1;
+                                continue;
+                            }
+                        }
+                        rewritten += tok[pos++];
+                    }
+                    tok = std::move(rewritten);
+                }
+            }
+
             globalFlattenedTokens.push_back(std::move(expandedLine));
         }
     }
@@ -783,29 +850,33 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
             SubcircuitBlueprint blueprint;
             blueprint.name = subName;
             for (size_t i = 2; i < tokens.size(); ++i) {
+                std::string tokUpper = tokens.at(i);
+                std::transform(tokUpper.begin(), tokUpper.end(), tokUpper.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                if (tokUpper == "PARAMS:" || tokUpper == "PARAMS" || tokUpper.find('=') != std::string::npos) {
+                    break;
+                }
                 blueprint.formalPorts.push_back(tokens.at(i));
             }
 
             subcircuitRegistry[subName] = blueprint;
             currentSubcircuitScope = &subcircuitRegistry[subName];
+
         }
         else if (cmdName == ".ENDS") {
             currentSubcircuitScope = nullptr;
         }
-	else if (cmdName == ".PARAM") {
-            // Evaluate parameters early so .MODEL expressions and Pass 2 can use them
+        else if (currentSubcircuitScope != nullptr) {
+            currentSubcircuitScope->internalLines.push_back(tokens);
+        }
+        else if (cmdName == ".PARAM") {
             parseParamDirective(tokens);
         }
         else if (cmdName == ".MODEL") {
-            // Register models early so Pass 2 (flattenSubcircuitInstance) knows all model names
             parseModelDirective(tokens);
         }
         else {
-            if (currentSubcircuitScope != nullptr) {
-                currentSubcircuitScope->internalLines.push_back(tokens);
-            } else {
-                primaryTokens.push_back(tokens);
-            }
+            primaryTokens.push_back(tokens);
         }
     }
 
@@ -817,18 +888,19 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
     for (const auto& tokens : primaryTokens) {
         if (tokens.empty()) continue;
         char firstChar = static_cast<char>(std::tolower(static_cast<unsigned char>(tokens.front().front())));
-
-        if (firstChar == 'x') {
+	if (firstChar == 'x') {
             if (tokens.size() < 3) {
                 throw std::runtime_error("Malformed subcircuit call instance (X-card) configuration.");
             }
-            std::string instanceName = tokens.front();
-            std::string subcircuitTypeName = tokens.back();
+
+            size_t subNameIdx = findSubcktNameIdx(tokens);
+            std::string instanceName       = tokens.front();
+            std::string subcircuitTypeName = tokens[subNameIdx];
 
             std::vector<std::string> actualNodes;
-            actualNodes.reserve(tokens.size() - 2);
-            for (size_t i = 1; i < tokens.size() - 1; ++i) {
-                actualNodes.push_back(tokens.at(i));
+            actualNodes.reserve(subNameIdx - 1);
+            for (size_t i = 1; i < subNameIdx; ++i) {
+                actualNodes.push_back(tokens[i]);
             }
 
             flattenSubcircuitInstance(instanceName, subcircuitTypeName, actualNodes, "", fullyFlattenedTokens);
@@ -840,6 +912,13 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
     // -----------------------------------------------------------------
     // PASS 3: DUALLY MATCHED MOSFET / BSIM-CMG / GATE & BJT CONSTRUCTORS
     // -----------------------------------------------------------------
+    struct DeferredMutualK {
+        std::string name;
+        std::string l1Name;
+        std::string l2Name;
+        double kVal = 0.0;
+    };
+    std::vector<DeferredMutualK> deferredMutualCards;
     for (const auto& tokens : fullyFlattenedTokens) {
         if (tokens.empty()) continue;
 
@@ -858,6 +937,87 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
 		    size_t tempIdx = 1;
                     double tempC = evaluateExpression(extractBracedExpr(tokens, tempIdx));
                     netlist.setTemperatureCelsius(tempC);
+		} else if (directive == ".PSS" && tokens.size() >= 2) {
+                    // Syntax: .PSS <f0_Hz> [tstab]
+                    AnalysisDirective cmd;
+                    cmd.kind = AnalysisDirective::Kind::PSS;
+                    size_t fIdx = 1;
+                    cmd.pssFundFreq = evaluateExpression(extractBracedExpr(tokens, fIdx));
+                    if (tokens.size() >= 3) {
+                        size_t tIdx = 2;
+                        cmd.pssStabTime = evaluateExpression(extractBracedExpr(tokens, tIdx));
+                    }
+                    netlist.addAnalysisDirective(cmd);
+		} else if (directive == ".PNOISE" && tokens.size() >= 6) {
+                    // Syntax: .PNOISE V(outPos [, outNeg]) DEC|OCT|LIN pts fstart fstop [maxsideband]
+                    AnalysisDirective cmd;
+                    cmd.kind = AnalysisDirective::Kind::PNOISE;
+
+                    size_t cursor = 1;
+                    std::string outSpec = tokens.at(cursor++);
+                    while (outSpec.find('(') != std::string::npos &&
+                           outSpec.find(')') == std::string::npos &&
+                           cursor < tokens.size()) {
+                        outSpec += tokens.at(cursor++);
+                    }
+
+                    size_t lParen = outSpec.find('(');
+                    size_t rParen = outSpec.rfind(')');
+                    if (lParen != std::string::npos && rParen != std::string::npos && rParen > lParen) {
+                        std::string inside = outSpec.substr(lParen + 1, rParen - lParen - 1);
+                        size_t commaPos = inside.find(',');
+                        if (commaPos != std::string::npos) {
+                            std::string posStr = inside.substr(0, commaPos);
+                            std::string negStr = inside.substr(commaPos + 1);
+                            posStr.erase(std::remove_if(posStr.begin(), posStr.end(), ::isspace), posStr.end());
+                            negStr.erase(std::remove_if(negStr.begin(), negStr.end(), ::isspace), negStr.end());
+                            cmd.noiseOutPos = getOrAssignNode(posStr, netlist);
+                            cmd.noiseOutNeg = getOrAssignNode(negStr, netlist);
+                        } else {
+                            inside.erase(std::remove_if(inside.begin(), inside.end(), ::isspace), inside.end());
+                            cmd.noiseOutPos = getOrAssignNode(inside, netlist);
+                            cmd.noiseOutNeg = NetNode{0};
+                        }
+                    }
+
+                    if (cursor + 3 < tokens.size()) {
+                        std::string scale = tokens.at(cursor++);
+                        std::transform(scale.begin(), scale.end(), scale.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        cmd.acScaleType = scale;
+
+                        int pts = std::max(2, static_cast<int>(std::round(evaluateExpression(extractBracedExpr(tokens, cursor)))));
+                        cmd.acStartFreq = std::max(1e-3, evaluateExpression(extractBracedExpr(tokens, cursor)));
+                        cmd.acStopFreq  = std::max(cmd.acStartFreq, evaluateExpression(extractBracedExpr(tokens, cursor)));
+
+                        if (scale == "DEC") {
+                            double decades = std::max(1.0, std::log10(cmd.acStopFreq / cmd.acStartFreq));
+                            cmd.acPoints = static_cast<int>(std::round(pts * decades)) + 1;
+                        } else if (scale == "OCT") {
+                            double octaves = std::max(1.0, std::log2(cmd.acStopFreq / cmd.acStartFreq));
+                            cmd.acPoints = static_cast<int>(std::round(pts * octaves)) + 1;
+                        } else {
+                            cmd.acPoints = pts;
+                        }
+
+                        if (cursor < tokens.size()) {
+                            cmd.pnoiseMaxSideband = std::max(1, static_cast<int>(std::round(evaluateExpression(extractBracedExpr(tokens, cursor)))));
+                        }
+                        netlist.addAnalysisDirective(cmd);
+                    }
+		} else if (directive == ".HB" && tokens.size() >= 2) {
+                    // Syntax: .HB <fundamental_freq_Hz> [num_harmonics]
+                    AnalysisDirective cmd;
+                    cmd.kind = AnalysisDirective::Kind::HB;
+                    size_t fIdx = 1;
+                    cmd.hbFundFreq = evaluateExpression(extractBracedExpr(tokens, fIdx));
+                    if (tokens.size() >= 3) {
+                        size_t hIdx = 2;
+                        cmd.hbHarmonics = std::max(1, static_cast<int>(std::round(evaluateExpression(extractBracedExpr(tokens, hIdx)))));
+                    } else {
+                        cmd.hbHarmonics = 7;
+                    }
+                    netlist.addAnalysisDirective(cmd);
 		} else if (directive == ".NOISE" && tokens.size() >= 6) {
                     // Syntax: .NOISE V(outPos [, outNeg]) inputSource DEC|OCT|LIN pts fstart fstop
                     AnalysisDirective cmd;
@@ -957,7 +1117,164 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     if (tokens.size() >= 4) cmd.tranStart = std::max(0.0, parseValue(tokens.at(3)));
                     if (tokens.size() >= 5) cmd.tranMaxDt = std::max(cmd.tranStep, parseValue(tokens.at(4)));
                     netlist.addAnalysisDirective(cmd);
+		} else if (directive == ".STEP" && tokens.size() >= 5) {
+		    // Syntax:
+		    //   .STEP PARAM <Name> <Start> <Stop> <Step>
+		    //   .STEP TEMP <Start> <Stop> <Step>
+		    StepDirective stepCmd;
+		    stepCmd.active = true;
+
+		    std::string mode = tokens[1];
+		    std::transform(mode.begin(), mode.end(), mode.begin(),
+				   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+		    if (mode == "PARAM" && tokens.size() >= 6) {
+			stepCmd.isTempSweep = false;
+			stepCmd.paramName = tokens[2];
+			std::transform(stepCmd.paramName.begin(), stepCmd.paramName.end(), stepCmd.paramName.begin(),
+				       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+			stepCmd.startVal = evaluateExpression(tokens[3]);
+			stepCmd.stopVal  = evaluateExpression(tokens[4]);
+			stepCmd.stepVal  = std::abs(evaluateExpression(tokens[5]));
+			netlist.setStepDirective(stepCmd);
+		    } else if (mode == "TEMP") {
+			stepCmd.isTempSweep = true;
+			stepCmd.paramName = "TEMP";
+			stepCmd.startVal = evaluateExpression(tokens[2]);
+			stepCmd.stopVal  = evaluateExpression(tokens[3]);
+			stepCmd.stepVal  = std::abs(evaluateExpression(tokens[4]));
+			netlist.setStepDirective(stepCmd);
+		    }
+		} else if ((directive == ".MEASURE" || directive == ".MEAS") && tokens.size() >= 4) {
+                    // Supported SPICE syntaxes:
+                    //   .MEASURE TRAN tpd_hl TRIG V(in) VAL=0.9 RISE=1 TARG V(out) VAL=0.9 FALL=1
+                    //   .MEASURE TRAN slew_r TRIG V(out) VAL=0.2 RISE=1 TARG V(out) VAL=1.6 RISE=1
+                    //   .MEASURE TRAN i_avg AVG I(VDD) FROM=2n TO=20n
+                    //   .MEASURE TRAN v_max MAX V(out) FROM=0 TO=10n
+                    //   .MEASURE AC bw_3db WHEN VDB(out)=-3.0
+                    auto toUp = [](std::string s) {
+                        std::transform(s.begin(), s.end(), s.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        return s;
+                    };
+
+                    MeasureDirective m;
+                    std::string domStr = toUp(tokens[1]);
+                    size_t nameIdx = 2;
+                    if (domStr == "TRAN")      m.domain = MeasureDirective::Domain::TRAN;
+                    else if (domStr == "AC")   m.domain = MeasureDirective::Domain::AC;
+                    else if (domStr == "DC")   m.domain = MeasureDirective::Domain::DC;
+                    else {
+                        // Default to TRAN if domain keyword was omitted
+                        m.domain = MeasureDirective::Domain::TRAN;
+                        nameIdx = 1;
+                    }
+
+                    if (nameIdx >= tokens.size()) continue;
+                    m.measureName = tokens[nameIdx];
+
+                    // Helper to parse V(a), V(a,b), VDB(a), or I(Vsrc)
+                    auto bindSignalSpec = [&](const std::string& rawSpec,
+                                              NetNode& outP, NetNode& outN,
+                                              bool& outIsCurr, std::string& outSrcName,
+                                              bool& outIsDb) {
+                        std::string up = toUp(rawSpec);
+                        outIsCurr = false;
+                        outIsDb = (up.rfind("VDB(", 0) == 0);
+                        size_t lp = rawSpec.find('(');
+                        size_t rp = rawSpec.rfind(')');
+                        if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return;
+
+                        std::string inside = rawSpec.substr(lp + 1, rp - lp - 1);
+                        inside.erase(std::remove_if(inside.begin(), inside.end(), ::isspace), inside.end());
+
+                        if (up.rfind("I(", 0) == 0) {
+                            outIsCurr = true;
+                            outSrcName = inside;
+                        } else {
+                            size_t comma = inside.find(',');
+                            if (comma == std::string::npos) {
+                                outP = getOrAssignNode(inside, netlist);
+                                outN = NetNode{0};
+                            } else {
+                                outP = getOrAssignNode(inside.substr(0, comma), netlist);
+                                outN = getOrAssignNode(inside.substr(comma + 1), netlist);
+                            }
+                        }
+                    };
+
+                    for (size_t k = nameIdx + 1; k < tokens.size(); ++k) {
+                        std::string kw = toUp(tokens[k]);
+
+                        if (kw == "TRIG" && k + 1 < tokens.size()) {
+                            m.func = MeasureDirective::Func::TRIG_TARG;
+                            m.trigExpr = tokens[++k];
+                            bindSignalSpec(m.trigExpr, m.trigPos, m.trigNeg,
+                                           m.isCurrentMeasure, m.currentSourceName, m.isDbMagnitude);
+                            while (k + 1 < tokens.size()) {
+                                std::string sub = toUp(tokens[k + 1]);
+                                if (sub == "TARG" || sub == "FROM" || sub == "TO") break;
+                                ++k;
+                                size_t eq = sub.find('=');
+                                if (eq != std::string::npos) {
+                                    std::string key = sub.substr(0, eq);
+                                    double val = evaluateExpression(tokens[k].substr(eq + 1));
+                                    if (key == "VAL")        m.trigVal = val;
+                                    else if (key == "RISE")  { m.trigEdge =  1; m.trigOccurrence = std::max(1, (int)val); }
+                                    else if (key == "FALL")  { m.trigEdge = -1; m.trigOccurrence = std::max(1, (int)val); }
+                                    else if (key == "CROSS") { m.trigEdge =  0; m.trigOccurrence = std::max(1, (int)val); }
+                                }
+                            }
+                        } else if (kw == "TARG" && k + 1 < tokens.size()) {
+                            m.targExpr = tokens[++k];
+                            bool dummyCurr = false, dummyDb = false;
+                            std::string dummySrc;
+                            bindSignalSpec(m.targExpr, m.targPos, m.targNeg, dummyCurr, dummySrc, dummyDb);
+                            while (k + 1 < tokens.size()) {
+                                std::string sub = toUp(tokens[k + 1]);
+                                if (sub == "FROM" || sub == "TO") break;
+                                ++k;
+                                size_t eq = sub.find('=');
+                                if (eq != std::string::npos) {
+                                    std::string key = sub.substr(0, eq);
+                                    double val = evaluateExpression(tokens[k].substr(eq + 1));
+                                    if (key == "VAL")        m.targVal = val;
+                                    else if (key == "RISE")  { m.targEdge =  1; m.targOccurrence = std::max(1, (int)val); }
+                                    else if (key == "FALL")  { m.targEdge = -1; m.targOccurrence = std::max(1, (int)val); }
+                                    else if (key == "CROSS") { m.targEdge =  0; m.targOccurrence = std::max(1, (int)val); }
+                                }
+                            }
+                        } else if ((kw == "AVG" || kw == "RMS" || kw == "MAX" || kw == "MIN" || kw == "PP") &&
+                                   k + 1 < tokens.size()) {
+                            if (kw == "AVG")      m.func = MeasureDirective::Func::AVG;
+                            else if (kw == "RMS") m.func = MeasureDirective::Func::RMS;
+                            else if (kw == "MAX") m.func = MeasureDirective::Func::MAX;
+                            else if (kw == "MIN") m.func = MeasureDirective::Func::MIN;
+                            else                  m.func = MeasureDirective::Func::PP;
+
+                            m.targetExpr = tokens[++k];
+                            bindSignalSpec(m.targetExpr, m.targetPos, m.targetNeg,
+                                           m.isCurrentMeasure, m.currentSourceName, m.isDbMagnitude);
+                        } else if (kw == "WHEN" && k + 1 < tokens.size()) {
+                            m.func = MeasureDirective::Func::WHEN;
+                            std::string cond = tokens[++k];
+                            size_t eq = cond.find('=');
+                            if (eq != std::string::npos) {
+                                m.targetExpr = cond.substr(0, eq);
+                                m.whenVal = evaluateExpression(cond.substr(eq + 1));
+                                bindSignalSpec(m.targetExpr, m.targetPos, m.targetNeg,
+                                               m.isCurrentMeasure, m.currentSourceName, m.isDbMagnitude);
+                            }
+                        } else if (kw.rfind("FROM=", 0) == 0) {
+                            m.fromVal = evaluateExpression(tokens[k].substr(5));
+                        } else if (kw.rfind("TO=", 0) == 0) {
+                            m.toVal = evaluateExpression(tokens[k].substr(3));
+                        }
+                    }
+
+                    netlist.addMeasureDirective(m);
                 }
+
             }
 	    // =================================================================
             // RESISTOR PARSING: Rname N1 N2 Value_or_{Expr} [TC1=val_or_{Expr}]
@@ -1127,6 +1444,14 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 netlist.addComponent(std::make_shared<Inductor>(compName, nodes, val));
             }
             // =================================================================
+            // MUTUAL INDUCTANCE PARSING: Kname L1 L2 coupling_k
+            // =================================================================
+            else if (compTypeIndicator == 'k' && tokens.size() >= 4) {
+                size_t valIdx = 3;
+                double kVal = evaluateExpression(extractBracedExpr(tokens, valIdx));
+                deferredMutualCards.push_back({compName, tokens.at(1), tokens.at(2), kVal});
+            }
+	    // =================================================================
             // DIODE PARSING: Dname Anode Cathode
             // =================================================================
             else if (compTypeIndicator == 'd' && tokens.size() >= 3) {
@@ -1220,10 +1545,14 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     // Dispatch BSIM-CMG Multi-Gate FET (or any .MODEL card with L/W/VTH0 overrides)
                     if (isMultiGateKeyword || modelIt != modelRegistry.end()) {
                         BsimCmgParameters bsimParams;
-                        bsimParams.isNChannel = (resolvedModelType != "PMOS" &&
-                                                 resolvedModelType != "PFINFET" &&
-                                                 modelTokenUpper.front() != 'P');
-
+                        if (modelIt != modelRegistry.end()) {
+                            bsimParams.isNChannel = (resolvedModelType != "PMOS" &&
+                                                     resolvedModelType != "PFINFET");
+                        } else {
+                            bsimParams.isNChannel = (modelTokenUpper != "PMOS" &&
+                                                     modelTokenUpper != "PFINFET" &&
+                                                     modelTokenUpper.front() != 'P');
+                        }
                         ComponentType compSubType = ComponentType::FINFET;
                         if (modelTokenUpper.find("RIBBON") != std::string::npos) {
                             compSubType = ComponentType::RIBBONFET;
@@ -1268,6 +1597,34 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     if (typeStr == "pnp") isNPN = false;
                 }
                 netlist.addComponent(std::make_shared<VbicBjtAdvanced>(compName, nodes, isNPN));
+            }
+            // =================================================================
+            // LOSSY TRANSMISSION LINE PARSING:
+            //   Oname P1+ P1- P2+ P2- [R=...] [L=...] [G=...] [C=...] [LEN=...]
+            //   Wname P1+ P1- P2+ P2- [R=...] [L=...] [G=...] [C=...] [LEN=...]
+            // =================================================================
+            else if ((compTypeIndicator == 'o' || compTypeIndicator == 'w') && tokens.size() >= 5) {
+                std::vector<NetNode> nodes = parseNodes(tokens, 4, netlist);
+                freyalab::LossyLineParameters lp;
+
+                for (size_t k = 5; k < tokens.size(); ++k) {
+                    std::string kv = tokens.at(k);
+                    size_t eq = kv.find('=');
+                    if (eq == std::string::npos) continue;
+
+                    std::string key = kv.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double val = evaluateExpression(kv.substr(eq + 1));
+
+                    if (key == "R")                         lp.R_per_m = val;
+                    else if (key == "L")                    lp.L_per_m = val;
+                    else if (key == "G")                    lp.G_per_m = val;
+                    else if (key == "C")                    lp.C_per_m = val;
+                    else if (key == "LEN" || key == "L_M")  lp.length  = val;
+                }
+
+                netlist.addComponent(std::make_shared<freyalab::LossyTransmissionLine>(compName, nodes, lp));
             }
 	    // =================================================================
             // BEHAVIORAL SOURCE PARSING:
@@ -1320,6 +1677,27 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
             std::cerr << "Parser Warning: Skipping malformed line entry element ["
                       << compName << "]: " << e.what() << std::endl;
         }
+    }
+
+    // Resolve deferred K-cards now that all L inductors exist in netlist
+    for (const auto& kCard : deferredMutualCards) {
+        Inductor* ptr1 = nullptr;
+        Inductor* ptr2 = nullptr;
+
+        netlist.inspectComponents([&](Component& comp, MnaIndex) {
+            if (auto* ind = dynamic_cast<Inductor*>(&comp)) {
+                if (comp.getName() == kCard.l1Name) ptr1 = ind;
+                if (comp.getName() == kCard.l2Name) ptr2 = ind;
+            }
+        });
+
+        if (!ptr1 || !ptr2) {
+            std::cerr << "Parser Warning: Mutual inductance [" << kCard.name
+                      << "] references unknown inductor(s): "
+                      << kCard.l1Name << ", " << kCard.l2Name << std::endl;
+            continue;
+        }
+        netlist.addComponent(std::make_shared<MutualInductance>(kCard.name, ptr1, ptr2, kCard.kVal));
     }
 
     // Propagate global .TEMP to BSIM-CMG OSDI devices once after Pass 3 finishes

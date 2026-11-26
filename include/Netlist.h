@@ -1,6 +1,7 @@
 // Netlist.h
 #pragma once
 #include "CircuitComponents.h"
+#include "ElectromagneticSimulation.h"
 #include "math.h"
 #include "KLU.h"
 #include <cmath>
@@ -9,6 +10,13 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+struct EmPortBackAnnotation {
+    bool enabled = false;
+    NetNode portPos{0};
+    NetNode portNeg{0};
+    const ElectromagneticSimulator* emSolver = nullptr;
+};
 
 struct NetlistSimulationOptions {
     double startTime = 0.0;
@@ -21,13 +29,80 @@ struct NetlistSimulationOptions {
     int maxIterations = 20;
 };
 
+struct StepDirective {
+    bool active = false;
+    bool isTempSweep = false;     // true for .STEP TEMP, false for .STEP PARAM <name>
+    std::string paramName;
+    double startVal = 0.0;
+    double stopVal  = 0.0;
+    double stepVal  = 1.0;
+};
+struct MeasureDirective {
+    enum class Domain { TRAN, AC, DC };
+    enum class Func {
+        TRIG_TARG, // Propagation delay & rise/fall slew: TRIG V(a) VAL=... RISE=1 TARG V(b) VAL=... FALL=1
+        AVG,       // Time/sweep average: AVG V(out) FROM=1n TO=10n
+        RMS,       // Root-mean-square: RMS I(Vdd) FROM=1n TO=10n
+        MAX,       // Peak maximum: MAX V(out) [FROM=... TO=...]
+        MIN,       // Peak minimum: MIN V(out) [FROM=... TO=...]
+        PP,        // Peak-to-peak: MAX - MIN
+        WHEN,      // Threshold crossing: WHEN VDB(out)=-3.0 (e.g., -3dB AC bandwidth)
+        FIND_WHEN  // Conditional value: FIND V(out) WHEN V(clk)=0.9 RISE=1
+    };
+
+    Domain domain = Domain::TRAN;
+    Func func = Func::TRIG_TARG;
+    std::string measureName;     // e.g., "tpd_hl", "slew_rise", "p_avg", "bw_3db"
+
+    // Target signal expression (e.g., "V(out)", "V(in,out)", "VDB(out)", "I(Vdd)")
+    std::string targetExpr;
+    NetNode targetPos{0};
+    NetNode targetNeg{0};
+    bool isCurrentMeasure = false;
+    std::string currentSourceName;
+    bool isDbMagnitude = false;
+
+    // TRIG / TARG parameters (for delay & slew)
+    std::string trigExpr;
+    NetNode trigPos{0};
+    NetNode trigNeg{0};
+    double trigVal = 0.0;
+    int trigEdge = 0;            // +1 = RISE, -1 = FALL, 0 = CROSS
+    int trigOccurrence = 1;      // RISE=1, FALL=2, etc.
+
+    std::string targExpr;
+    NetNode targPos{0};
+    NetNode targNeg{0};
+    double targVal = 0.0;
+    int targEdge = 0;
+    int targOccurrence = 1;
+
+    // Window & threshold parameters
+    double fromVal = -1e30;
+    double toVal   =  1e30;
+    double whenVal =  0.0;
+};
+
+struct MeasureResult {
+    std::string measureName;
+    bool passed = false;
+    double value = 0.0;
+    double trigX = 0.0;
+    double targX = 0.0;
+    std::string unit;
+    std::string summary;
+};
+
 struct AnalysisDirective {
     enum class Kind {
         DC_OP,
         DC_SWEEP,
         AC_SWEEP,
         TRANSIENT,
-        NOISE
+        NOISE,
+        HB,
+        PSS,
+        PNOISE
     };
 
     Kind kind = Kind::DC_OP;
@@ -54,6 +129,17 @@ struct AnalysisDirective {
     NetNode noiseOutPos{0};
     NetNode noiseOutNeg{0};
     std::string noiseInputSource;
+
+    // .HB f0 [nharm]
+    double hbFundFreq = 1e9;
+    int hbHarmonics   = 7;
+
+    // .PSS f0 [tstab]
+    double pssFundFreq = 1e9;
+    double pssStabTime = 0.0;
+
+    // .PNOISE V(outPos [, outNeg]) DEC|OCT|LIN points fstart fstop [maxsideband]
+    int pnoiseMaxSideband = 5;
 };
 
 class Netlist {
@@ -74,14 +160,51 @@ private:
     KluSymbolicContext kluCache;
     bool useKluBackend = false;
 
+    // Live Newton-Raphson convergence diagnostics
+    int lastNrIterations = 0;
+    double lastResidualNorm = 0.0;
+
     void analyzeTopology();
 
     std::map<NetNode, std::string> nodeNameMap;
 
     double ambientTempCelsius = 27.0; // Standard SPICE nominal temperature (300.15 K)
+    
+    EmPortBackAnnotation emBackAnnotation;
+    StepDirective stepDirective;
+
+    std::vector<MeasureDirective> measureDirectives;
+    std::vector<MeasureResult> measureResults;
 
 public:
     Netlist() = default;
+    Netlist(const Netlist&) = delete;
+    Netlist& operator=(const Netlist&) = delete;
+    Netlist(Netlist&&) = delete;
+    Netlist& operator=(Netlist&&) = delete;
+
+    void clear() {
+        components.clear();
+        analysisDirectives.clear();
+        numNodes = 0;
+        numExtraRows = 0;
+        totalSize = 0;
+        G = CsrMatrix{};
+        B.clear();
+        stateV.clear();
+        historicV.clear();
+        midpointV.clear();
+        kluCache = KluSymbolicContext{};
+        useKluBackend = false;
+        lastNrIterations = 0;
+        lastResidualNorm = 0.0;
+        nodeNameMap.clear();
+        ambientTempCelsius = 27.0;
+        emBackAnnotation = EmPortBackAnnotation{};
+        stepDirective = StepDirective{};
+        measureDirectives.clear();
+        measureResults.clear();
+    }
 
     void setTemperatureCelsius(double tempC) {
         ambientTempCelsius = tempC;
@@ -138,6 +261,9 @@ public:
     int getTotalSystemSize() const { return totalSize; }
     int getNumNodes() const { return numNodes; }
 
+    int getLastNrIterations() const { return lastNrIterations; }
+    double getLastResidualNorm() const { return lastResidualNorm; }
+
     const CsrMatrix& getGMatrix() const { return G; }
     CsrMatrix& getGMatrix() { return G; }
 
@@ -151,6 +277,20 @@ public:
     std::vector<double>& getMidpointV() { return midpointV; }
     std::vector<double>& getBVector() { return B; }
 
+    void setEmBackAnnotation(NetNode pos, NetNode neg, const ElectromagneticSimulator* solver, bool enable = true) {
+        emBackAnnotation = { enable, pos, neg, solver };
+    }
+    const EmPortBackAnnotation& getEmBackAnnotation() const { return emBackAnnotation; }
+
+    void setStepDirective(const StepDirective& step) { stepDirective = step; }
+    const StepDirective& getStepDirective() const { return stepDirective; }
+
+    void addMeasureDirective(const MeasureDirective& m) { measureDirectives.push_back(m); }
+    const std::vector<MeasureDirective>& getMeasureDirectives() const { return measureDirectives; }
+    void setMeasureResults(std::vector<MeasureResult> res) { measureResults = std::move(res); }
+    const std::vector<MeasureResult>& getMeasureResults() const { return measureResults; }
+
+   
     // Type-Safe Topology Inspection Interfaces (passing MnaIndex for extra rows)
     void inspectComponents(std::function<void(const Component&, MnaIndex extraIdx)> callback) const;
 

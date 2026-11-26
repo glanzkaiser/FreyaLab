@@ -88,9 +88,10 @@ enum class ComponentType {
     DIODE, BJT, MOSFET, IGBT, DARLINGTON, FINFET, RIBBONFET, GAA_FET, 
     THYRISTOR_DEVICE, ANALOG_IC, DIGITAL_IC, AC_SOURCE_DEVICE, 
     PROTECTION_DEVICE, ELECTROMECHANICAL, PWM_CONTROLLER,
-    VCVS,
+    VCVS, MUTUAL_INDUCTANCE,
     VCCS,
-    BEHAVIORAL_SOURCE
+    BEHAVIORAL_SOURCE,
+    TRANSMISSION_LINE
 };
 
 // Specialized Groupings for physics and behavioral dispatch
@@ -427,4 +428,38 @@ public:
     GateType getGateType() const { return gate; }
 };
 
+class MutualInductance : public Component {
+private:
+    Inductor* ind1 = nullptr;
+    Inductor* ind2 = nullptr;
+    double couplingK = 0.0;
+    double mutualM = 0.0;
+
+    // TR-BDF2 history & checkpoint state for coupled branch currents I_1, I_2
+    double prevI1 = 0.0, prevI2 = 0.0;
+    double prevDidt1 = 0.0, prevDidt2 = 0.0;
+    double midI1 = 0.0, midI2 = 0.0;
+
+    double ckPrevI1 = 0.0, ckPrevI2 = 0.0;
+    double ckPrevDidt1 = 0.0, ckPrevDidt2 = 0.0;
+    double ckMidI1 = 0.0, ckMidI2 = 0.0;
+
+public:
+    MutualInductance(const std::string& name, Inductor* l1, Inductor* l2, double k);
+
+    double getMutualInductance() const noexcept { return mutualM; }
+    double getCouplingFactor() const noexcept { return couplingK; }
+
+    void allocateRows(int& globalExtraRowCounter) override { (void)globalExtraRowCounter; } // Reuses L1 & L2 rows
+    void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
+                            MnaIndex extraIdx = MnaIndex{}) const override;
+    void stamp(MnaMatrixContext& ctx) override;
+    void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
+                 double omega, const std::vector<double>& dcState) override;
+    void updateHistory(const MnaMatrixContext& ctx) override;
+    void saveCheckpoint() override;
+    void restoreCheckpoint() override;
+    double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
+    double calculateVoltageDrop(const std::vector<double>& state) const override;
+};
 
