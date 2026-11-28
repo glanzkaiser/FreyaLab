@@ -1,3 +1,4 @@
+// HarmonicBalance.cpp
 #include "freyalab/HarmonicBalance.h"
 #include "freyalab/DCCircuit.h"
 #include <algorithm>
@@ -190,6 +191,7 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
     std::vector<KluSymbolicContext> kluSyms(numHarms);
 
     const std::vector<double> zeroState(sysSize, 0.0);
+    const double activeTempC = netlist.getTemperatureCelsius();
 
     for (int k = 0; k < numHarms; ++k) {
         double omega = k * omega0;
@@ -198,14 +200,15 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
 
         // Pure linear network stamp around zero state
         netlist.inspectComponents([&](Component& comp, MnaIndex) {
-            comp.stampAC(Y_lin[k], B_src[k], omega, zeroState);
+            comp.stampAC(Y_lin[k], B_src[k], omega, zeroState, activeTempC);
         });
 
         // DC Jacobian-linearized preconditioner block around dcState
         std::vector<std::complex<double>> dummyB(sysSize);
         netlist.inspectComponents([&](Component& comp, MnaIndex) {
-            comp.stampAC(P_mat[k], dummyB, omega, dcState);
+            comp.stampAC(P_mat[k], dummyB, omega, dcState, activeTempC);
         });
+
         for (int r = 0; r < sysSize; ++r) {
             P_mat[k].addValue(r, r, std::complex<double>(1e-12, 0.0));
         }

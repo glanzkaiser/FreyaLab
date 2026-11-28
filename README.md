@@ -20,7 +20,7 @@ The software framework features a bi-directional visual-to-text compilation loop
 * **Left-Looking Gilbert-Peierls Sparse LU Core:** Custom Compressed Sparse Row (CSR) engine with topological search (`gpDfs`) and partial pivoting for real transient and complex phasor systems.
 * **Adaptive TR-BDF2 Composite Time Integration:** L-stable second-order integration combining Trapezoidal and BDF2 substeps with Local Truncation Error (LTE) control and picosecond-level state rollbacks.
 * **Sub-14nm FinFET & GAA-FET Support (OSDI v0.4):** Dynamic loading of OpenVAF-compiled Verilog-A models via OSDI v0.4 for UC Berkeley **BSIM-CMG 112.1.0** with analytical multi-gate fallbacks.
-* **Bi-Directional OpenGL 3.3 CAD & 11-Tab Analysis Suite:** Drag-and-drop grid-snapped schematic editor synchronized with text netlists, featuring 11 real-time analysis views including DC Operating Point, AC Bode, TR-BDF2 transients, rotating Node Phasors, KVL chains, Z-Plane impedances, Nyquist stability, Power Quadrants, and a Digital Logic Analyzer.
+* **Bi-Directional OpenGL 3.3 CAD & 12-Tab Analysis Suite:** Drag-and-drop grid-snapped schematic editor synchronized with text netlists, featuring 11 real-time analysis views including DC Operating Point, AC Bode, TR-BDF2 transients, rotating Node Phasors, KVL chains, Z-Plane impedances, Nyquist stability, Power Quadrants, and a Digital Logic Analyzer.
 
 
 ## 🔬 Numerical Architecture
@@ -98,11 +98,23 @@ Electro-Thermal example:
 
 CFD-Thermal example:
 
-<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabCFD.gif" width="60%">
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabCFD1.gif" width="60%">
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabCFD2.gif" width="60%">
+
+Electro-Mechanical example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectroMechanical.gif" width="60%">
 
 Electromagnetic example:
 
 <img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectromagnetic1.gif" width="60%">
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectromagnetic2.gif" width="60%">
+
+Electronics Reliability example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectroElectronicsReliability.gif" width="60%">
 
 ## 🗺️ Roadmap
 

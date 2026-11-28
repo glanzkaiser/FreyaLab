@@ -3,7 +3,9 @@
 #include "freyalab/ACCircuit.h"
 #include "freyalab/DCCircuit.h"
 #include "freyalab/ElectroThermal.h"
+#include "freyalab/ElectroMechanical.h"
 #include "freyalab/ElectromagneticSimulation.h"
+#include "freyalab/ElectronicsReliability.h"
 #include "freyalab/FileParser.h"
 #include "freyalab/FluidThermalCFD.h"
 #include "freyalab/LayoutGeometry.h"
@@ -40,9 +42,25 @@ struct EmUiSettings {
     float freqGHz = 62.0f;
     float steerThetaDeg = 0.0f;
     bool backAnnotateToAc = false;
-    int portPosNodeId = 1;
+    int portPosNodeId = -1;
     int portNegNodeId = 0;
 };
+
+struct ElectroMechUiSettings {
+    int couplingModeIdx = 0;      // 0 = Method 1: Direct Electric Conduction, 1 = Method 2: System Circuit Coupling
+    int structurePresetIdx = 1;   // 0 = Active Schematic PCB, 1 = High-Current Busbar, 2 = BGA Package Warpage
+    int meshPresetIdx = 0;        // 0 = Fast 24x16x4 (1,536 nodes), 1 = Fine 40x28x6 (6,720 nodes)
+    int selectedLayerZ = 2;       // Z-slice for Tab 7 (2.5D)
+    int scalarFieldIdx = 0;       // 0 = von Mises Stress (MPa), 1 = Temperature (K), 2 = Current Density (A/m2), 3 = Displacement (mm)
+    float appliedVoltageV = 0.25f;
+    float appliedCurrentA = 25.0f;
+    bool useCurrentBc = false;
+    float appliedPressureMpa = 0.0f;
+    float externalBFieldT = 0.15f;
+    float warpExaggeration = 45.0f;
+    bool showMeshWireframe = true;
+};
+
 
 struct CfdUiSettings {
     int mediumIdx = 0;              // 0 = Forced Air, 1 = Water Microchannel, 2 = FC-72
@@ -53,6 +71,16 @@ struct CfdUiSettings {
     bool coolTab2Em = true;
 };
 
+struct ReliabilityUiSettings {
+    int envProfileIdx = 1;          // 0 = Consumer, 1 = Automotive Under-Hood, 2 = Aerospace, 3 = Data Center
+    float targetYears = 15.0f;
+    float ambientMinC = -40.0f;
+    float cyclesPerDay = 3.0f;
+    float randomVibGrms = 8.5f;
+    float dropShockG = 300.0f;
+    float humidityPct = 85.0f;
+    float traceSpacingMm = 0.15f;
+};
 
 class SimulationWorkspace {
 public:
@@ -134,6 +162,22 @@ public:
     // Statistical Report State (Tab 6)
     StatisticalSweepReport latestStatReport;
     bool hasStatReport = false;
+
+    // Tab 7 (2.5D) & Tab 8 (Full 3D Meshed Studio): Electro-Thermo-Mechanical Structural Solver
+    void updateElectroMechanical(const std::map<std::string, ComponentLayoutHint>& layoutHints);
+
+    ElectroMechUiSettings electroMechSettings;
+    ElectroMechanicalSolver electroMechSolver;
+    ElectroMechanicalResult latestElectroMechResult;
+    bool hasElectroMechResult = false;
+
+    // Tab 9: Instant Physics-of-Failure Electronics Reliability Prediction
+    void updateReliabilityPrediction(const std::map<std::string, ComponentLayoutHint>& layoutHints);
+
+    ReliabilityUiSettings reliabilitySettings;
+    ElectronicsReliabilityPredictor reliabilityPredictor;
+    ReliabilityReport latestReliabilityReport;
+    bool hasReliabilityReport = false;
 
 private:
     std::shared_ptr<Netlist> netlist;

@@ -1,3 +1,4 @@
+// Netlist.cpp
 #include "freyalab/KLU.h"
 #include "freyalab/Netlist.h"
 #include "freyalab/CircuitComponents.h"
@@ -419,8 +420,20 @@ void Netlist::simulate(const NetlistSimulationOptions& options) {
     // Pre-allocate backup state buffer to avoid heap thrashing during step rejections
     std::vector<double> backupState(totalSize, 0.0);
 
-    // Build integration context with type-safe MnaIndex{} (default invalid = -1)
-    MnaMatrixContext ctx{ G, B, &stateV, &historicV, &midpointV, t, dt, 0, MnaIndex{} };
+    // Build integration context with type-safe MnaIndex{} and active SPICE .TEMP registers
+    MnaMatrixContext ctx{
+        G,
+        B,
+        &stateV,
+        &historicV,
+        &midpointV,
+        t,
+        dt,
+        0,
+        MnaIndex{},
+        ambientTempCelsius,
+        getThermalVoltage()
+    };
 
     // ====================================================================
     // STEP 1: INITIAL STABLE DC OPERATING POINT

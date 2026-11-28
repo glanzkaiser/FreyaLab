@@ -111,9 +111,12 @@ private:
 
     // --- Built-In Phase-1 Analytical Fallback Kernel ---
     void evaluatePhase1Physics(double vgs, double vds,
-                               double& ids, double& gm, double& gds) const;
+                               double& ids, double& gm, double& gds,
+                               double globalAmbTempC = 27.0) const;
     void stampPhase1(MnaMatrixContext& ctx);
-    void stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::vector<double>& dcState);
+    void stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::vector<double>& dcState,
+                       double ambientTempCelsius = 27.0);
+
 
 public:
     BsimCmgFet(const std::string& name,
@@ -129,7 +132,8 @@ public:
     void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
                             MnaIndex extraIdx = MnaIndex{}) const override;
     void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                 double omega, const std::vector<double>& dcState) override;
+                 double omega, const std::vector<double>& dcState,
+                 double ambientTempCelsius = 27.0) override;
 
     double calculateVoltageDrop(const std::vector<double>& state) const override;
     double calculateCurrent(const SimulationContext& simCtx,

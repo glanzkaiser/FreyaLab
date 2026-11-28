@@ -1,12 +1,14 @@
-
+// VisualizationElectroThermal.cpp
 #include "freyalab/VisualizationElectroThermal.h"
 #include "freyalab/Netlist.h"
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/ACCircuit.h"
 #include "freyalab/DCCircuit.h"
 #include "freyalab/ElectroThermal.h"
+#include "freyalab/ElectroMechanical.h"
 #include "freyalab/ElectromagneticSimulation.h"
 #include "freyalab/SimulationWorkspace.h"
+#include "freyalab/ElectronicsReliability.h"
 #include "freyalab/LayoutGeometry.h"
 #include <freyalab/glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -137,8 +139,12 @@ static std::vector<PinWorldPos> getComponentWorldPins(const VisualComponent& vc,
     );
 
     if (isTwoInputGate) {
-        // Pin 0: In A (-60, -12), Pin 1: In B (-60, 12), Pin 2: Out Y (60, 0)
-        return { toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f), toWorld(60.0f, 0.0f) };
+        // SPICE order: Pin 0 = Out Y (60, 0), Pin 1 = In A (-60, -12), Pin 2 = In B (-60, 12)
+        return { toWorld(60.0f, 0.0f), toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f) };
+    }
+    if (vc.typeStr == "NOT") {
+        // SPICE order: Pin 0 = Out Y (60, 0), Pin 1 = In A (-60, 0)
+        return { toWorld(60.0f, 0.0f), toWorld(-60.0f, 0.0f) };
     }
     if (isThreeTerm) {
         // Pin 0: Drain/Collector (25, -24), Pin 1: Gate/Base (-60, 0), Pin 2: Source/Emitter (25, 24)
@@ -153,8 +159,9 @@ static std::vector<PinWorldPos> getComponentWorldPins(const VisualComponent& vc,
             toWorld( 60.0f,  12.0f)
         };
     }
-    // Default 2-Terminal & NOT Gate: Pin 0 Left (-60, 0), Pin 1 Right (60, 0)
+    // Default 2-Terminal: Pin 0 Left (-60, 0), Pin 1 Right (60, 0)
     return { toWorld(-60.0f, 0.0f), toWorld(60.0f, 0.0f) };
+
 }
 
 static void drawVisualSchematicGL(
@@ -1017,11 +1024,14 @@ static void renderHfss3dRadiationAndFieldMap(
     bool animateWave = false,
     float wavePhaseRad = 0.0f)
 {
-    if (!drawList || emRes.surfaceEFieldVm.empty()) return;
-
     int nx = emCfg.nx;
     int ny = emCfg.ny;
+    if (!drawList || nx < 2 || ny < 2 ||
+        emRes.surfaceEFieldVm.size() < static_cast<size_t>(nx * ny) ||
+        emRes.conductorMask.size() < static_cast<size_t>(nx * ny)) return;
+
     double maxE = std::max(emRes.maxEFieldVm, 1e-6);
+
 
     float yawRad   = yawDeg * static_cast<float>(M_PI) / 180.0f;
     float pitchRad = pitchDeg * static_cast<float>(M_PI) / 180.0f;
@@ -1346,10 +1356,11 @@ static void renderCfdConjugateCoolingMap(
     float yawDeg, float pitchDeg,
     bool showStreamlines)
 {
-    if (!drawList || cfdRes.cooledDieTempK.empty()) return;
-
     int nx = cfdCfg.nx;
     int ny = cfdCfg.ny;
+    if (!drawList || nx < 2 || ny < 2 ||
+        cfdRes.cooledDieTempK.size() < static_cast<size_t>(nx * ny)) return;
+
     double minK = cfdCfg.inletTempK;
     double maxK = std::max(cfdRes.peakDieTempCooledK, minK + 0.5);
     double spanK = maxK - minK;
@@ -1592,8 +1603,11 @@ static LayoutDesign buildLayoutDesignFromSchematic(
             };
             design.polygons.push_back(std::move(pad));
 
-            if (!net.empty() && net != "0" && net != "GND") {
-                netPins[net].push_back(pins[i]);
+            std::string upperNet = net;
+            std::transform(upperNet.begin(), upperNet.end(), upperNet.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (!upperNet.empty() && upperNet != "0" && upperNet != "GND" && upperNet != "GROUND") {
+                netPins[upperNet].push_back(pins[i]);
             }
         }
     }
@@ -1933,6 +1947,10 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
     static float dragGrabOffsetWorldX = 0.0f, dragGrabOffsetWorldY = 0.0f;
     static bool isSimulationPaused = false;
     static Phong3DViewportRenderer phong3dRenderer;
+
+    // Reset transient drag state cleanly at the start of every workspace session
+    isDraggingComponent = false;
+    activeDraggedCompKey.clear();
 
     auto syncEditorAndRun = [&]() {
         regenerateNetlistTextFromVisuals();
@@ -2635,8 +2653,19 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 if (netlistPtr && netlistPtr->getNumNodes() >= 1) {
                     int numNodes = netlistPtr->getNumNodes();
                     if (workspace.emSettings.portPosNodeId < 1 || workspace.emSettings.portPosNodeId > numNodes) {
-                        workspace.emSettings.portPosNodeId = numNodes;
+                        // Prefer an active transistor/load node (e.g. DRAIN_M1 / COLL_Q1) over fixed supply rails
+                        int bestRfNode = numNodes;
+                        netlistPtr->inspectComponents([&](const Component& comp, MnaIndex) {
+                            ComponentType t = comp.getType();
+                            if ((t == ComponentType::MOSFET || t == ComponentType::FINFET ||
+                                 t == ComponentType::RIBBONFET || t == ComponentType::GAA_FET ||
+                                 t == ComponentType::BJT) && !comp.getNodes().empty() && !comp.getNodes()[0].isGround()) {
+                                bestRfNode = comp.getNodes()[0].id;
+                            }
+                        });
+                        workspace.emSettings.portPosNodeId = bestRfNode;
                     }
+
                     if (workspace.emSettings.portNegNodeId < 0 || workspace.emSettings.portNegNodeId > numNodes ||
                         workspace.emSettings.portNegNodeId == workspace.emSettings.portPosNodeId) {
                         workspace.emSettings.portNegNodeId = 0;
@@ -3139,12 +3168,23 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 static bool animate3dWave = false;
                 static float wave3dPhaseDeg = 0.0f;
 
-                ImGui::SetNextItemWidth(120.0f);
+                ImGui::SetNextItemWidth(90.0f);
+                ImGui::SliderFloat("Freq##3dEm", &workspace.emSettings.freqGHz, 1.0f, 100.0f, "%.1f GHz");
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    workspace.invalidateAllCaches();
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(80.0f);
+                if (ImGui::SliderFloat("Steer##3dEm", &workspace.emSettings.steerThetaDeg, -45.0f, 45.0f, "%.0f deg")) {
+                    workspace.applyInstantBeamSteer(static_cast<double>(workspace.emSettings.steerThetaDeg));
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
                 ImGui::SliderFloat("Lobe Scale", &lobeScale, 0.25f, 1.15f, "%.2f");
                 ImGui::SameLine();
-                ImGui::Checkbox("3D PCB & Traces", &showSubstrate3D);
+                ImGui::Checkbox("3D PCB", &showSubstrate3D);
                 ImGui::SameLine();
-                ImGui::Checkbox("Animate Wave", &animate3dWave);
+                ImGui::Checkbox("Animate", &animate3dWave);
                 if (animate3dWave) {
                     wave3dPhaseDeg = std::fmod(wave3dPhaseDeg + ImGui::GetIO().DeltaTime * 240.0f, 360.0f);
                 }
@@ -3153,11 +3193,10 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     emCamYaw = -40.0f; emCamPitch = 28.0f; emCamDist = 1.95f;
                 }
 
-                if (!workspace.hasEmResult) {
-                    bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
-                    double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
-                    workspace.updateElectromagnetics(buildLayoutHints(), stimV, isAcStim);
-                }
+                bool isAcStim = (activeStimulus == StimulusType::AC_SINUSOID);
+                double stimV = isAcStim ? static_cast<double>(stimAcMag) : static_cast<double>(stimDcVolt);
+                workspace.updateElectromagnetics(buildLayoutHints(), stimV, isAcStim);
+
 
                 std::vector<Vertex3DPhong> emTris;
                 const auto& emRes = workspace.latestEmResult;
@@ -3248,11 +3287,79 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     emCamDist = std::max(0.75f, std::min(5.0f, emCamDist - ImGui::GetIO().MouseWheel * 0.15f));
                 }
 
+                // Overlay 1: Quantitative RF Antenna Engineering HUD (Top-Left)
+                ImDrawList* dl5 = ImGui::GetWindowDrawList();
+                float hudX = imgPos.x + 12.0f;
+                float hudY = imgPos.y + 10.0f;
+                dl5->AddRectFilled(ImVec2(hudX, hudY), ImVec2(hudX + 255.0f, hudY + 138.0f), IM_COL32(18, 22, 30, 225), 5.0f);
+                dl5->AddRect(ImVec2(hudX, hudY), ImVec2(hudX + 255.0f, hudY + 138.0f), IM_COL32(80, 110, 145, 220), 5.0f);
+
+                double gammaMag = std::pow(10.0, emRes.s11Db / 20.0);
+                double vswr = (1.0 + std::min(0.99, gammaMag)) / std::max(0.01, 1.0 - std::min(0.99, gammaMag));
+                double mismatchEffPct = (1.0 - gammaMag * gammaMag) * 100.0;
+                double hpbwDeg = std::clamp(68.0 / std::max(1.0, std::pow(10.0, emRes.realizedGainDb / 20.0)), 8.0, 120.0);
+
+                char rfHud[320];
+                std::snprintf(rfHud, sizeof(rfHud),
+                              "HFSS 3D Full-Wave Antenna Metrics\n"
+                              "Freq / Steer: %.1f GHz | %+.0f deg\n"
+                              "Realized Gain: %.2f dBi\n"
+                              "Return S11:    %.2f dB (VSWR %.2f)\n"
+                              "Mismatch Eff:  %.1f%%\n"
+                              "3dB Beamwidth: %.1f deg (HPBW)\n"
+                              "Thermal Loss:  %.2f dB (Cu @ %.0fK)",
+                              workspace.emSettings.freqGHz,
+                              workspace.emSettings.steerThetaDeg,
+                              emRes.realizedGainDb,
+                              emRes.s11Db, vswr,
+                              mismatchEffPct,
+                              hpbwDeg,
+                              emRes.thermalOhmicLossDb,
+                              workspace.sharedAmbientK);
+                dl5->AddText(ImVec2(hudX + 8.0f, hudY + 7.0f), IM_COL32(232, 244, 255, 255), rfHud);
+
+                // Overlay 2: Live E-Plane (Phi=0) & H-Plane (Phi=90) Pattern Cut Plot (Top-Right)
+                if (emRes.farFieldGrid.size() == static_cast<size_t>(nT * nP) && nT >= 2 && nP >= 4) {
+                    float cutW = 235.0f, cutH = 138.0f;
+                    float cutX = imgPos.x + viewSize.x - cutW - 12.0f;
+                    float cutY = imgPos.y + 10.0f;
+                    dl5->AddRectFilled(ImVec2(cutX, cutY), ImVec2(cutX + cutW, cutY + cutH), IM_COL32(18, 22, 30, 225), 5.0f);
+                    dl5->AddRect(ImVec2(cutX, cutY), ImVec2(cutX + cutW, cutY + cutH), IM_COL32(80, 110, 145, 220), 5.0f);
+                    dl5->AddText(ImVec2(cutX + 8.0f, cutY + 5.0f), IM_COL32(120, 220, 255, 255), "E-Plane (Cyan) & H-Plane (Amber)");
+
+                    float pX0 = cutX + 28.0f, pX1 = cutX + cutW - 10.0f;
+                    float pY0 = cutY + 24.0f, pY1 = cutY + cutH - 18.0f;
+                    // -3 dB HPBW dashed reference line
+                    float y3db = pY0 + (3.0f / 30.0f) * (pY1 - pY0);
+                    dl5->AddLine(ImVec2(pX0, y3db), ImVec2(pX1, y3db), IM_COL32(255, 90, 90, 150), 1.0f);
+                    dl5->AddText(ImVec2(cutX + 4.0f, y3db - 6.0f), IM_COL32(255, 120, 120, 220), "-3dB");
+
+                    int ipH = nP / 4; // Phi = 90 deg
+                    for (int it = 0; it + 1 < nT; ++it) {
+                        float u0 = static_cast<float>(it) / (nT - 1);
+                        float u1 = static_cast<float>(it + 1) / (nT - 1);
+
+                        double dbE0 = std::clamp(10.0 * std::log10(std::max(1e-3, emRes.farFieldGrid[it * nP].gainLinear)), -30.0, 0.0);
+                        double dbE1 = std::clamp(10.0 * std::log10(std::max(1e-3, emRes.farFieldGrid[(it + 1) * nP].gainLinear)), -30.0, 0.0);
+                        dl5->AddLine(ImVec2(pX0 + u0 * (pX1 - pX0), pY0 + static_cast<float>(-dbE0 / 30.0) * (pY1 - pY0)),
+                                     ImVec2(pX0 + u1 * (pX1 - pX0), pY0 + static_cast<float>(-dbE1 / 30.0) * (pY1 - pY0)),
+                                     IM_COL32(65, 230, 255, 255), 2.0f);
+
+                        double dbH0 = std::clamp(10.0 * std::log10(std::max(1e-3, emRes.farFieldGrid[it * nP + ipH].gainLinear)), -30.0, 0.0);
+                        double dbH1 = std::clamp(10.0 * std::log10(std::max(1e-3, emRes.farFieldGrid[(it + 1) * nP + ipH].gainLinear)), -30.0, 0.0);
+                        dl5->AddLine(ImVec2(pX0 + u0 * (pX1 - pX0), pY0 + static_cast<float>(-dbH0 / 30.0) * (pY1 - pY0)),
+                                     ImVec2(pX0 + u1 * (pX1 - pX0), pY0 + static_cast<float>(-dbH1 / 30.0) * (pY1 - pY0)),
+                                     IM_COL32(255, 195, 65, 235), 1.8f);
+                    }
+                    dl5->AddText(ImVec2(pX0, pY1 + 2.0f), IM_COL32(180, 190, 205, 220), "0 deg          Theta          180 deg");
+                }
+
                 ImGui::Text("3D Huygens OpenGL FBO (%d tris) | Peak Gain: %.2f dBi | S11: %.2f dB | S21: %.2f dB | Drag: Orbit, Wheel: Zoom",
                             static_cast<int>(emTris.size() / 3), emRes.realizedGainDb, emRes.s11Db, emRes.s21Db);
 
                 ImGui::EndTabItem();
             }
+
 
             // ================================================================
             // TAB 6: .MEASURE WAVEFORM METRICS & MONTE CARLO (.MC) STUDIO
@@ -3261,7 +3368,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 static int mcTrialsInput = 50;
                 static int mcSeedInput = 20261123;
                 static int selectedMetricIdx = 0;
-                static std::array<char, 256> mcDeckPath = { "active_circuit.sp" };
+                static std::array<char, 256> mcDeckPath = { "freyalab_live_workspace.cir" };
                 static std::string statStatusMsg = "Ready";
 
                 ImGui::SetNextItemWidth(175.0f);
@@ -3275,8 +3382,16 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 ImGui::InputInt("Seed", &mcSeedInput, 0, 0);
                 ImGui::SameLine();
 
+                auto flushEditorIfLiveDeck = [&]() {
+                    if (std::string(mcDeckPath.data()) == "freyalab_live_workspace.cir") {
+                        std::ofstream out("freyalab_live_workspace.cir");
+                        if (out.is_open()) out << rawNetlistBuffer;
+                    }
+                };
+
                 if (ImGui::Button("Run .MC Sweep")) {
                     try {
+                        flushEditorIfLiveDeck();
                         workspace.runMonteCarloSweep(mcDeckPath.data(), mcTrialsInput, static_cast<uint64_t>(std::max(1, mcSeedInput)));
                         selectedMetricIdx = 0;
                         statStatusMsg = "Completed " + std::to_string(workspace.latestStatReport.totalRuns) + " MC trials";
@@ -3288,6 +3403,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
 
                 if (ImGui::Button("Run .ALTER")) {
                     try {
+                        flushEditorIfLiveDeck();
                         workspace.runAlterCornerSweep(mcDeckPath.data(), static_cast<uint64_t>(std::max(1, mcSeedInput)));
                         selectedMetricIdx = 0;
                         statStatusMsg = "Completed " + std::to_string(workspace.latestStatReport.totalRuns) + " .ALTER corners";
@@ -3295,6 +3411,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         statStatusMsg = std::string("ALTER Error: ") + e.what();
                     }
                 }
+
                 ImGui::SameLine();
 
                 if (workspace.hasStatReport && ImGui::Button("Export CSV")) {
@@ -3391,7 +3508,433 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
 
                 ImGui::EndTabItem();
             }
+	    // ================================================================
+            // TAB 7: 2.5D ELECTRO-MECHANICAL STRESS, JOULE HEATING & WARPAGE
+            // ================================================================
+            if (ImGui::BeginTabItem("Electro-Mechanical 2.5D")) {
+                static float emechYawDeg = -34.0f;
+                static float emechPitchDeg = 28.0f;
 
+                const char* methodItems[] = {
+                    "Method 1: Direct Electric Conduction (V/I -> Joule -> Stress)",
+                    "Method 2: System-Level Circuit Coupling (SPICE + EM -> Stress)"
+                };
+                ImGui::SetNextItemWidth(285.0f);
+                ImGui::Combo("Method", &workspace.electroMechSettings.couplingModeIdx, methodItems, 2);
+                ImGui::SameLine();
+
+                const char* structItems[] = {
+                    "Active Schematic PCB/Traces",
+                    "High-Current Copper Busbar",
+                    "BGA Silicon-FR4 Package"
+                };
+                ImGui::SetNextItemWidth(175.0f);
+                ImGui::Combo("Part", &workspace.electroMechSettings.structurePresetIdx, structItems, 3);
+                ImGui::SameLine();
+
+                const char* fieldItems[] = {
+                    "von Mises Stress (MPa)",
+                    "Temperature (K)",
+                    "Current Density |J| (A/m2)",
+                    "Displacement |u| (mm)"
+                };
+                ImGui::SetNextItemWidth(165.0f);
+                ImGui::Combo("Field", &workspace.electroMechSettings.scalarFieldIdx, fieldItems, 4);
+                ImGui::SameLine();
+
+                int maxLayer = std::max(0, workspace.electroMechSolver.getConfig().nz - 1);
+                workspace.electroMechSettings.selectedLayerZ = std::max(0, std::min(workspace.electroMechSettings.selectedLayerZ, maxLayer));
+                ImGui::SetNextItemWidth(70.0f);
+                ImGui::SliderInt("Z-Slice", &workspace.electroMechSettings.selectedLayerZ, 0, maxLayer);
+
+                if (workspace.electroMechSettings.couplingModeIdx == 0) {
+                    ImGui::Checkbox("Current BC", &workspace.electroMechSettings.useCurrentBc);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(105.0f);
+                    if (workspace.electroMechSettings.useCurrentBc) {
+                        ImGui::SliderFloat("I_app", &workspace.electroMechSettings.appliedCurrentA, 0.0f, 250.0f, "%.1f A");
+                    } else {
+                        ImGui::SliderFloat("V_app", &workspace.electroMechSettings.appliedVoltageV, 0.0f, 2.5f, "%.3f V");
+                    }
+                } else {
+                    ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "[SPICE Coupled]");
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(105.0f);
+                ImGui::SliderFloat("Pressure", &workspace.electroMechSettings.appliedPressureMpa, 0.0f, 50.0f, "%.1f MPa");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(85.0f);
+                ImGui::SliderFloat("B_ext", &workspace.electroMechSettings.externalBFieldT, 0.0f, 2.0f, "%.2f T");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(75.0f);
+                ImGui::SliderFloat("Yaw", &emechYawDeg, -85.0f, 85.0f, "%.0f");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(75.0f);
+                ImGui::SliderFloat("Pitch", &emechPitchDeg, 12.0f, 65.0f, "%.0f");
+
+                workspace.updateElectroMechanical(buildLayoutHints());
+                const auto& emechRes = workspace.latestElectroMechResult;
+                const auto& emechCfg = workspace.electroMechSolver.getConfig();
+
+                const std::vector<double>* activeField3D = &emechRes.vonMisesStressMpa;
+                if (workspace.electroMechSettings.scalarFieldIdx == 1) activeField3D = &emechRes.temperatureK;
+                else if (workspace.electroMechSettings.scalarFieldIdx == 2) activeField3D = &emechRes.currentDensityAm2;
+                else if (workspace.electroMechSettings.scalarFieldIdx == 3) activeField3D = &emechRes.totalDispMm;
+
+                std::vector<double> slice25D = workspace.electroMechSolver.extractLayerSlice(
+                    *activeField3D, workspace.electroMechSettings.selectedLayerZ);
+                double fMin = 0.0, fMax = 1.0;
+                if (!slice25D.empty()) {
+                    fMin = *std::min_element(slice25D.begin(), slice25D.end());
+                    fMax = *std::max_element(slice25D.begin(), slice25D.end());
+                }
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 canvasSize(avail.x, std::max(130.0f, avail.y - 22.0f));
+                ImVec2 canvasPos = ImGui::GetCursorScreenPos();
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+                drawList->AddRectFilled(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y),
+                                        IM_COL32(25, 30, 40, 255), 4.0f);
+                drawList->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y), true);
+                renderIsometricThermalDieMap(
+                    drawList, canvasPos, canvasSize,
+                    slice25D, emechCfg.nx, emechCfg.ny,
+                    fMin, std::max(fMax, fMin + 1e-6),
+                    emechYawDeg, emechPitchDeg, 0.065f,
+                    {}
+                );
+                drawList->PopClipRect();
+                ImGui::Dummy(canvasSize);
+
+                ImGui::Text("2.5D Electro-Mech | I_bus: %.2f A | Joule P: %.2f W | Peak T: %.2f K (+%.2f K) | Max Stress: %.2f MPa (SF: %.2f) | Max Disp: %.4f mm | f1: %.1f Hz",
+                            emechRes.totalCurrentA, emechRes.totalJoulePowerW,
+                            emechRes.peakTempK, emechRes.maxTempRiseK,
+                            emechRes.maxVonMisesMpa, emechRes.safetyFactor,
+                            emechRes.maxDisplacementMm, emechRes.firstVibrationModeHz);
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 8: FULL 3D VOLUMETRIC HEX-MESH & STRUCTURAL DEFORMATION STUDIO
+            // ================================================================
+            if (ImGui::BeginTabItem("3D Mechanical Mesh Studio")) {
+                static float mechCamYaw = -36.0f, mechCamPitch = 26.0f, mechCamDist = 1.90f;
+
+                const char* meshPresets[] = {
+                    "Hex Mesh: 24x16x4 (1,536 nodes)",
+                    "Hex Mesh: 40x28x6 (6,720 nodes)"
+                };
+                ImGui::SetNextItemWidth(195.0f);
+                ImGui::Combo("##MechMesh", &workspace.electroMechSettings.meshPresetIdx, meshPresets, 2);
+                ImGui::SameLine();
+
+                const char* fieldItems3D[] = {
+                    "von Mises Stress",
+                    "Thermal Field (K)",
+                    "Current Density |J|",
+                    "Displacement |u|"
+                };
+                ImGui::SetNextItemWidth(145.0f);
+                ImGui::Combo("Color", &workspace.electroMechSettings.scalarFieldIdx, fieldItems3D, 4);
+                ImGui::SameLine();
+
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::SliderFloat("Warp Scale", &workspace.electroMechSettings.warpExaggeration, 0.0f, 200.0f, "%.0fx");
+                ImGui::SameLine();
+
+                ImGui::Checkbox("Hex Wireframe", &workspace.electroMechSettings.showMeshWireframe);
+                ImGui::SameLine();
+
+                if (ImGui::SmallButton("Reset 3D")) {
+                    mechCamYaw = -36.0f; mechCamPitch = 26.0f; mechCamDist = 1.90f;
+                }
+
+                // Row 2: Instant Direct Conduction (V/I) & Mechanical Pressure Boundary Conditions
+                const char* methodItems3D[] = {
+                    "Method 1: Direct Conduction (V/I -> Joule -> Stress)",
+                    "Method 2: System Circuit Coupling (SPICE -> Stress)"
+                };
+                ImGui::SetNextItemWidth(265.0f);
+                ImGui::Combo("Method##3D", &workspace.electroMechSettings.couplingModeIdx, methodItems3D, 2);
+                ImGui::SameLine();
+
+                if (workspace.electroMechSettings.couplingModeIdx == 0) {
+                    ImGui::Checkbox("Current BC##3D", &workspace.electroMechSettings.useCurrentBc);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(105.0f);
+                    if (workspace.electroMechSettings.useCurrentBc) {
+                        ImGui::SliderFloat("I_app##3D", &workspace.electroMechSettings.appliedCurrentA, 0.0f, 250.0f, "%.1f A");
+                    } else {
+                        ImGui::SliderFloat("V_app##3D", &workspace.electroMechSettings.appliedVoltageV, 0.0f, 2.5f, "%.3f V");
+                    }
+                } else {
+                    ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "[SPICE Netlist Coupled]");
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(110.0f);
+                ImGui::SliderFloat("Pressure##3D", &workspace.electroMechSettings.appliedPressureMpa, 0.0f, 50.0f, "%.1f MPa");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(85.0f);
+                ImGui::SliderFloat("B_ext##3D", &workspace.electroMechSettings.externalBFieldT, 0.0f, 2.0f, "%.2f T");
+
+                workspace.updateElectroMechanical(buildLayoutHints());
+
+                const auto& mRes = workspace.latestElectroMechResult;
+
+                const std::vector<double>* scalar3D = &mRes.vonMisesStressMpa;
+                if (workspace.electroMechSettings.scalarFieldIdx == 1) scalar3D = &mRes.temperatureK;
+                else if (workspace.electroMechSettings.scalarFieldIdx == 2) scalar3D = &mRes.currentDensityAm2;
+                else if (workspace.electroMechSettings.scalarFieldIdx == 3) scalar3D = &mRes.totalDispMm;
+
+                double sMin = 0.0, sMax = 1.0;
+                if (!scalar3D->empty()) {
+                    sMin = *std::min_element(scalar3D->begin(), scalar3D->end());
+                    sMax = *std::max_element(scalar3D->begin(), scalar3D->end());
+                }
+                double sSpan = std::max(sMax - sMin, 1e-9);
+
+                std::vector<Vertex3DPhong> mechTris;
+                int nx = mRes.nx, ny = mRes.ny, nz = mRes.nz;
+                float warp = workspace.electroMechSettings.warpExaggeration * 0.015f;
+
+                auto nodePos3D = [&](int ix, int iy, int iz) -> std::array<float, 3> {
+                    int id = (iz * ny + iy) * nx + ix;
+                    float x0 = -0.75f + 1.50f * (static_cast<float>(ix) / std::max(1, nx - 1));
+                    float y0 = -0.50f + 1.00f * (static_cast<float>(iy) / std::max(1, ny - 1));
+                    float z0 = -0.14f + 0.28f * (static_cast<float>(iz) / std::max(1, nz - 1));
+                    return {
+                        x0 + warp * static_cast<float>(mRes.dispXMm[id]),
+                        y0 + warp * static_cast<float>(mRes.dispYMm[id]),
+                        z0 + warp * static_cast<float>(mRes.dispZMm[id])
+                    };
+                };
+
+                // Render deformed 3D hexahedral elements (conductor busbars + exterior structural shell)
+                for (int iz = 0; iz < nz - 1; ++iz) {
+                    for (int iy = 0; iy < ny - 1; ++iy) {
+                        for (int ix = 0; ix < nx - 1; ++ix) {
+                            int id0 = (iz * ny + iy) * nx + ix;
+                            bool isCond = (mRes.isConductorCell[id0] != 0);
+                            bool isBoundary = (iz == 0 || iz == nz - 2 || iy == 0 || iy == ny - 2 || ix == 0 || ix == nx - 2);
+                            if (!isCond && !isBoundary) continue;
+
+                            auto p000 = nodePos3D(ix,     iy,     iz);
+                            auto p100 = nodePos3D(ix + 1, iy,     iz);
+                            auto p110 = nodePos3D(ix + 1, iy + 1, iz);
+                            auto p010 = nodePos3D(ix,     iy + 1, iz);
+                            auto p001 = nodePos3D(ix,     iy,     iz + 1);
+                            auto p101 = nodePos3D(ix + 1, iy,     iz + 1);
+                            auto p111 = nodePos3D(ix + 1, iy + 1, iz + 1);
+                            auto p011 = nodePos3D(ix,     iy + 1, iz + 1);
+
+                            double normVal = ((*scalar3D)[id0] - sMin) / sSpan;
+                            float r, g, b;
+                            jetRgbFloat(normVal, r, g, b);
+                            if (!isCond) { r *= 0.68f; g *= 0.72f; b *= 0.80f; }
+
+                            appendLitQuad(mechTris, p001.data(), p101.data(), p111.data(), p011.data(), r, g, b, 1.0f);
+                            appendLitQuad(mechTris, p010.data(), p110.data(), p100.data(), p000.data(), r * 0.75f, g * 0.75f, b * 0.75f, 1.0f);
+                            appendLitQuad(mechTris, p000.data(), p100.data(), p101.data(), p001.data(), r * 0.88f, g * 0.88f, b * 0.88f, 1.0f);
+                            appendLitQuad(mechTris, p110.data(), p010.data(), p011.data(), p111.data(), r * 0.88f, g * 0.88f, b * 0.88f, 1.0f);
+                            appendLitQuad(mechTris, p100.data(), p110.data(), p111.data(), p101.data(), r * 0.82f, g * 0.82f, b * 0.82f, 1.0f);
+                            appendLitQuad(mechTris, p010.data(), p000.data(), p001.data(), p011.data(), r * 0.82f, g * 0.82f, b * 0.82f, 1.0f);
+
+                            // Render dark structural mesh ribs along element edges when Hex Wireframe is active
+                            if (workspace.electroMechSettings.showMeshWireframe && (isCond || iz == nz - 2)) {
+                                float rib = 0.0022f;
+                                appendLitBox(mechTris, p001.at(0), p001.at(1) - rib, p001.at(2),
+                                             p101.at(0), p101.at(1) + rib, p101.at(2) + rib, 0.12f, 0.15f, 0.20f);
+                                appendLitBox(mechTris, p001.at(0) - rib, p001.at(1), p001.at(2),
+                                             p011.at(0) + rib, p011.at(1), p011.at(2) + rib, 0.12f, 0.15f, 0.20f);
+                            }
+                        }
+                    }
+                }
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                ImVec2 viewSize(avail.x, std::max(140.0f, avail.y - 22.0f));
+                phong3dRenderer.ensureInitialized();
+                phong3dRenderer.resizeFbo(static_cast<int>(viewSize.x), static_cast<int>(viewSize.y));
+                phong3dRenderer.renderMesh(mechTris, mechCamYaw, mechCamPitch, mechCamDist, 42.0f);
+
+                ImVec2 imgPos = ImGui::GetCursorScreenPos();
+                ImGui::Image((ImTextureID)(intptr_t)phong3dRenderer.colorTex, viewSize, ImVec2(0, 1), ImVec2(1, 0));
+                ImGui::SetCursorScreenPos(imgPos);
+                ImGui::InvisibleButton("##3dMechOrbitZone", viewSize);
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    mechCamYaw   -= ImGui::GetIO().MouseDelta.x * 0.55f;
+                    mechCamPitch  = std::max(-80.0f, std::min(85.0f, mechCamPitch + ImGui::GetIO().MouseDelta.y * 0.45f));
+                }
+                if (ImGui::IsItemHovered()) {
+                    mechCamDist = std::max(0.75f, std::min(5.0f, mechCamDist - ImGui::GetIO().MouseWheel * 0.15f));
+                }
+
+                ImGui::Text("Full 3D Hex-Mesh (%d elems, %d tris) | Mode: %s | Peak Stress: %.2f MPa | Max Warpage: %.4f mm | Lorentz F_max: %.1f N/m3 | Mode-1 f1: %.1f Hz",
+                            mRes.totalElements,
+                            static_cast<int>(mechTris.size() / 3),
+                            (workspace.electroMechSettings.couplingModeIdx == 0) ? "Method 1 (Direct Conduction)" : "Method 2 (Circuit Coupled)",
+                            mRes.maxVonMisesMpa, mRes.maxDisplacementMm,
+                            mRes.maxLorentzForceNm3, mRes.firstVibrationModeHz);
+
+                ImGui::EndTabItem();
+            }
+            // ================================================================
+            // TAB 9: ELECTRONICS RELIABILITY PREDICTION (PHYSICS-OF-FAILURE)
+            // ================================================================
+            if (ImGui::BeginTabItem("Electronics Reliability (PoF)")) {
+                static std::array<char, 256> relCadPath = { "board_design.odb" };
+                static std::string relCadStatus = "Live Schematic PCB";
+
+                const char* envProfiles[] = {
+                    "Consumer Indoor (20..55 C, 1.2 Grms)",
+                    "Automotive Under-Hood (-40..125 C, 8.5 Grms)",
+                    "Aerospace Avionics (-55..105 C, 12.0 Grms)",
+                    "Data Center Server (22..85 C, 2.2 Grms)"
+                };
+                ImGui::SetNextItemWidth(255.0f);
+                if (ImGui::Combo("Environment", &workspace.reliabilitySettings.envProfileIdx, envProfiles, 4)) {
+                    ReliabilityConfig preset = ElectronicsReliabilityPredictor::createPresetConfig(
+                        static_cast<OperatingEnvironmentProfile>(workspace.reliabilitySettings.envProfileIdx));
+                    workspace.reliabilitySettings.targetYears   = static_cast<float>(preset.targetServiceYears);
+                    workspace.reliabilitySettings.ambientMinC   = static_cast<float>(preset.ambientMinTempC);
+                    workspace.reliabilitySettings.cyclesPerDay  = static_cast<float>(preset.thermalCyclesPerDay);
+                    workspace.reliabilitySettings.randomVibGrms = static_cast<float>(preset.randomVibGrms);
+                    workspace.reliabilitySettings.dropShockG    = static_cast<float>(preset.dropShockG);
+                    workspace.reliabilitySettings.humidityPct   = static_cast<float>(preset.relativeHumidityPct);
+                }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(165.0f);
+                ImGui::InputText("##RelCadFile", relCadPath.data(), relCadPath.size());
+                ImGui::SameLine();
+                if (ImGui::Button("Import ODB++/IPC-2581")) {
+                    double parsedSpacing = 0.15;
+                    if (ElectronicsReliabilityPredictor::importOdbOrIpc2581Layout(
+                            relCadPath.data(), workspace.activeLayoutDesign, parsedSpacing, relCadStatus)) {
+                        workspace.reliabilitySettings.traceSpacingMm = static_cast<float>(parsedSpacing);
+                    }
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("| %s", relCadStatus.c_str());
+
+                // Row 2: Instant Operating Environment & PCB Geometry Sliders
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Goal", &workspace.reliabilitySettings.targetYears, 1.0f, 30.0f, "%.0f yr");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Cycles/d", &workspace.reliabilitySettings.cyclesPerDay, 0.2f, 24.0f, "%.1f/d");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Vib", &workspace.reliabilitySettings.randomVibGrms, 0.1f, 20.0f, "%.1f G");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Drop", &workspace.reliabilitySettings.dropShockG, 50.0f, 1500.0f, "%.0f G");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(85.0f);
+                ImGui::SliderFloat("RH", &workspace.reliabilitySettings.humidityPct, 10.0f, 98.0f, "%.0f%%");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(95.0f);
+                ImGui::SliderFloat("Space", &workspace.reliabilitySettings.traceSpacingMm, 0.04f, 1.0f, "%.2f mm");
+
+                // Evaluates instantaneously every frame from live SPICE state + Mechanical FEA
+                workspace.updateReliabilityPrediction(buildLayoutHints());
+                const auto& relRep = workspace.latestReliabilityReport;
+
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                float bodyH = std::max(120.0f, avail.y - 22.0f);
+                float leftW = avail.x * 0.44f;
+
+                // Left Pane: 5-Mechanism Time-to-Failure Bars + Weibull Survival Curve
+                ImGui::BeginChild("##RelLeftCharts", ImVec2(leftW, bodyH), true);
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.70f, 1.0f),
+                                   "Time-to-Failure by Physics Mechanism (Target: %.0f yr)",
+                                   workspace.reliabilitySettings.targetYears);
+                ImGui::Separator();
+
+                auto drawMechBar = [&](const char* label, double yrs) {
+                    float frac = static_cast<float>(std::clamp(yrs / std::max(1.0f, workspace.reliabilitySettings.targetYears * 1.5f), 0.0, 1.0));
+                    ImVec4 col = (yrs < workspace.reliabilitySettings.targetYears * 0.75) ? ImVec4(0.95f, 0.30f, 0.30f, 1.0f)
+                               : (yrs < workspace.reliabilitySettings.targetYears)        ? ImVec4(0.95f, 0.75f, 0.25f, 1.0f)
+                                                                                          : ImVec4(0.25f, 0.88f, 0.50f, 1.0f);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+                    char overlay[48];
+                    std::snprintf(overlay, sizeof(overlay), "%.2f yrs", yrs);
+                    ImGui::ProgressBar(frac, ImVec2(-1.0f, 16.0f), overlay);
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine(0.0f);
+                    ImGui::Dummy(ImVec2(0.0f, 0.0f));
+                    ImGui::TextDisabled("%s", label);
+                };
+
+                drawMechBar("1. Solder Joint Thermal Fatigue (Coffin-Manson)", relRep.minSolderFatigueYears);
+                drawMechBar("2. Vibration & Drop Shock (Steinberg/Basquin)",   relRep.minVibrationShockYears);
+                drawMechBar("3. PTH Via & Trace Cracking (IPC-TR-579)",        relRep.minPthTraceYears);
+                drawMechBar("4. Semiconductor Wearout & Derating (Arrhenius)", relRep.minSemiWearoutYears);
+                drawMechBar("5. Conductive Anodic Filament / CAF (IPC-9691)",  relRep.minCafMigrationYears);
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Text("Weibull Board Survival R(t) | At %.0f yrs: %.1f%%",
+                            workspace.reliabilitySettings.targetYears, relRep.boardReliabilityAtTargetPct);
+
+                if (!relRep.survivalProbPct.empty()) {
+                    std::vector<float> survF(relRep.survivalProbPct.begin(), relRep.survivalProbPct.end());
+                    ImGui::PlotLines("##WeibullCurve", survF.data(), static_cast<int>(survF.size()),
+                                     0, "R(t) % (0 -> 2x Target Life)", 0.0f, 100.0f,
+                                     ImVec2(-1.0f, std::max(45.0f, ImGui::GetContentRegionAvail().y - 4.0f)));
+                }
+                ImGui::EndChild();
+
+                ImGui::SameLine();
+
+                // Right Pane: Per-Component Physics-of-Failure Risk & Derating Table
+                ImGui::BeginChild("##RelCompTablePane", ImVec2(0.0f, bodyH), true);
+                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f),
+                                   "Component-Level Failure Prediction (Ranked Earliest-to-Latest)");
+                ImGui::Separator();
+
+                if (ImGui::BeginTable("##RelTable", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Part");
+                    ImGui::TableSetupColumn("T_j (C)");
+                    ImGui::TableSetupColumn("Solder (yr)");
+                    ImGui::TableSetupColumn("Vib/Drop");
+                    ImGui::TableSetupColumn("Derate");
+                    ImGui::TableSetupColumn("Governing Mode");
+                    ImGui::TableSetupColumn("Life (yr)");
+                    ImGui::TableHeadersRow();
+
+                    for (const auto& c : relRep.components) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(c.componentName.c_str());
+                        ImGui::TableSetColumnIndex(1); ImGui::Text("%.1f", c.junctionTempC);
+                        ImGui::TableSetColumnIndex(2); ImGui::Text("%.1f", c.solderLifeYears);
+                        ImGui::TableSetColumnIndex(3); ImGui::Text("%.1f yr", c.vibLifeYears);
+                        ImGui::TableSetColumnIndex(4);
+                        if (c.electricalDeratingRatio > 0.90)
+                            ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f), "%.0f%%", c.electricalDeratingRatio * 100.0);
+                        else
+                            ImGui::Text("%.0f%%", c.electricalDeratingRatio * 100.0);
+                        ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(c.dominantFailureMode.c_str());
+                        ImGui::TableSetColumnIndex(6);
+                        ImVec4 lifeCol = (c.governingLifeYears < workspace.reliabilitySettings.targetYears)
+                            ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                            : ImVec4(0.30f, 0.92f, 0.50f, 1.0f);
+                        ImGui::TextColored(lifeCol, "%.2f", c.governingLifeYears);
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+
+                ImGui::Text("PoF Reliability | Earliest Failure: %s (%.2f yrs via %s) | Board Survival @ %.0f yrs: %.1f%% | PCB Warpage: %.4f mm",
+                            relRep.weakestComponent.c_str(),
+                            relRep.overallBoardLifeYears,
+                            relRep.governingFailureMechanism.c_str(),
+                            workspace.reliabilitySettings.targetYears,
+			    relRep.boardReliabilityAtTargetPct,
+			    workspace.latestElectroMechResult.maxDisplacementMm);
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
         ImGui::End();

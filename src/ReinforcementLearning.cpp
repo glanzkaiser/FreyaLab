@@ -1,3 +1,4 @@
+// ReinforcementLearning.cpp
 #include "freyalab/ReinforcementLearning.h"
 #include "freyalab/FileParser.h"
 #include "freyalab/Netlist.h"
@@ -207,13 +208,15 @@ SizingEpisodeResult ParallelCircuitSizerRL::optimizeNetlistDeck(
             }
             localParser.parseNetlistFile(netlistFilePath, localNetlist);
             localNetlist.buildSparsityPattern();
-            localNetlist.simulate(::NetlistSimulationOptions{});
 
             if (!localNetlist.getAnalysisDirectives().empty()) {
                 ::SimulationWorkspace ws;
                 ws.setNetlist(std::shared_ptr<::Netlist>(&localNetlist, [](::Netlist*) {}));
                 ws.executeBatchDirectives();
+            } else {
+                localNetlist.simulate(::NetlistSimulationOptions{});
             }
+
             return measureRewardFn(localNetlist);
         } catch (...) {
             return -1e12;

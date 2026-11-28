@@ -1,3 +1,4 @@
+// PeriodicAnalysis.cpp
 #include "freyalab/PeriodicAnalysis.h"
 #include "freyalab/DCCircuit.h"
 #include "freyalab/math.h"
@@ -296,8 +297,9 @@ PnoiseResult PeriodicAnalyzer::runPnoise(const PssResult& pss, const PnoiseOptio
     const int floquetDim   = numSidebands * sysSize;
     const double omega0    = 2.0 * M_PI * pss.fundamentalHz;
     const double kB        = 1.380649e-23;
-    const double qE        = 1.602176634e-19;
-    const double tempK     = netlist.getTemperatureKelvin();
+    const double qE          = 1.602176634e-19;
+    const double activeTempC = netlist.getTemperatureCelsius();
+    const double tempK       = netlist.getTemperatureKelvin();
 
     // 1. Sample time-varying small-signal conductance G(t_m) & capacitance C(t_m) along PSS trajectory
     std::vector<CsrMatrix> G_time(nSamples);
@@ -315,8 +317,8 @@ PnoiseResult PeriodicAnalyzer::runPnoise(const PssResult& pss, const PnoiseOptio
         std::vector<std::complex<double>> dummyB(sysSize);
 
         netlist.inspectComponents([&](Component& comp, MnaIndex) {
-            comp.stampAC(Y_dc,  dummyB, 0.0, pss.periodicStates[m]);
-            comp.stampAC(Y_cap, dummyB, 1.0, pss.periodicStates[m]);
+            comp.stampAC(Y_dc,  dummyB, 0.0, pss.periodicStates[m], activeTempC);
+            comp.stampAC(Y_cap, dummyB, 1.0, pss.periodicStates[m], activeTempC);
         });
 
         for (size_t idx = 0; idx < G_time[m].values.size(); ++idx) {
@@ -336,10 +338,11 @@ PnoiseResult PeriodicAnalyzer::runPnoise(const PssResult& pss, const PnoiseOptio
             timeAvgNoisePsd[r] += (4.0 * kB * tempK * gDiag) / static_cast<double>(nSamples);
         }
 
-        netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+	netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
             ComponentType cType = comp.getType();
             if (cType == ComponentType::DIODE || cType == ComponentType::BJT || cType == ComponentType::MOSFET) {
-                SimulationContext sCtx{ pss.periodicStates[m], pss.sampleTimes[m], m, 0.0 };
+                SimulationContext sCtx = netlist.makeSimulationContext(
+                    pss.periodicStates[m], 0.0, 0, pss.sampleTimes[m]);
                 double iBranch = std::abs(comp.calculateCurrent(sCtx, extraIdx));
                 double psdShot = 2.0 * qE * iBranch;
                 for (NetNode nd : comp.getNodes()) {

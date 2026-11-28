@@ -1,3 +1,4 @@
+// DCCircuit.cpp
 #include "freyalab/DCCircuit.h"
 #include "freyalab/CircuitComponents.h"
 #include <cmath>
@@ -16,21 +17,16 @@ bool DCCircuit::solveMna() {
         systemSize = netlist.getTotalSystemSize();
     }
 
-    MnaMatrixContext ctx{
-        netlist.getGMatrix(),
-        netlist.getBVector(),
-        &netlist.getStateV(),
-        &netlist.getHistoricV(),
-        &netlist.getMidpointV(),
-        0.0,         // Time
-        0.0,         // dt
-        0,           // orderStep: 0 = DC Operating Point
-        MnaIndex{},   // assignedExtraIdx: Managed dynamically during Component iteration loop
-	netlist.getTemperatureCelsius(),
-        netlist.getThermalVoltage()
-    };
+    MnaMatrixContext ctx = netlist.makeMatrixContext(0.0, 0.0, 0);
 
-    return netlist.runNewtonRaphson(ctx, 150, 1e-3, 1e-6);
+    bool ok = netlist.runNewtonRaphson(ctx, 150, 1e-9, 1e-12);
+    if (ok) {
+        netlist.getHistoricV() = netlist.getStateV();
+        netlist.getMidpointV() = netlist.getStateV();
+        netlist.commitComponentHistories(ctx);
+    }
+    return ok;
+
 }
 
 void DCCircuit::printOperatingPointTable(const std::vector<double>& state) {
@@ -45,7 +41,7 @@ void DCCircuit::printOperatingPointTable(const std::vector<double>& state) {
               << std::setw(15) << "Type" << "\n"
               << "---------------------------------------------------------------------------------------\n";
 
-    SimulationContext simCtx{ state, 0.0, 0, 0.0 };
+    SimulationContext simCtx = netlist.makeSimulationContext(state, 0.0, 0, 0.0);
 
     netlist.inspectComponents([&state, &simCtx](const Component& comp, MnaIndex extraIdx) {
         double vDrop = comp.calculateVoltageDrop(state);
@@ -106,20 +102,12 @@ void DCCircuit::printOperatingPointTable(const std::vector<double>& state) {
         ComponentType cType = comp.getType();
 
         if (cType == ComponentType::BJT) {
-            double vC = getSafeVoltage(state, nodes[0]);
-            double vB = getSafeVoltage(state, nodes[1]);
-            double vE = getSafeVoltage(state, nodes[2]);
-
-            // Use the device's own polarized VBIC current model + base current approximation
             double I_c = comp.calculateCurrent(simCtx, extraIdx);
-            double Vt = netlist.getThermalVoltage();
-            double vbe_abs = std::abs(vB - vE);
-            double vbc_abs = std::abs(vB - vC);
-            double If = 1e-16 * (std::exp(std::min(vbe_abs / Vt, 40.0)) - 1.0);
-            double Ir = 1e-16 * (std::exp(std::min(vbc_abs / Vt, 40.0)) - 1.0);
-            double sign = (I_c >= 0.0) ? 1.0 : -1.0;
-            double I_b = sign * ((If / 100.0) + (Ir / 50.0));
-            double I_e = -(I_c + I_b);
+            double I_b = 0.0;
+            if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
+                I_b = bjt->calculateBaseCurrent(simCtx);
+            }
+            double I_e = -(I_c + I_b);        
 
             std::cout << std::left << std::setw(12) << comp.getName()
                       << std::setw(14) << "VBIC-BJT"
@@ -218,19 +206,7 @@ void DCCircuit::runDcSweepAnalysis(const std::string& sourceName, double startVa
             }
         });
 
-        MnaMatrixContext ctx{
-            netlist.getGMatrix(),
-            netlist.getBVector(),
-            &netlist.getStateV(),
-            &netlist.getHistoricV(),
-            &netlist.getMidpointV(),
-            0.0,         // time
-            0.0,         // dt (0.0 for static DC)
-            0,           // orderStep: 0 = DC Operating Point
-            MnaIndex{},   // assignedExtraIdx: managed per-component inside Netlist
-	    netlist.getTemperatureCelsius(),
-            netlist.getThermalVoltage()
-        };
+        MnaMatrixContext ctx = netlist.makeMatrixContext(0.0, 0.0, 0);
 
         try {
             // Solver continuity: use the last converged solution as initial guess
@@ -242,6 +218,8 @@ void DCCircuit::runDcSweepAnalysis(const std::string& sourceName, double startVa
                 throw std::runtime_error("Newton-Raphson divergence on sweep element step.");
             }
 
+            netlist.commitComponentHistories(ctx);
+
             const auto& state = netlist.getCurrentState();
             lastValidState = state;
 
@@ -249,7 +227,7 @@ void DCCircuit::runDcSweepAnalysis(const std::string& sourceName, double startVa
             csvI << currentSweepVal;
             csvP << currentSweepVal;
 
-            SimulationContext sweepSimCtx{ state, 0.0, 0, 0.0 };
+            SimulationContext sweepSimCtx = netlist.makeSimulationContext(state, 0.0, 0, 0.0);        
 
             // Collect telemetry across all components (MOSFET, BJT, FinFET, RibbonFET, GAA-FET)
             netlist.inspectComponents([&state, &sweepSimCtx, &csvV, &csvI, &csvP](const Component& comp, MnaIndex extraIdx) {

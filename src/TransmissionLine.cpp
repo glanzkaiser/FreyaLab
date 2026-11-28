@@ -31,6 +31,8 @@ LossyTransmissionLine::LossyTransmissionLine(const std::string& name,
 void LossyTransmissionLine::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
                                                MnaIndex extraIdx) const {
     (void)extraIdx;
+    if (nodes.size() < 4) return;
+
     // Stamp full 4x4 port coupling footprint so both DC resistive bridge and AC Y12/Y21 fit in CSR
     for (size_t i = 0; i < 4; ++i) {
         MnaIndex ri = MnaIndex::fromNetNode(nodes[i]);
@@ -43,6 +45,7 @@ void LossyTransmissionLine::getSparsityPattern(std::vector<std::pair<MnaIndex, M
         }
     }
 }
+
 
 void LossyTransmissionLine::interpolateDelayedWaves(double targetTime,
                                                     double& v1Delayed, double& i1Delayed,
@@ -152,9 +155,12 @@ void LossyTransmissionLine::stamp(MnaMatrixContext& ctx) {
 }
 
 void LossyTransmissionLine::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                                    double omega, const std::vector<double>& dcState) {
+                                    double omega, const std::vector<double>& dcState,
+                                    double ambientTempCelsius) {
     (void)B_c;
     (void)dcState;
+    (void)ambientTempCelsius;
+    if (nodes.size() < 4) return;
 
     MnaIndex p1p = MnaIndex::fromNetNode(nodes[0]);
     MnaIndex p1n = MnaIndex::fromNetNode(nodes[1]);
@@ -251,6 +257,15 @@ void LossyTransmissionLine::updateHistory(const MnaMatrixContext& ctx) {
     }
 }
 
+void LossyTransmissionLine::resetState() {
+    historyBuffer.clear();
+    ckHistoryBuffer.clear();
+    dispState1 = 0.0;
+    dispState2 = 0.0;
+    ckDispState1 = 0.0;
+    ckDispState2 = 0.0;
+}
+
 void LossyTransmissionLine::saveCheckpoint() {
     ckHistoryBuffer = historyBuffer;
     ckDispState1 = dispState1;
@@ -274,10 +289,15 @@ double LossyTransmissionLine::calculateCurrent(const SimulationContext& simCtx, 
     return (totalR > 1e-9) ? ((v1 - v2) / totalR) : 0.0;
 }
 
+
 double LossyTransmissionLine::calculateVoltageDrop(const std::vector<double>& state) const {
-    double v1 = getSafeVoltage(state, nodes[0]) - getSafeVoltage(state, nodes[1]);
-    double v2 = getSafeVoltage(state, nodes[2]) - getSafeVoltage(state, nodes[3]);
-    return v1 - v2;
+    if (state.empty() || nodes.size() < 4) {
+        return 0.0;
+    }
+
+    double vPort1 = getSafeVoltage(state, nodes[0]) - getSafeVoltage(state, nodes[1]);
+    double vPort2 = getSafeVoltage(state, nodes[2]) - getSafeVoltage(state, nodes[3]);
+    return vPort1 - vPort2;
 }
 
 } // namespace freyalab

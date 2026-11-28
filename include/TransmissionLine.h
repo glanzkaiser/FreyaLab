@@ -1,3 +1,4 @@
+// TransmissionLine.h
 #pragma once
 #include "CircuitComponents.h"
 #include <complex>
@@ -56,10 +57,13 @@ public:
                             MnaIndex extraIdx = MnaIndex{}) const override;
     void stamp(MnaMatrixContext& ctx) override;
     void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                 double omega, const std::vector<double>& dcState) override;
-    void updateHistory(const MnaMatrixContext& ctx) override;
+                 double omega, const std::vector<double>& dcState,
+                 double ambientTempCelsius = 27.0) override;
+
     void saveCheckpoint() override;
     void restoreCheckpoint() override;
+    void resetState() override;
+    void updateHistory(const MnaMatrixContext& ctx) override;
     double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
     double calculateVoltageDrop(const std::vector<double>& state) const override;
 };

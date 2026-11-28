@@ -1,3 +1,4 @@
+// BSIM.cpp
 #include "freyalab/BSIM.h"
 #include <algorithm>
 #include <array>
@@ -249,10 +250,15 @@ void BsimCmgFet::setupOsdiBuffers() {
     setOsdiParamByName("U0",      params.U0);
     setOsdiParamByName("VSAT",    params.VSAT);
     setOsdiParamByName("PCLM",    params.PCLM);
+    // Default intrinsic channel contacts (eliminates floating internal series nodes unless overridden)
+    setOsdiParamByName("RDSW",    0.0);
+    setOsdiParamByName("RSW",     0.0);
+    setOsdiParamByName("RDW",     0.0);
 
     for (const auto& kv : params.rawOverrides) {
         setOsdiParamByName(kv.first, kv.second);
     }
+
 
     double tempKelvin = params.ambientTempCelsius + 273.15;
     DefaultOsdiSimParas simEnv(params.ambientTempCelsius);
@@ -394,7 +400,10 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
         }
     }
 
-    double localTempC = getEffectiveTempC(params.ambientTempCelsius);
+    double baseAmbC = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                      ? params.ambientTempCelsius
+                      : ctx.ambientTempCelsius;
+    double localTempC = getEffectiveTempC(baseAmbC);
     DefaultOsdiSimParas simEnv(localTempC);
 
     OsdiSimInfo simInfo{};
@@ -489,9 +498,11 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
 
     // Use separate temporary buffer to avoid aliasing prev_state and next_state
     std::vector<double> nextState(osdiDesc->num_states, 0.0);
-    double localTempC = getEffectiveTempC(params.ambientTempCelsius);
+    double baseAmbC   = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                            ? params.ambientTempCelsius
+                            : ctx.ambientTempCelsius;
+    double localTempC = getEffectiveTempC(baseAmbC);
     DefaultOsdiSimParas simEnv(localTempC);
-
 
     OsdiSimInfo simInfo{};
     simInfo.paras      = simEnv.paras;
@@ -544,12 +555,18 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
 // ============================================================================
 
 void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                         double omega, const std::vector<double>& dcState) {
+                         double omega, const std::vector<double>& dcState,
+                         double ambientTempCelsius) {
     (void)B_c;
     if (nodes.size() < 3) return;
 
+    double baseAmbC   = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                            ? params.ambientTempCelsius
+                            : ambientTempCelsius;
+    double localTempC = getEffectiveTempC(baseAmbC);
+
     if (!osdiReady || !osdiDesc) {
-        stampACPhase1(A_c, omega, dcState);
+        stampACPhase1(A_c, omega, dcState, ambientTempCelsius);
         return;
     }
 
@@ -573,7 +590,6 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
     }
 
     std::vector<double> dummyState(osdiDesc->num_states, 0.0);
-    double localTempC = getEffectiveTempC(params.ambientTempCelsius);
     DefaultOsdiSimParas simEnv(localTempC);
 
     OsdiSimInfo simInfo{};
@@ -586,7 +602,7 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
 
     uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
     if (retFlags & EVAL_RET_FLAG_FATAL) {
-        stampACPhase1(A_c, omega, dcState);
+        stampACPhase1(A_c, omega, dcState, ambientTempCelsius);
         return;
     }
 
@@ -665,32 +681,126 @@ double BsimCmgFet::calculateVoltageDrop(const std::vector<double>& state) const 
 double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
     if (simCtx.state.empty() || nodes.size() < 3) return 0.0;
 
-    bool canUseOsdi = (osdiReady && osdiDesc && extraIdx.isValid());
+    MnaIndex resolvedExtra = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
+    bool hasInternalRows   = (getExtraRowRequirement() == 0) || resolvedExtra.isValid();
+    bool canUseOsdi        = (osdiReady && osdiDesc);
 
     if (canUseOsdi) {
         const uint32_t totalNodes = osdiDesc->num_nodes;
+        const uint32_t numTerms   = osdiDesc->num_terminals;
         std::vector<double> solveV(totalNodes, 0.0);
-        for (uint32_t n = 0; n < totalNodes; ++n) {
-            MnaIndex mnaIdx = resolveMnaRowIndex(n, extraIdx);
+
+        for (uint32_t n = 0; n < numTerms; ++n) {
+            MnaIndex mnaIdx = resolveMnaRowIndex(n, resolvedExtra);
             solveV.at(n) = getSafeExtraValue(simCtx.state, mnaIdx);
+        }
+
+        if (hasInternalRows) {
+            for (uint32_t n = numTerms; n < totalNodes; ++n) {
+                MnaIndex mnaIdx = resolveMnaRowIndex(n, resolvedExtra);
+                solveV.at(n) = getSafeExtraValue(simCtx.state, mnaIdx);
+            }
+        } else {
+            // Standalone evaluation (Curve Tracer / RL Sizer): seed internal nodes near external terminals
+            for (uint32_t n = numTerms; n < totalNodes; ++n) {
+                const char* nName = (osdiDesc->nodes && osdiDesc->nodes[n].name) ? osdiDesc->nodes[n].name : "";
+                std::string upName = toUpperStr(nName);
+                if (upName.find("D") != std::string::npos)      solveV.at(n) = solveV.at(0);
+                else if (upName.find("G") != std::string::npos) solveV.at(n) = solveV.at(1);
+                else if (upName.find("S") != std::string::npos) solveV.at(n) = solveV.at(2);
+                else                                            solveV.at(n) = (numTerms > 3) ? solveV.at(3) : solveV.at(2);
+            }
         }
 
         // Local mutable copies ensure const-correctness and thread safety
         std::vector<uint8_t> instCopy = instanceData;
         std::vector<uint8_t> modCopy  = modelData;
-        std::vector<double> dummyState(osdiDesc->num_states, 0.0);
+        std::vector<double> currState(osdiDesc->num_states, 0.0);
+        std::vector<double> nextState(osdiDesc->num_states, 0.0);
 
-        double localTempC = getEffectiveTempC(params.ambientTempCelsius);
+        double baseAmbC   = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                        ? params.ambientTempCelsius
+                        : simCtx.ambientTempCelsius;
+        double localTempC = getEffectiveTempC(baseAmbC);
         DefaultOsdiSimParas simEnv(localTempC);
-        OsdiSimInfo simInfo{};
-        simInfo.paras      = simEnv.paras;
-        simInfo.abstime    = 0.0;
-        simInfo.prev_solve = solveV.data();
-        simInfo.prev_state = dummyState.data();
-        simInfo.next_state = dummyState.data();
-        simInfo.flags      = ANALYSIS_DC | CALC_RESIST_RESIDUAL;
 
-        if (!(osdiDesc->eval(nullptr, instCopy.data(), modCopy.data(), &simInfo) & EVAL_RET_FLAG_FATAL)) {
+        // Settle internal BSIM-CMG nodes when evaluated standalone without external MNA rows
+        const int settleIters = hasInternalRows ? 1 : 12;
+        const auto* collapsed = reinterpret_cast<const bool*>(instCopy.data() + osdiDesc->collapsed_offset);
+
+        for (int it = 0; it < settleIters; ++it) {
+            OsdiSimInfo simInfo{};
+            simInfo.paras      = simEnv.paras;
+            simInfo.abstime    = 0.0;
+            simInfo.prev_solve = solveV.data();
+            simInfo.prev_state = currState.data();
+            simInfo.next_state = nextState.data();
+            simInfo.flags      = ANALYSIS_DC | CALC_RESIST_RESIDUAL | (hasInternalRows ? 0u : CALC_RESIST_JACOBIAN);
+
+            if (osdiDesc->eval(nullptr, instCopy.data(), modCopy.data(), &simInfo) & EVAL_RET_FLAG_FATAL) {
+                canUseOsdi = false;
+                break;
+            }
+            currState = nextState;
+
+            if (!hasInternalRows && totalNodes > numTerms) {
+                uint32_t nInt = totalNodes - numTerms;
+                std::vector<double> resistRhs(totalNodes, 0.0);
+                osdiDesc->load_residual_resist(instCopy.data(), modCopy.data(), resistRhs.data());
+
+                std::vector<double> resistJac, reactJac;
+                bindOsdiJacobianSlots(osdiDesc, instCopy.data(), resistJac, reactJac);
+                osdiDesc->load_jacobian_resist(instCopy.data(), modCopy.data());
+
+                // Build dense mini-Jacobian for internal nodes (typically 2-4 nodes: di, si, gi)
+                std::vector<std::vector<double>> J(nInt, std::vector<double>(nInt, 0.0));
+                std::vector<double> rhs(nInt, 0.0);
+                for (uint32_t k = 0; k < nInt; ++k) {
+                    uint32_t nodeIdx = numTerms + k;
+                    if (*(collapsed + nodeIdx)) {
+                        J[k][k] = 1.0;
+                        rhs[k] = 0.0;
+                    } else {
+                        J[k][k] = GMIN_FLOOR;
+                        rhs[k] = -resistRhs[nodeIdx];
+                    }
+                }
+                for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
+                    const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
+                    if (entry.nodes.node_1 >= numTerms && entry.nodes.node_2 >= numTerms) {
+                        uint32_t r = entry.nodes.node_1 - numTerms;
+                        uint32_t c = entry.nodes.node_2 - numTerms;
+                        if (!*(collapsed + entry.nodes.node_1)) {
+                            J[r][c] += resistJac[e];
+                        }
+                    }
+                }
+
+                // Gaussian elimination on small internal system J * dV = rhs
+                for (uint32_t p = 0; p < nInt; ++p) {
+                    double piv = J[p][p];
+                    if (std::abs(piv) < 1e-24) continue;
+                    for (uint32_t r = p + 1; r < nInt; ++r) {
+                        double f = J[r][p] / piv;
+                        for (uint32_t c = p; c < nInt; ++c) J[r][c] -= f * J[p][c];
+                        rhs[r] -= f * rhs[p];
+                    }
+                }
+                std::vector<double> dV(nInt, 0.0);
+                double maxDelta = 0.0;
+                for (int r = static_cast<int>(nInt) - 1; r >= 0; --r) {
+                    double sum = rhs[r];
+                    for (uint32_t c = r + 1; c < nInt; ++c) sum -= J[r][c] * dV[c];
+                    dV[r] = (std::abs(J[r][r]) > 1e-24) ? (sum / J[r][r]) : 0.0;
+                    dV[r] = std::clamp(dV[r], -0.25, 0.25);
+                    solveV[numTerms + r] += dV[r];
+                    maxDelta = std::max(maxDelta, std::abs(dV[r]));
+                }
+                if (maxDelta < 1e-9) break;
+            }
+        }
+
+        if (canUseOsdi) {
             std::vector<double> resistRhs(totalNodes, 0.0);
             osdiDesc->load_residual_resist(instCopy.data(), modCopy.data(), resistRhs.data());
             return resistRhs.front(); // Terminal 0 is Drain current
@@ -716,8 +826,9 @@ double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex ex
     }
 
     double ids = 0.0, gm = 0.0, gds = GMIN_FLOOR;
-    evaluatePhase1Physics(vG - vS, vds, ids, gm, gds);
+    evaluatePhase1Physics(vG - vS, vds, ids, gm, gds, simCtx.ambientTempCelsius);
     return reversedCurrent ? -ids : ids;
+
 }
 
 void BsimCmgFet::resetState() {
@@ -762,14 +873,18 @@ void BsimCmgFet::setAmbientTemperature(double tempC) {
 // ============================================================================
 
 void BsimCmgFet::evaluatePhase1Physics(double vgs, double vds,
-                                       double& ids, double& gm, double& gds) const {
+                                       double& ids, double& gm, double& gds,
+                                       double globalAmbTempC) const {
     // 1. Temperature scaling (.TEMP) for thermal voltage, mobility, saturation velocity & Vth0
     constexpr double T0       = 300.15;      // Nominal 27°C in Kelvin
     constexpr double TCV      = -1.2e-3;     // FinFET threshold temperature coefficient (-1.2 mV/K)
     constexpr double BEX      = -1.5;        // Phonon mobility temperature exponent
     constexpr double VSAT_EXP = -0.5;        // Saturation velocity temperature exponent
 
-    const double T         = getEffectiveTempC(params.ambientTempCelsius) + 273.15;
+    const double baseAmbC  = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                                 ? params.ambientTempCelsius
+                                 : globalAmbTempC;
+    const double T         = getEffectiveTempC(baseAmbC) + 273.15;
     const double tempRatio = std::max(T / T0, 0.1);
     const double vtTemp    = V_THERMAL_300K * tempRatio;
     const double u0Temp    = params.U0 * std::pow(tempRatio, BEX);
@@ -859,7 +974,7 @@ void BsimCmgFet::stampPhase1(MnaMatrixContext& ctx) {
     const double vgs = vG - vS;
 
     double ids = 0.0, gm = 0.0, gds = GMIN_FLOOR;
-    evaluatePhase1Physics(vgs, vds, ids, gm, gds);
+    evaluatePhase1Physics(vgs, vds, ids, gm, gds, ctx.ambientTempCelsius);
 
     const double ieq = pol * (ids - gm * vgs - gds * vds);
 
@@ -880,8 +995,8 @@ void BsimCmgFet::stampPhase1(MnaMatrixContext& ctx) {
         addSafeRhs(ctx.B, mS, ieq);
     }
 }
-
-void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::vector<double>& dcState) {
+void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::vector<double>& dcState,
+                               double ambientTempCelsius) {
     if (nodes.size() < 3) return;
 
     NetNode nD = nodes.at(0);
@@ -906,7 +1021,7 @@ void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::v
     }
 
     double ids = 0.0, gm = 0.0, gds = GMIN_FLOOR;
-    evaluatePhase1Physics(vG - vS, vds, ids, gm, gds);
+    evaluatePhase1Physics(vG - vS, vds, ids, gm, gds, ambientTempCelsius);    
 
     const double nfinScale = static_cast<double>(std::max(1, params.NFIN));
     std::complex<double> y_gs(0.0, omega * params.CGS0 * nfinScale);

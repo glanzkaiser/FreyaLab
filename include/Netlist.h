@@ -224,6 +224,55 @@ public:
         return (K_BOLTZMANN * getTemperatureKelvin()) / Q_ELECTRON;
     }
 
+    // --- Synchronized Multi-Physics Context & Component Lifecycle Helpers ---
+    MnaMatrixContext makeMatrixContext(double time = 0.0, double dt = 1e-6, int orderStep = 0) {
+        MnaMatrixContext ctx{ G, B };
+        ctx.currentIterV       = &stateV;
+        ctx.historicStepV      = &historicV;
+        ctx.midpointStepV      = &midpointV;
+        ctx.time               = time;
+        ctx.dt                 = dt;
+        ctx.orderStep          = orderStep;
+        ctx.ambientTempCelsius = ambientTempCelsius;
+        ctx.thermalVoltage     = getThermalVoltage();
+        return ctx;
+    }
+
+    SimulationContext makeSimulationContext(const std::vector<double>& state,
+                                            double dt = 0.0,
+                                            int orderStep = 0,
+                                            double time = 0.0) const {
+        return SimulationContext{
+            state,
+            dt,
+            orderStep,
+            time,
+            ambientTempCelsius,
+            getThermalVoltage()
+        };
+    }
+
+    void commitComponentHistories(MnaMatrixContext& ctx) {
+        for (auto& comp : components) {
+            if (comp) {
+                ctx.assignedExtraIdx = comp->getAssignedExtraIdx();
+                comp->updateHistory(ctx);
+            }
+        }
+    }
+
+    void saveAllComponentCheckpoints() {
+        for (auto& comp : components) {
+            if (comp) comp->saveCheckpoint();
+        }
+    }
+
+    void restoreAllComponentCheckpoints() {
+        for (auto& comp : components) {
+            if (comp) comp->restoreCheckpoint();
+        }
+    }
+
     // Type-safe NetNode label registration and lookup
     void setNodeName(NetNode node, const std::string& name) {
         if (!node.isGround()) {

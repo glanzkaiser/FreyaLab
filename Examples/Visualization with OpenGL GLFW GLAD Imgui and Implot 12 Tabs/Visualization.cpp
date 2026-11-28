@@ -1,3 +1,5 @@
+
+// Visualization12Tabs.cpp
 #include "freyalab/VisualizationPointer.h"
 #include "freyalab/Netlist.h"
 #include "freyalab/KLU.h"
@@ -666,13 +668,34 @@ static void drawVisualSchematicGL(
 static void discoverGenericProbeNodes(Netlist* netlistPtr, const std::string& selectedCompName, NetNode& detectedInputNode, NetNode& detectedOutputNode) {
     detectedInputNode = NetNode{0}; detectedOutputNode = NetNode{0};
     if (!netlistPtr) return;
-    netlistPtr->inspectComponents([&detectedInputNode](Component& comp, MnaIndex extraIdx) {
-        (void)extraIdx; if (!detectedInputNode.isGround()) return;
+    NetNode fallbackDcNode{0};
+    netlistPtr->inspectComponents([&detectedInputNode, &fallbackDcNode](Component& comp, MnaIndex extraIdx) {
+        (void)extraIdx;
+        if (!detectedInputNode.isGround()) return;
         ComponentType cType = comp.getType();
         if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE || cType == ComponentType::CURRENT_SOURCE) {
-            for (const NetNode& n : comp.getNodes()) { if (!n.isGround()) { detectedInputNode = n; break; } }
+            NetNode termNode{0};
+            for (const NetNode& n : comp.getNodes()) {
+                if (!n.isGround()) { termNode = n; break; }
+            }
+            if (termNode.isGround()) return;
+
+            if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                if (vSrc->getAcMagnitude() > 0.0 || vSrc->isPulse) {
+                    detectedInputNode = termNode;
+                    return;
+                }
+            }
+
+            if (fallbackDcNode.isGround()) {
+                fallbackDcNode = termNode;
+            }
         }
     });
+    if (detectedInputNode.isGround()) {
+        detectedInputNode = fallbackDcNode;
+    }
+
     int totalNodes = netlistPtr->getNumNodes();
     if (detectedInputNode.isGround() && totalNodes >= 1) detectedInputNode = NetNode{1};
     if (!selectedCompName.empty()) {
@@ -853,6 +876,35 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
             visualComponents[vc.name] = vc;
             indexOffset++;
         });
+
+        // Sync left-panel stimulus sliders & active analysis mode from the target VoltageSource
+        std::string targetSrcName = resolveTargetStimulusSource(visualComponents, selectedCompName);
+        if (!targetSrcName.empty()) {
+            sourceNetlist.inspectComponents([this, &targetSrcName](Component& comp, MnaIndex) {
+                if (comp.getName() != targetSrcName) return;
+                if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                    stimDcVolt = static_cast<float>(vSrc->getValue());
+
+                    if (vSrc->isPulse) {
+                        activeStimulus     = StimulusType::PULSE_SQUARE;
+                        analysisTypeActive = 1;
+                        stimPulseLow       = static_cast<float>(vSrc->getPulseV1());
+                        stimPulseHigh      = static_cast<float>(vSrc->getPulseV2());
+                        stimPulseWidth     = static_cast<float>(vSrc->getPulsePw() * 1e6);  // s -> us
+                        stimPulsePeriod    = static_cast<float>(vSrc->getPulsePer() * 1e6); // s -> us
+                    } else if (vSrc->getAcMagnitude() > 0.0) {
+                        activeStimulus     = StimulusType::AC_SINUSOID;
+                        analysisTypeActive = 2;
+                        stimAcMag          = static_cast<float>(vSrc->getAcMagnitude());
+                        stimAcPhase        = static_cast<float>(vSrc->getAcPhase());
+                    } else {
+                        activeStimulus     = StimulusType::DC_SINGLE;
+                        analysisTypeActive = 0;
+                    }
+
+                }
+            });
+        }
     };
 
 
@@ -944,13 +996,7 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                 double dt = pulseOptions.initialDt;
                 const double gamma = 2.0 - std::sqrt(2.0);
                 
-                MnaMatrixContext ctx{ 
-                    netlistPtr->getGMatrix(), netlistPtr->getBVector(), &netlistPtr->getStateV(),
-                    &netlistPtr->getHistoricV(), &netlistPtr->getMidpointV(), t, dt, 0, MnaIndex{},
-                    netlistPtr->getTemperatureCelsius(),
-                    netlistPtr->getThermalVoltage()
-                };
-                ctx.orderStep = 0; ctx.time = t; ctx.dt = 0.0;
+                MnaMatrixContext ctx = netlistPtr->makeMatrixContext(t, 0.0, 0);
                 ctx.historicStepV = &netlistPtr->getStateV();
                 ctx.midpointStepV = &netlistPtr->getStateV();
                 ctx.currentIterV  = &netlistPtr->getStateV();
@@ -962,18 +1008,13 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                     ctx.historicStepV = &netlistPtr->getHistoricV();
                     ctx.midpointStepV = &netlistPtr->getMidpointV();
                     
-                    netlistPtr->inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                        ctx.assignedExtraIdx = extraIdx;
-                        comp.updateHistory(ctx);
-                    });
+                    netlistPtr->commitComponentHistories(ctx);
                     
                     while (t < pulseOptions.stopTime) {
                         if (t + dt > pulseOptions.stopTime) dt = pulseOptions.stopTime - t;
                         
                         std::vector<double> backupState = netlistPtr->getStateV();
-                        netlistPtr->inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                            (void)extraIdx; comp.saveCheckpoint();
-                        });
+                        netlistPtr->saveAllComponentCheckpoints();
 
                         // PHASE 1 (TR Midpoint)
                         ctx.time = t + gamma * dt; ctx.dt = dt; ctx.orderStep = 1;
@@ -990,20 +1031,15 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                             } else {
                                 dt = std::max(dt * 0.5, pulseOptions.minDt);
                                 netlistPtr->getStateV() = backupState;
-                                netlistPtr->inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                                    (void)extraIdx; comp.restoreCheckpoint();
-                                });
+                                netlistPtr->restoreAllComponentCheckpoints();
                                 continue;
                             }
                         }
+
                         // Record converged TR midpoint state (n + gamma) into component history
                         netlistPtr->getMidpointV() = netlistPtr->getStateV();
                         ctx.currentIterV = &netlistPtr->getMidpointV();
-                        netlistPtr->inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                            ctx.assignedExtraIdx = extraIdx;
-                            comp.updateHistory(ctx);
-                        });
-
+                        netlistPtr->commitComponentHistories(ctx);
 
                         // PHASE 2 (BDF2 Composite Step)
                         ctx.time = t + dt; ctx.dt = dt; ctx.orderStep = 2;
@@ -1019,21 +1055,16 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                             } else {
                                 dt = std::max(dt * 0.5, pulseOptions.minDt);
                                 netlistPtr->getStateV() = backupState;
-                                netlistPtr->inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                                    (void)extraIdx; comp.restoreCheckpoint();
-                                });
+                                netlistPtr->restoreAllComponentCheckpoints();
                                 continue;
                             }
                         }
 
-                        
                         double error = netlistPtr->estimateLocalTruncationError(dt, gamma, pulseOptions.relTol, pulseOptions.absTol);
                         if (error > 1.0 && dt > pulseOptions.minDt) {
                             dt = std::max(dt * 0.5, pulseOptions.minDt);
                             netlistPtr->getStateV() = backupState;
-                            netlistPtr->inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                                (void)extraIdx; comp.restoreCheckpoint();
-                            });
+                            netlistPtr->restoreAllComponentCheckpoints();
                             continue;
                         }
                         
@@ -1045,11 +1076,9 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                         t += dt;
                         ctx.time = t; ctx.dt = dt; ctx.orderStep = 2;
                         ctx.currentIterV = &netlistPtr->getStateV();
-                        netlistPtr->inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                            ctx.assignedExtraIdx = extraIdx;
-                            comp.updateHistory(ctx);
-                        });
+                        netlistPtr->commitComponentHistories(ctx);
                         netlistPtr->getHistoricV() = netlistPtr->getStateV();
+                
 
                         if (error < 0.5) {
                             double factor = 0.9 * std::pow(1.0 / (error + 1e-6), 1.0 / 3.0);
@@ -1091,10 +1120,18 @@ void FreyaLabVisualizer::executeActiveSimulation() {
 
         MnaIndex sourceExtraRowIdx{};
         netlistPtr->inspectComponents([&sourceExtraRowIdx](Component& comp, MnaIndex extraIdx) {
-            if (!sourceExtraRowIdx.isValid() && comp.getType() == ComponentType::VOLTAGE_SOURCE) {
-                sourceExtraRowIdx = extraIdx;
+            if (comp.getType() == ComponentType::VOLTAGE_SOURCE) {
+                if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                    if (vSrc->getAcMagnitude() > 0.0) {
+                        sourceExtraRowIdx = extraIdx;
+                    } else if (!sourceExtraRowIdx.isValid()) {
+                        sourceExtraRowIdx = extraIdx;
+                    }
+                }
             }
         });
+
+        const double activeTempC = netlistPtr->getTemperatureCelsius();
 
         // 1. Frequency Sweep for Bode & Nyquist (10 Hz to 100 MHz)
         for (int i = 0; i < pointsCount; ++i) {
@@ -1103,8 +1140,8 @@ void FreyaLabVisualizer::executeActiveSimulation() {
             A_complex.zero();
             std::fill(B_complex.begin(), B_complex.end(), std::complex<double>(0.0, 0.0));
 
-            netlistPtr->inspectComponents([&A_complex, &B_complex, omega, &dcState](Component& comp, MnaIndex extraIdx) {
-                (void)extraIdx; comp.stampAC(A_complex, B_complex, omega, dcState);
+            netlistPtr->inspectComponents([&A_complex, &B_complex, omega, &dcState, activeTempC](Component& comp, MnaIndex extraIdx) {
+                (void)extraIdx; comp.stampAC(A_complex, B_complex, omega, dcState, activeTempC);
             });
 
             for (int r = 0; r < systemSize; ++r) {
@@ -1149,16 +1186,16 @@ void FreyaLabVisualizer::executeActiveSimulation() {
             } catch (...) { continue; }
         }
 
-                // 2. Evaluate exact MNA phasors, power, and Tab 2 waveforms at the user-selected AC Test Frequency
+        // 2. Evaluate exact MNA phasors, power, and Tab 2 waveforms at the user-selected AC Test Frequency
         double testFreq = std::max(1.0, static_cast<double>(g_acTestFrequencyHz));
         double testOmega = 2.0 * M_PI * testFreq;
 
         A_complex.zero();
         std::fill(B_complex.begin(), B_complex.end(), std::complex<double>(0.0, 0.0));
 
-        netlistPtr->inspectComponents([&A_complex, &B_complex, testOmega, &dcState](Component& comp, MnaIndex extraIdx) {
+        netlistPtr->inspectComponents([&A_complex, &B_complex, testOmega, &dcState, activeTempC](Component& comp, MnaIndex extraIdx) {
             (void)extraIdx;
-            comp.stampAC(A_complex, B_complex, testOmega, dcState);
+            comp.stampAC(A_complex, B_complex, testOmega, dcState, activeTempC);
         });
 
         for (int r = 0; r < systemSize; ++r) {
@@ -1187,8 +1224,18 @@ void FreyaLabVisualizer::executeActiveSimulation() {
 
                 // Update Complex Power (P, Q, S, PF) at g_acTestFrequencyHz
                 if (sourceExtraRowIdx.isValid() && static_cast<size_t>(sourceExtraRowIdx.idx) < X_test.size()) {
-                    double vMag = static_cast<double>(stimAcMag);
+                    double vMag   = static_cast<double>(stimAcMag);
                     double vPhase = static_cast<double>(stimAcPhase) * M_PI / 180.0;
+                    netlistPtr->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+                        if (extraIdx == sourceExtraRowIdx) {
+                            if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                                if (vSrc->getAcMagnitude() > 0.0) {
+                                    vMag   = vSrc->getAcMagnitude();
+                                    vPhase = vSrc->getAcPhase() * M_PI / 180.0;
+                                }
+                            }
+                        }
+                    });
                     std::complex<double> vSourcePhasor(vMag * std::cos(vPhase), vMag * std::sin(vPhase));
                     std::complex<double> iSourcePhasor = -X_test[sourceExtraRowIdx.idx];
                     std::complex<double> complexPowerS = vSourcePhasor * std::conj(iSourcePhasor);
@@ -1819,7 +1866,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImGui::TableSetupColumn("Node Pins"); ImGui::TableSetupColumn("Voltage Drop (V)"); ImGui::TableSetupColumn("Power Level (W)");
                     ImGui::TableHeadersRow();
 
-                    SimulationContext dcSimCtx{ activeState, 0.0, 0 , 0.0};
+                    SimulationContext dcSimCtx = netlistPtr->makeSimulationContext(activeState, 0.0, 0, 0.0);
 
                     netlistPtr->inspectComponents([this, &activeState, &dcSimCtx](Component& comp, MnaIndex extraIdx) {
                         ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::Text("%s", comp.getName().c_str());
@@ -2724,7 +2771,9 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 double polarity = isNmos ? 1.0 : -1.0;
                 std::vector<double> sweepState(2, 0.0);
                 sweepState[0] = polarity * static_cast<double>(vdsBias); // V_D = +V_DS (NMOS) or -V_DS (PMOS)
-                SimulationContext simCtx{ sweepState, 0.0, 0, 0.0 };
+                SimulationContext simCtx = netlistPtr
+		    ? netlistPtr->makeSimulationContext(sweepState, 0.0, 0, 0.0)
+		    : SimulationContext{ sweepState, 0.0, 0, 0.0 };
 
                 for (int i = 0; i < sweepPts; ++i) {
                     double vgs = polarity * ((1.0 * i) / (sweepPts - 1)); // Sweep 0 -> +1V (NMOS) or 0 -> -1V (PMOS)

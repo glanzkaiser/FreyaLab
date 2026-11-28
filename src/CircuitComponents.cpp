@@ -43,22 +43,31 @@ void Resistor::stamp(MnaMatrixContext& ctx) {
         ctx.G.addValue(m2.idx, m1.idx, -g);
     }
 }
-
 void Resistor::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                       double omega, const std::vector<double>& dcState) {
+                       double omega, const std::vector<double>& dcState,
+                       double ambientTempCelsius) {
     (void)B_c;
     (void)omega;
     (void)dcState;
 
     if (nodes.size() < 2) return;
 
-    double safe_value = (std::abs(value) > 1e-20) ? value : 1e-20;
+    // 1. Local Electro-Thermal resistance scaling R(T) = R0 * [1 + TC1 * (T - T0)]
+    constexpr double T0 = 300.15;
+    double T = getEffectiveTempC(ambientTempCelsius) + 273.15;
+    double tempFactor = std::max(0.1, 1.0 + tc1 * (T - T0));
+    double rEff = value * tempFactor;
+
+    // 2. Division-by-zero safety clamping factor
+    double safe_value = (std::abs(rEff) > 1e-20) ? rEff : 1e-20;
     double g = 1.0 / safe_value;
     std::complex<double> g_complex(g, 0.0);
 
+    // 3. Translate 1-based NetNodes into 0-based MnaIndices
     MnaIndex m1 = MnaIndex::fromNetNode(nodes[0]);
     MnaIndex m2 = MnaIndex::fromNetNode(nodes[1]);
 
+    // 4. Inject complex admittance stencil
     if (m1.isValid()) A_c.addValue(m1.idx, m1.idx,  g_complex);
     if (m2.isValid()) A_c.addValue(m2.idx, m2.idx,  g_complex);
 
@@ -94,20 +103,19 @@ double Resistor::calculateVoltageDrop(const std::vector<double>& state) const {
 }
 
 double Resistor::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
-    (void)extraIdx;
     if (simCtx.state.empty()) {
         return 0.0;
     }
 
     // 1. Primary Path: Direct extraction via MNA assigned extra row index if pre-allocated
-    MnaIndex idx = this->assignedExtraRowIdx;
+    MnaIndex idx = extraIdx.isValid() ? extraIdx : this->assignedExtraRowIdx;
     if (idx.isValid() && static_cast<size_t>(idx.idx) < simCtx.state.size()) {
-        return simCtx.state[idx.idx];
+        return getSafeExtraValue(simCtx.state, idx);
     }
 
-    // 2. Spatial Algebraic Path: Calculate instantaneously via Ohm's Law (I = V_drop / R)
+    // 2. Spatial Algebraic Path: Calculate instantaneously via Ohm's Law (I = V_drop / R(T))
     constexpr double T0 = 300.15;
-    double T = getEffectiveTempC(27.0) + 273.15;
+    double T = getEffectiveTempC(simCtx.ambientTempCelsius) + 273.15;
     double tempFactor = std::max(0.1, 1.0 + tc1 * (T - T0));
     double rEff = value * tempFactor;
 
@@ -115,7 +123,6 @@ double Resistor::calculateCurrent(const SimulationContext& simCtx, MnaIndex extr
     double v_drop = calculateVoltageDrop(simCtx.state);
     return v_drop / safeValue;
 }
-
 
 // ============================================================================
 // 2. DIODE MODEL
@@ -129,17 +136,21 @@ void Diode::stamp(MnaMatrixContext& ctx) {
     NetNode n1 = nodes[0]; // Anode
     NetNode n2 = nodes[1]; // Cathode
 
-    // 1. Resolve current iteration and historic voltage drops via bounds-checked NetNode lookups
+    // 1. Resolve current iteration voltage drop & previous Newton-Raphson guess for pnjlim
     double vd_true = 0.0;
-    double vold = 0.0;
-
     if (ctx.currentIterV) {
         vd_true = getSafeVoltage(ctx.currentIterV, n1) - getSafeVoltage(ctx.currentIterV, n2);
     }
-    if (ctx.historicStepV) {
+
+    double vold = 0.0;
+    if (hasNrHistory) {
+        vold = lastVd;
+    } else if (ctx.orderStep == 2 && ctx.midpointStepV) {
+        vold = getSafeVoltage(ctx.midpointStepV, n1) - getSafeVoltage(ctx.midpointStepV, n2);
+    } else if (ctx.historicStepV) {
         vold = getSafeVoltage(ctx.historicStepV, n1) - getSafeVoltage(ctx.historicStepV, n2);
     }
- 
+
     // 2. Local Electro-Thermal temperature scaling for thermal voltage (kT/q) and saturation current Is(T)
     constexpr double T0 = 300.15;       // Nominal 27°C in Kelvin
     constexpr double EG_SI = 1.11;      // Silicon bandgap energy (eV)
@@ -157,39 +168,100 @@ void Diode::stamp(MnaMatrixContext& ctx) {
     double vt = N * vtBase;
     double vcrit = vt * std::log(vt / (std::sqrt(2.0) * safeIs));
 
-    // 3. Compute limited voltage drop for exponential overflow safety
+    // 3. Compute limited voltage drop for exponential overflow safety and save NR history
     double vd_lim = CircuitMath::pnjlim(vd_true, vold, vt, vcrit);
+    lastVd = vd_lim;
+    hasNrHistory = true;
 
-    // 4. Compute Shockley equations using the safely limited voltage drop
-    double expTerm = std::exp(std::min(vd_lim / vt, 40.0));
-    double id = safeIs * (expTerm - 1.0);
-    double gd = (safeIs / vt) * expTerm;
-
+    // 4. Compute Shockley static conduction equations + gmin shunt consistently at vd_lim
     constexpr double gmin = 1e-12;
-    gd += gmin;
+    double expTerm = std::exp(std::min(vd_lim / vt, 40.0));
+    double id_static = safeIs * (expTerm - 1.0) + gmin * vd_lim;
+    double gd_static = (safeIs / vt) * expTerm + gmin;
 
-    // 5. Formulate Norton equivalent current anchored at vd_lim
-    double ieq = id - gd * vd_lim;
+    double gTotal = gd_static;
+    double iTotal = id_static;
 
-    // 6. Translate 1-based NetNodes to 0-based MnaIndices (trapping Ground automatically)
+    // 5. Dynamic Transient Junction Charge & Displacement Current (TR-BDF2)
+    if (ctx.dt > 1e-18 && ctx.orderStep > 0) {
+        double safeVj = std::max(Vj, 0.1);
+        double safeFc = std::clamp(fc, 0.05, 0.95);
+        double fcp = safeFc * safeVj;
+
+        // Depletion charge Q_depl(vd_lim) & depletion capacitance C_depl(vd_lim)
+        double qDepl = 0.0;
+        double cDepl = 0.0;
+        if (vd_lim < fcp) {
+            double arg = std::max(1.0 - vd_lim / safeVj, 1e-6);
+            cDepl = Cj0 * std::pow(arg, -M);
+            if (std::abs(1.0 - M) > 1e-6) {
+                qDepl = (Cj0 * safeVj / (1.0 - M)) * (1.0 - std::pow(arg, 1.0 - M));
+            } else {
+                qDepl = -Cj0 * safeVj * std::log(arg);
+            }
+        } else {
+            double f1 = (safeVj / (1.0 - M)) * (1.0 - std::pow(1.0 - safeFc, 1.0 - M));
+            double f2 = std::pow(1.0 - safeFc, 1.0 + M);
+            double f3 = 1.0 - safeFc * (1.0 + M);
+            double dv = vd_lim - fcp;
+            cDepl = (Cj0 / f2) * (f3 + M * (vd_lim / safeVj));
+            qDepl = Cj0 * f1 + (Cj0 / f2) * (f3 * dv + (M / (2.0 * safeVj)) * dv * dv);
+        }
+
+        // Diffusion charge Q_diff = tt * Id_ideal & diffusion capacitance C_diff = tt * gd_ideal
+        double idIdeal = safeIs * (expTerm - 1.0);
+        double gdIdeal = (safeIs / vt) * expTerm;
+        double qDiff = tt * idIdeal;
+        double cDiff = tt * gdIdeal;
+
+        double qTotal = qDepl + qDiff;
+        double cTotal = cDepl + cDiff;
+
+        constexpr double gamma = 2.0 - std::sqrt(2); // ~0.585786437626905
+        double icap = 0.0;
+        double gCap = 0.0;
+
+        if (ctx.orderStep == 1) {
+            // Stage 1: Trapezoidal Midpoint Substep [t_n -> t_n + gamma * dt]
+            double h1 = gamma * ctx.dt;
+            gCap = (2.0 / h1) * cTotal;
+            icap = (2.0 / h1) * (qTotal - q_hist_n) - icap_hist_n;
+        } else if (ctx.orderStep == 2) {
+            // Stage 2: 2nd-Order BDF2 Step [t_n + gamma * dt -> t_{n+1}]
+            double a0 = (2.0 - gamma) / ((1.0 - gamma) * ctx.dt);
+            double a1 = -1.0 / (gamma * (1.0 - gamma) * ctx.dt);
+            double a2 = (1.0 - gamma) / (gamma * ctx.dt);
+            gCap = a0 * cTotal;
+            icap = a0 * qTotal + a1 * q_hist_nc + a2 * q_hist_n;
+        }
+
+        gTotal += gCap;
+        iTotal += icap;
+    }
+
+    // 6. Formulate Norton equivalent current anchored at vd_lim
+    double ieq = iTotal - gTotal * vd_lim;
+
+    // 7. Translate 1-based NetNodes to 0-based MnaIndices (trapping Ground automatically)
     MnaIndex m1 = MnaIndex::fromNetNode(n1);
     MnaIndex m2 = MnaIndex::fromNetNode(n2);
 
-    // 7. Conductance Matrix G Stamping
-    if (m1.isValid()) ctx.G.addValue(m1.idx, m1.idx,  gd);
-    if (m2.isValid()) ctx.G.addValue(m2.idx, m2.idx,  gd);
+    // 8. Conductance Matrix G Stamping
+    if (m1.isValid()) ctx.G.addValue(m1.idx, m1.idx,  gTotal);
+    if (m2.isValid()) ctx.G.addValue(m2.idx, m2.idx,  gTotal);
     if (m1.isValid() && m2.isValid()) {
-        ctx.G.addValue(m1.idx, m2.idx, -gd);
-        ctx.G.addValue(m2.idx, m1.idx, -gd);
+        ctx.G.addValue(m1.idx, m2.idx, -gTotal);
+        ctx.G.addValue(m2.idx, m1.idx, -gTotal);
     }
 
-    // 8. Bounds-Checked Source Vector B Stamping
+    // 9. Bounds-Checked Source Vector B Stamping
     addSafeRhs(ctx.B, m1, -ieq);
     addSafeRhs(ctx.B, m2,  ieq);
 }
 
 void Diode::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                    double omega, const std::vector<double>& dcState) {
+                    double omega, const std::vector<double>& dcState,
+                    double ambientTempCelsius) {
     (void)B_c;
 
     if (nodes.size() < 2) return;
@@ -197,37 +269,54 @@ void Diode::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_
     NetNode n1 = nodes[0]; // Anode terminal
     NetNode n2 = nodes[1]; // Cathode terminal
 
-    // 1. Extract linearized small-signal parameters from the converged DC Operating Point
-    double v_dc = calculateVoltageDrop(dcState);
-    double safeIs = std::max(Is, 1e-20);
-    double vt = N * V_THERMAL_300K;
+    // 1. Local Electro-Thermal scaling matching Diode::stamp() identically
+    constexpr double T0             = 300.15;     // Nominal 27°C in Kelvin
+    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
+    constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
+    constexpr double XTI            = 3.0;        // Saturation current temperature exponent
+    constexpr double kB             = 1.380649e-23;
+    constexpr double q              = 1.602176634e-19;
 
+    double globalVt = (kB * (ambientTempCelsius + 273.15)) / q;
+    double vtBase   = getEffectiveThermalVoltage(globalVt);
+    double T        = getEffectiveTempC(ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+
+    double isTemp = Is * std::pow(tempRatio, XTI / N) *
+                    std::exp((EG_SI / (N * V_THERMAL_300K)) - (EG_SI / (N * vtBase)));
+
+    double safeIs = std::max(isTemp, 1e-20);
+    double vt     = N * vtBase;
+
+    // 2. Extract linearized small-signal conductance at the converged DC Operating Point
+    double v_dc    = calculateVoltageDrop(dcState);
     double expTerm = std::exp(std::min(v_dc / vt, 40.0));
-    double gd = (safeIs / vt) * expTerm;
+    double gdIdeal = (safeIs / vt) * expTerm;
 
     constexpr double gmin = 1e-12;
-    gd += gmin;
+    double gd = gdIdeal + gmin;
 
-    // 2. Compute Small-Signal Dynamic Junction Capacitance (C_total = C_diffusion + C_depletion)
-    double c_diffusion = tt * gd;
+    // 3. Compute Small-Signal Dynamic Junction Capacitance (C_total = C_diffusion + C_depletion)
+    double c_diffusion = tt * gdIdeal;
     double c_depletion = 0.0;
 
-    double v_break = fc * Vj;
+    double safeVj  = std::max(Vj, 0.1);
+    double v_break = fc * safeVj;
     if (v_dc < v_break) {
-        double base = std::max(1.0 - v_dc / Vj, 1e-3);
+        double base = std::max(1.0 - v_dc / safeVj, 1e-3);
         c_depletion = Cj0 * std::pow(base, -M);
     } else {
         double c_factor = std::pow(1.0 - fc, -M);
-        double slope = (Cj0 * M * std::pow(1.0 - fc, -(M + 1.0))) / Vj;
-        c_depletion = Cj0 * c_factor + slope * (v_dc - v_break);
+        double slope    = (Cj0 * M * std::pow(1.0 - fc, -(M + 1.0))) / safeVj;
+        c_depletion     = Cj0 * c_factor + slope * (v_dc - v_break);
     }
 
     double c_total = std::max(c_diffusion + c_depletion, 1e-20);
 
-    // 3. Transform Admittance into Complex Phasor Representation: Y = gd + j * omega * C_total
+    // 4. Transform Admittance into Complex Phasor Representation: Y = gd + j * omega * C_total
     std::complex<double> y_complex(gd, omega * c_total);
 
-    // 4. Translate 1-based NetNodes to 0-based MnaIndices
+    // 5. Translate 1-based NetNodes to 0-based MnaIndices
     MnaIndex m1 = MnaIndex::fromNetNode(n1);
     MnaIndex m2 = MnaIndex::fromNetNode(n2);
 
@@ -239,6 +328,7 @@ void Diode::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_
         A_c.addValue(m2.idx, m1.idx, -y_complex);
     }
 }
+
 
 void Diode::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns, MnaIndex extraIdx) const {
     (void)extraIdx; // Diodes are non-linear 2-terminal devices and do not request extra rows
@@ -270,37 +360,177 @@ double Diode::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraId
 
     double vd = calculateVoltageDrop(simCtx.state);
 
-    // 1. Local Electro-Thermal temperature scaling matching Diode::stamp()
-    constexpr double T0 = 300.15;       // Nominal 27°C in Kelvin
-    constexpr double EG_SI = 1.11;      // Silicon bandgap energy (eV)
-    constexpr double XTI = 3.0;         // Saturation current temperature exponent
+    // 1. Local Electro-Thermal temperature scaling matching Diode::stamp() dynamically
+    constexpr double T0             = 300.15;     // Nominal SPICE parameter extraction temp (27°C)
+    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
+    constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
+    constexpr double XTI            = 3.0;        // Saturation current temperature exponent
 
-    double vtBase = getEffectiveThermalVoltage(V_THERMAL_300K);
-    double T = getEffectiveTempC(27.0) + 273.15;
+    double globalVt  = (simCtx.thermalVoltage > 1e-6) ? simCtx.thermalVoltage : V_THERMAL_300K;
+    double vtBase    = getEffectiveThermalVoltage(globalVt);
+    double T         = getEffectiveTempC(simCtx.ambientTempCelsius) + 273.15;
     double tempRatio = std::max(T / T0, 0.1);
 
     double isTemp = Is * std::pow(tempRatio, XTI / N) *
                     std::exp((EG_SI / (N * V_THERMAL_300K)) - (EG_SI / (N * vtBase)));
 
     double safeIs = std::max(isTemp, 1e-20);
-    double vt = N * vtBase;
+    double vt     = N * vtBase;
 
-    // 2. Analytical SPICE Voltage Clamping Layer (Prevents numeric floating-point overflow)
-    double vcrit = vt * std::log(vt / (std::sqrt(2.0) * safeIs));
-    if (vd > vcrit) {
-        vd = vcrit + (vd - vcrit) / (1.0 + (vd - vcrit) / vt);
+    // 2. Core Shockley Equation evaluation with exponent bounding (matches Diode::stamp at convergence)
+    double expTerm = std::exp(std::min(vd / vt, 40.0));
+    double idIdeal = safeIs * (expTerm - 1.0);
+
+    constexpr double gmin = 1e-12;
+    double idTotal = idIdeal + gmin * vd;
+
+    // 3. Include dynamic junction displacement current during transient TR-BDF2 steps
+    if (simCtx.dt > 1e-18 && simCtx.orderStep > 0) {
+        double safeVj = std::max(Vj, 0.1);
+        double safeFc = std::clamp(fc, 0.05, 0.95);
+        double fcp    = safeFc * safeVj;
+
+        double qDepl = 0.0;
+        if (vd < fcp) {
+            double arg = std::max(1.0 - vd / safeVj, 1e-6);
+            if (std::abs(1.0 - M) > 1e-6) {
+                qDepl = (Cj0 * safeVj / (1.0 - M)) * (1.0 - std::pow(arg, 1.0 - M));
+            } else {
+                qDepl = -Cj0 * safeVj * std::log(arg);
+            }
+        } else {
+            double f1 = (safeVj / (1.0 - M)) * (1.0 - std::pow(1.0 - safeFc, 1.0 - M));
+            double f2 = std::pow(1.0 - safeFc, 1.0 + M);
+            double f3 = 1.0 - safeFc * (1.0 + M);
+            double dv = vd - fcp;
+            qDepl = Cj0 * f1 + (Cj0 / f2) * (f3 * dv + (M / (2.0 * safeVj)) * dv * dv);
+        }
+
+        double qTotal = qDepl + (tt * idIdeal);
+        constexpr double gamma = 2.0 - std::sqrt(2);
+
+        if (simCtx.orderStep == 1) {
+            double h1 = gamma * simCtx.dt;
+            idTotal += (2.0 / h1) * (qTotal - q_hist_n) - icap_hist_n;
+        } else if (simCtx.orderStep == 2) {
+            double a0 = (2.0 - gamma) / ((1.0 - gamma) * simCtx.dt);
+            double a1 = -1.0 / (gamma * (1.0 - gamma) * simCtx.dt);
+            double a2 = (1.0 - gamma) / (gamma * simCtx.dt);
+            idTotal += a0 * qTotal + a1 * q_hist_nc + a2 * q_hist_n;
+        }
     }
 
-    // 3. Core Shockley Equation evaluation with numerical exponent bounding
-    double id = safeIs * (std::exp(std::min(vd / vt, 40.0)) - 1.0);
-
-    // 4. Parallel Gmin conductance baseline injection to match the linear matrix stamp() exactly
-    constexpr double gmin = 1e-12;
-    id += gmin * vd;
-
-    return id;
+    return idTotal;
 }
 
+void Diode::updateHistory(const MnaMatrixContext& ctx) {
+    // Selalu reset riwayat iterasi Newton-Raphson setelah sub-langkah/langkah waktu konvergen
+    hasNrHistory = false;
+
+    if (nodes.size() < 2 || !ctx.currentIterV) return;
+
+    // 1. Hitung tegangan sambungan konvergen pada akhir tahap ini
+    double vd = getSafeVoltage(ctx.currentIterV, nodes[0]) - getSafeVoltage(ctx.currentIterV, nodes[1]);
+
+    // 2. Penskalaan suhu dinamis agar Q_diff(vd, T) identik dengan stamp()
+    constexpr double T0             = 300.15;
+    constexpr double V_THERMAL_300K = 0.02585199;
+    constexpr double EG_SI          = 1.11;
+    constexpr double XTI            = 3.0;
+
+    double globalVt  = (ctx.thermalVoltage > 1e-6) ? ctx.thermalVoltage : V_THERMAL_300K;
+    double vtBase    = getEffectiveThermalVoltage(globalVt);
+    double T         = getEffectiveTempC(ctx.ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+
+    double isTemp = Is * std::pow(tempRatio, XTI / N) *
+                    std::exp((EG_SI / (N * V_THERMAL_300K)) - (EG_SI / (N * vtBase)));
+    double safeIs = std::max(isTemp, 1e-20);
+    double vt     = N * vtBase;
+
+    // 3. Evaluasi muatan total sambungan Q_total = Q_depl + Q_diff
+    double safeVj = std::max(Vj, 0.1);
+    double safeFc = std::clamp(fc, 0.05, 0.95);
+    double fcp    = safeFc * safeVj;
+
+    double qDepl = 0.0;
+    if (vd < fcp) {
+        double arg = std::max(1.0 - vd / safeVj, 1e-6);
+        if (std::abs(1.0 - M) > 1e-6) {
+            qDepl = (Cj0 * safeVj / (1.0 - M)) * (1.0 - std::pow(arg, 1.0 - M));
+        } else {
+            qDepl = -Cj0 * safeVj * std::log(arg);
+        }
+    } else {
+        double f1 = (safeVj / (1.0 - M)) * (1.0 - std::pow(1.0 - safeFc, 1.0 - M));
+        double f2 = std::pow(1.0 - safeFc, 1.0 + M);
+        double f3 = 1.0 - safeFc * (1.0 + M);
+        double dv = vd - fcp;
+        qDepl = Cj0 * f1 + (Cj0 / f2) * (f3 * dv + (M / (2.0 * safeVj)) * dv * dv);
+    }
+
+    double idIdeal = safeIs * (std::exp(std::min(vd / vt, 40.0)) - 1.0);
+    double qTotal  = qDepl + (tt * idIdeal);
+
+    // 4. Perbarui register state TR-BDF2 sesuai fase integrasi
+    constexpr double gamma = 2.0 - std::sqrt(2);
+
+    if (ctx.orderStep == 0 || ctx.dt <= 1e-18) {
+        // Titik kerja DC awal: inisialisasi muatan tunak tanpa arus perpindahan
+        q_hist_n    = qTotal;
+        q_hist_nc   = qTotal;
+        icap_hist_n = 0.0;
+    } else if (ctx.orderStep == 1) {
+        // Selesai Tahap 1 (TR Midpoint): simpan q_{n+gamma} & arus perpindahan tengah
+        double h1   = gamma * ctx.dt;
+        double icap = (2.0 / h1) * (qTotal - q_hist_n) - icap_hist_n;
+        q_hist_nc   = qTotal;
+        icap_hist_n = icap;
+    } else if (ctx.orderStep == 2) {
+        // Selesai Tahap 2 (BDF2): simpan q_{n+1} sebagai q_n untuk langkah berikutnya
+        double a0   = (2.0 - gamma) / ((1.0 - gamma) * ctx.dt);
+        double a1   = -1.0 / (gamma * (1.0 - gamma) * ctx.dt);
+        double a2   = (1.0 - gamma) / (gamma * ctx.dt);
+        double icap = a0 * qTotal + a1 * q_hist_nc + a2 * q_hist_n;
+
+        q_hist_n    = qTotal;
+        q_hist_nc   = qTotal;
+        icap_hist_n = icap;
+    }
+}
+
+
+void Diode::resetState() {
+    lastVd = 0.0;
+    ckLastVd = 0.0;
+    hasNrHistory = false;
+    ckHasNrHistory = false;
+
+    q_hist_n = 0.0;
+    q_hist_nc = 0.0;
+    icap_hist_n = 0.0;
+    ck_q_hist_n = 0.0;
+    ck_q_hist_nc = 0.0;
+    ck_icap_hist_n = 0.0;
+}
+
+void Diode::saveCheckpoint() {
+    ckLastVd = lastVd;
+    ckHasNrHistory = hasNrHistory;
+
+    ck_q_hist_n = q_hist_n;
+    ck_q_hist_nc = q_hist_nc;
+    ck_icap_hist_n = icap_hist_n;
+}
+
+void Diode::restoreCheckpoint() {
+    lastVd = ckLastVd;
+    hasNrHistory = ckHasNrHistory;
+
+    q_hist_n = ck_q_hist_n;
+    q_hist_nc = ck_q_hist_nc;
+    icap_hist_n = ck_icap_hist_n;
+}
 
 // ============================================================================
 // 3. CAPACITOR
@@ -457,11 +687,12 @@ double Capacitor::calculateCurrent(const SimulationContext& simCtx, MnaIndex ext
     return (simCtx.orderStep == 1) ? q_hist_nc : q_hist_n;
 }
 
-
 void Capacitor::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                        double omega, const std::vector<double>& dcState) {
+                        double omega, const std::vector<double>& dcState,
+                        double ambientTempCelsius) {
     (void)B_c;
     (void)dcState; // Ideal linear capacitors do not modulate over the DC operating point state
+    (void)ambientTempCelsius;
 
     if (nodes.size() < 2) {
         return;
@@ -492,6 +723,14 @@ void Capacitor::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>
         A_c.addValue(m1.idx, m2.idx, -j_omega_c);
         A_c.addValue(m2.idx, m1.idx, -j_omega_c);
     }
+}
+
+void Capacitor::resetState() {
+    q_hist_n = 0.0;
+    q_hist_nc = 0.0;
+    q_hist_n_checkpoint = 0.0;
+    q_hist_nc_checkpoint = 0.0;
+    last_dt = 1e-3;
 }
 
 void Capacitor::saveCheckpoint() {
@@ -581,13 +820,18 @@ void Inductor::updateHistory(const MnaMatrixContext& ctx) {
     // Safely sample the solved branch current from the MNA state vector
     double current = getSafeExtraValue(ctx.currentIterV, idx);
 
-    if (ctx.orderStep == 1) {
+    if (ctx.orderStep == 0 || ctx.dt <= 0.0) {
+        // Initialize steady-state DC branch current so transient starts smoothly at t = 0+
+        i_hist_n = current;
+        i_hist_nc = current;
+    } else if (ctx.orderStep == 1) {
         // Store intermediate TR stage branch current integration state point (i_{n+gamma})
         i_hist_nc = current;
     } else if (ctx.orderStep == 2) {
         // Commit final full BDF2 time step branch current state point (i_{n+1})
         i_hist_n = current;
     }
+
 }
 
 void Inductor::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns, MnaIndex extraIdx) const {
@@ -650,9 +894,11 @@ double Inductor::calculateVoltageDrop(const std::vector<double>& state) const {
 }
 
 void Inductor::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                       double omega, const std::vector<double>& dcState) {
+                       double omega, const std::vector<double>& dcState,
+                       double ambientTempCelsius) {
     (void)B_c;
     (void)dcState; // Linear ideal inductors do not modulate over the DC operating point state
+    (void)ambientTempCelsius;
 
     // 1. Structural Layer Guards: Ensure nodes and extra row references are safely allocated
     if (nodes.size() < 2) return;
@@ -690,6 +936,13 @@ void Inductor::allocateRows(int& globalExtraRowCounter) {
     Component::allocateRows(globalExtraRowCounter);
 }
 
+void Inductor::resetState() {
+    i_hist_n = 0.0;
+    i_hist_nc = 0.0;
+    i_hist_n_checkpoint = 0.0;
+    i_hist_nc_checkpoint = 0.0;
+}
+
 void Inductor::saveCheckpoint() {
     i_hist_n_checkpoint = i_hist_n;
     i_hist_nc_checkpoint = i_hist_nc;
@@ -707,6 +960,182 @@ void Inductor::restoreCheckpoint() {
 Mosfet::Mosfet(const std::string& name, const std::vector<NetNode>& nodes, bool nChannel)
     : Component(name, ComponentType::MOSFET, nodes), isNChannel(nChannel) {}
 
+void Mosfet::stamp(MnaMatrixContext& ctx) {
+    // 1. Structural Layer Guard: Ensure all 3 multi-terminal pins are present
+    if (nodes.size() < 3) return;
+
+    const NetNode nD_phys = nodes[0]; // Physical Drain NetNode
+    const NetNode nG_phys = nodes[1]; // Physical Gate NetNode
+    const NetNode nS_phys = nodes[2]; // Physical Source NetNode
+
+    NetNode nD_working = nD_phys;
+    NetNode nG_working = nG_phys;
+    NetNode nS_working = nS_phys;
+
+    // 2. Safely sample contemporary absolute node voltages via bounds-checked NetNode helper
+    double vD = 0.0;
+    double vG = 0.0;
+    double vS = 0.0;
+
+    if (ctx.currentIterV) {
+        vD = getSafeVoltage(ctx.currentIterV, nD_phys);
+        vG = getSafeVoltage(ctx.currentIterV, nG_phys);
+        vS = getSafeVoltage(ctx.currentIterV, nS_phys);
+    }
+
+    // 3. Polarity Normalization (+1 for NMOS, -1 for PMOS)
+    const double pol = isNChannel ? 1.0 : -1.0;
+    vD *= pol;
+    vG *= pol;
+    vS *= pol;
+
+    // 4. Temperature scaling for mobility beta(T) and threshold voltage vt0(T)
+    constexpr double T0  = 300.15;      // Nominal 27°C in Kelvin
+    constexpr double TCV = -1.5e-3;     // Threshold temperature coefficient (-1.5 mV/K)
+    constexpr double BEX = -1.5;        // Mobility temperature exponent
+
+    double T = getEffectiveTempC(ctx.ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+    double betaTemp  = beta * std::pow(tempRatio, BEX);
+    double vt0Temp   = std::max(0.05, vt0 + TCV * (T - T0));
+
+    // 5. Handle Bidirectional Operating Modes (Symmetric Drain-Source Swapping)
+    double vds = vD - vS;
+    if (vds < 0.0) {
+        std::swap(nD_working, nS_working);
+        std::swap(vD, vS);
+        vds = -vds;
+    }
+
+    // Compute gate overdrive voltage in the normalized working frame
+    double vgs = vG - vS;
+    double vov = vgs - vt0Temp;
+
+    constexpr double gmin = 1e-12; // Minimum floor conductance for matrix conditioning
+    double ids = 0.0;
+    double gm  = 0.0;
+    double gds = 0.0;
+
+    // 6. Piecewise Evaluation of the Shichman-Hodges Square-Law Model
+    if (vov > 0.0) {
+        double lambdaTerm = 1.0 + lambda * vds;
+        if (vds < vov) {
+            // Linear / Triode Operating Region
+            ids = betaTemp * (vov * vds - 0.5 * vds * vds) * lambdaTerm;
+            gm  = betaTemp * vds * lambdaTerm;
+            gds = betaTemp * (vov - vds) * lambdaTerm + betaTemp * (vov * vds - 0.5 * vds * vds) * lambda;
+        } else {
+            // Saturation / Active Pinch-Off Operating Region
+            ids = 0.5 * betaTemp * vov * vov * lambdaTerm;
+            gm  = betaTemp * vov * lambdaTerm;
+            gds = 0.5 * betaTemp * vov * vov * lambda;
+        }
+    }
+
+    // Add physical gmin drain-source leakage shunt consistently so gds == d(ids)/d(vds)
+    ids += gmin * vds;
+    gds += gmin;
+
+    // Norton equivalent compensation current converted back to physical terminal polarity
+    double ieq = pol * (ids - gm * vgs - gds * vds);
+
+    // 7. Translate working NetNodes into 0-based MnaIndices for channel conduction
+    MnaIndex mD = MnaIndex::fromNetNode(nD_working);
+    MnaIndex mG = MnaIndex::fromNetNode(nG_working);
+    MnaIndex mS = MnaIndex::fromNetNode(nS_working);
+
+    // 8. Multi-Terminal Jacobian Conductance & Bounds-Checked RHS Injection
+    if (mD.isValid()) {
+        ctx.G.addValue(mD.idx, mD.idx,  gds);
+        if (mG.isValid()) ctx.G.addValue(mD.idx, mG.idx,  gm);
+        if (mS.isValid()) ctx.G.addValue(mD.idx, mS.idx, -(gm + gds));
+        addSafeRhs(ctx.B, mD, -ieq); // Current leaving working Drain
+    }
+
+    if (mS.isValid()) {
+        ctx.G.addValue(mS.idx, mS.idx,  (gm + gds));
+        if (mD.isValid()) ctx.G.addValue(mS.idx, mD.idx, -gds);
+        if (mG.isValid()) ctx.G.addValue(mS.idx, mG.idx, -gm);
+        addSafeRhs(ctx.B, mS, ieq);   // Current entering working Source
+    }
+
+    // 9. Transient Gate Overlap Capacitances (Cgs0, Cgd0) via TR-BDF2 on physical terminals
+    if (ctx.dt > 1e-18 && ctx.orderStep > 0) {
+        const double gamma = 2.0 - std::sqrt(2.0);
+        MnaIndex pD = MnaIndex::fromNetNode(nD_phys);
+        MnaIndex pG = MnaIndex::fromNetNode(nG_phys);
+        MnaIndex pS = MnaIndex::fromNetNode(nS_phys);
+
+        // 9a. Gate-Source Overlap Capacitance (Cgs0)
+        if (Cgs0 > 0.0) {
+            double geq_gs = 0.0;
+            double ieq_gs = 0.0;
+
+            if (ctx.orderStep == 1) {
+                geq_gs = (2.0 * Cgs0) / (gamma * ctx.dt);
+                double vgs_n = ctx.historicStepV
+                    ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nS_phys))
+                    : 0.0;
+                ieq_gs = -geq_gs * vgs_n - igs_hist_n;
+            } else if (ctx.orderStep == 2) {
+                double c1 = (2.0 - gamma) / (1.0 - gamma);
+                double c2 = 1.0 / (gamma * (1.0 - gamma));
+                geq_gs = c1 * Cgs0 / ctx.dt;
+                double vgs_n = ctx.historicStepV
+                    ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nS_phys))
+                    : 0.0;
+                double vgs_nc = ctx.midpointStepV
+                    ? (getSafeVoltage(ctx.midpointStepV, nG_phys) - getSafeVoltage(ctx.midpointStepV, nS_phys))
+                    : 0.0;
+                ieq_gs = -Cgs0 * (c2 * vgs_nc - (c2 - c1) * vgs_n) / ctx.dt;
+            }
+
+            if (pG.isValid()) ctx.G.addValue(pG.idx, pG.idx,  geq_gs);
+            if (pS.isValid()) ctx.G.addValue(pS.idx, pS.idx,  geq_gs);
+            if (pG.isValid() && pS.isValid()) {
+                ctx.G.addValue(pG.idx, pS.idx, -geq_gs);
+                ctx.G.addValue(pS.idx, pG.idx, -geq_gs);
+            }
+            addSafeRhs(ctx.B, pG, -ieq_gs);
+            addSafeRhs(ctx.B, pS,  ieq_gs);
+        }
+
+        // 9b. Gate-Drain Overlap Capacitance (Cgd0)
+        if (Cgd0 > 0.0) {
+            double geq_gd = 0.0;
+            double ieq_gd = 0.0;
+
+            if (ctx.orderStep == 1) {
+                geq_gd = (2.0 * Cgd0) / (gamma * ctx.dt);
+                double vgd_n = ctx.historicStepV
+                    ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nD_phys))
+                    : 0.0;
+                ieq_gd = -geq_gd * vgd_n - igd_hist_n;
+            } else if (ctx.orderStep == 2) {
+                double c1 = (2.0 - gamma) / (1.0 - gamma);
+                double c2 = 1.0 / (gamma * (1.0 - gamma));
+                geq_gd = c1 * Cgd0 / ctx.dt;
+                double vgd_n = ctx.historicStepV
+                    ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nD_phys))
+                    : 0.0;
+                double vgd_nc = ctx.midpointStepV
+                    ? (getSafeVoltage(ctx.midpointStepV, nG_phys) - getSafeVoltage(ctx.midpointStepV, nD_phys))
+                    : 0.0;
+                ieq_gd = -Cgd0 * (c2 * vgd_nc - (c2 - c1) * vgd_n) / ctx.dt;
+            }
+
+            if (pG.isValid()) ctx.G.addValue(pG.idx, pG.idx,  geq_gd);
+            if (pD.isValid()) ctx.G.addValue(pD.idx, pD.idx,  geq_gd);
+            if (pG.isValid() && pD.isValid()) {
+                ctx.G.addValue(pG.idx, pD.idx, -geq_gd);
+                ctx.G.addValue(pD.idx, pG.idx, -geq_gd);
+            }
+            addSafeRhs(ctx.B, pG, -ieq_gd);
+            addSafeRhs(ctx.B, pD,  ieq_gd);
+        }
+    }
+}
+/*
 void Mosfet::stamp(MnaMatrixContext& ctx) {
     // 1. Structural Layer Guard: Ensure all 3 multi-terminal pins are present
     if (nodes.size() < 3) return;
@@ -754,9 +1183,10 @@ void Mosfet::stamp(MnaMatrixContext& ctx) {
     double vgs = vG - vS;
     double vov = vgs - vt0Temp;
 
+    constexpr double gmin = 1e-12; // Minimum floor conductance for matrix conditioning
     double ids = 0.0;
     double gm  = 0.0;
-    double gds = 1e-12; // Minimum floor conductance for matrix conditioning
+    double gds = 0.0;
 
     // 6. Piecewise Evaluation of the Shichman-Hodges Square-Law Model
     if (vov > 0.0) {
@@ -774,7 +1204,9 @@ void Mosfet::stamp(MnaMatrixContext& ctx) {
         }
     }
 
-    if (gds < 1e-12) gds = 1e-12;
+    // Add physical gmin drain-source leakage shunt consistently so gds == d(ids)/d(vds)
+    ids += gmin * vds;
+    gds += gmin;
 
     // Norton equivalent compensation current converted back to physical terminal polarity
     double ieq = pol * (ids - gm * vgs - gds * vds);
@@ -799,10 +1231,10 @@ void Mosfet::stamp(MnaMatrixContext& ctx) {
         addSafeRhs(ctx.B, mS, ieq);   // Current entering working Source
     }
 }
-
-
+*/
 void Mosfet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                     double omega, const std::vector<double>& dcState) {
+                     double omega, const std::vector<double>& dcState,
+                     double ambientTempCelsius) {
     (void)B_c; // Nonlinear devices do not load independent phasor source inputs
 
     // 1. Structural Layer Guard: Ensure the device contains all 3 hardware terminals
@@ -832,24 +1264,35 @@ void Mosfet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B
     }
     double vgs_internal = vG - vS;
 
-    // 4. Compute linearized small-signal parameters matching the exact baseline of stamp()
-    double vov = vgs_internal - vt0;
-    double gm = 0.0;
-    double gds = 1e-12; // Numerical safety minimum floor conductance baseline
+    // 4. Local Electro-Thermal scaling matching Mosfet::stamp() identically
+    constexpr double T0  = 300.15;      // Nominal 27°C in Kelvin
+    constexpr double TCV = -1.5e-3;     // Threshold temperature coefficient (-1.5 mV/K)
+    constexpr double BEX = -1.5;        // Mobility temperature exponent
+
+    double T = getEffectiveTempC(ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+    double betaTemp  = beta * std::pow(tempRatio, BEX);
+    double vt0Temp   = std::max(0.05, vt0 + TCV * (T - T0));
+
+    // 5. Compute linearized small-signal parameters matching the exact baseline of stamp()
+    constexpr double gmin = 1e-12;
+    double vov = vgs_internal - vt0Temp;
+    double gm  = 0.0;
+    double gds = 0.0;
 
     if (vov > 0.0) {
         double lambdaTerm = 1.0 + lambda * vds_internal;
         if (vds_internal < vov) { // Linear / Triode Operating Region
-            gm  = beta * vds_internal * lambdaTerm;
-            gds = beta * (vov - vds_internal) * lambdaTerm + beta * (vov * vds_internal - 0.5 * vds_internal * vds_internal) * lambda;
+            gm  = betaTemp * vds_internal * lambdaTerm;
+            gds = betaTemp * (vov - vds_internal) * lambdaTerm + betaTemp * (vov * vds_internal - 0.5 * vds_internal * vds_internal) * lambda;
         } else { // Saturation / Active Pinch-Off Operating Region
-            gm  = beta * vov * lambdaTerm;
-            gds = 0.5 * beta * vov * vov * lambda;
+            gm  = betaTemp * vov * lambdaTerm;
+            gds = 0.5 * betaTemp * vov * vov * lambda;
         }
     }
-    if (gds < 1e-12) gds = 1e-12;
+    gds += gmin;
 
-    // 5. Compute Small-Signal Parasitic Overlap Admittance Components
+    // 6. Compute Small-Signal Parasitic Overlap Admittance Components
     std::complex<double> y_gs(0.0, omega * Cgs0);
     std::complex<double> y_gd(0.0, omega * Cgd0);
 
@@ -862,12 +1305,12 @@ void Mosfet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B
     NetNode nD_eff = is_swapped ? nS_phys : nD_phys;
     NetNode nS_eff = is_swapped ? nD_phys : nS_phys;
 
-    // 6. Translate effective NetNodes into 0-based MnaIndices (trapping Ground automatically)
+    // 7. Translate effective NetNodes into 0-based MnaIndices (trapping Ground automatically)
     MnaIndex mD_eff  = MnaIndex::fromNetNode(nD_eff);
     MnaIndex mG_phys = MnaIndex::fromNetNode(nG_phys);
     MnaIndex mS_eff  = MnaIndex::fromNetNode(nS_eff);
 
-    // 7. Inject Complex Nodal Admittance Stencils using validated 0-based MnaIndices
+    // 8. Inject Complex Nodal Admittance Stencils using validated 0-based MnaIndices
     if (mD_eff.isValid()) {
         A_c.addValue(mD_eff.idx, mD_eff.idx, std::complex<double>(gds, 0.0) + y_gd);
         if (mG_phys.isValid()) A_c.addValue(mD_eff.idx, mG_phys.idx, std::complex<double>(gm, 0.0) - y_gd);
@@ -904,12 +1347,12 @@ double Mosfet::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraI
     vG *= pol;
     vS *= pol;
 
-    // 3. Local Electro-Thermal scaling matching Mosfet::stamp()
+    // 3. Local Electro-Thermal scaling matching Mosfet::stamp() dynamically
     constexpr double T0  = 300.15;      // Nominal 27°C in Kelvin
     constexpr double TCV = -1.5e-3;     // Threshold temperature coefficient (-1.5 mV/K)
     constexpr double BEX = -1.5;        // Mobility temperature exponent
 
-    double T = getEffectiveTempC(27.0) + 273.15;
+    double T = getEffectiveTempC(simCtx.ambientTempCelsius) + 273.15;
     double tempRatio = std::max(T / T0, 0.1);
     double betaTemp  = beta * std::pow(tempRatio, BEX);
     double vt0Temp   = std::max(0.05, vt0 + TCV * (T - T0));
@@ -921,26 +1364,25 @@ double Mosfet::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraI
         std::swap(vD, vS);
         reversedCurrent = !reversedCurrent;
     }
-
-    // 5. Compute localized Shichman-Hodges operating parameters
+    // 5. Compute localized Shichman-Hodges operating parameters using temperature-scaled vt0Temp & betaTemp
     double vgs = vG - vS;
     double vds = vD - vS;
-    double vov = vgs - vt0;
+    double vov = vgs - vt0Temp;
 
-    if (vov <= 0.0) {
-        return 0.0;
-    }
+    constexpr double gmin = 1e-12;
+    double ids = gmin * vds;
 
-    double ids = 0.0;
-    double lambdaTerm = 1.0 + lambda * vds;
-
-    if (vds < vov) {
-        ids = beta * (vov * vds - 0.5 * vds * vds) * lambdaTerm;
-    } else {
-        ids = 0.5 * beta * vov * vov * lambdaTerm;
+    if (vov > 0.0) {
+        double lambdaTerm = 1.0 + lambda * vds;
+        if (vds < vov) {
+            ids += betaTemp * (vov * vds - 0.5 * vds * vds) * lambdaTerm;
+        } else {
+            ids += 0.5 * betaTemp * vov * vov * lambdaTerm;
+        }
     }
 
     return reversedCurrent ? -ids : ids;
+
 }
 
 double Mosfet::calculateVoltageDrop(const std::vector<double>& state) const {
@@ -972,6 +1414,74 @@ void Mosfet::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patt
     }
 }
 
+void Mosfet::updateHistory(const MnaMatrixContext& ctx) {
+    if (nodes.size() < 3 || !ctx.currentIterV) return;
+
+    if (ctx.orderStep == 0 || ctx.dt <= 1e-18) {
+        igs_hist_n = 0.0;
+        igd_hist_n = 0.0;
+        return;
+    }
+
+    const NetNode nD_phys = nodes[0];
+    const NetNode nG_phys = nodes[1];
+    const NetNode nS_phys = nodes[2];
+
+    const double gamma = 2.0 - std::sqrt(2.0);
+
+    double vG_curr = getSafeVoltage(ctx.currentIterV, nG_phys);
+    double vS_curr = getSafeVoltage(ctx.currentIterV, nS_phys);
+    double vD_curr = getSafeVoltage(ctx.currentIterV, nD_phys);
+
+    double vgs_curr = vG_curr - vS_curr;
+    double vgd_curr = vG_curr - vD_curr;
+
+    double vgs_n = ctx.historicStepV
+        ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nS_phys))
+        : vgs_curr;
+    double vgd_n = ctx.historicStepV
+        ? (getSafeVoltage(ctx.historicStepV, nG_phys) - getSafeVoltage(ctx.historicStepV, nD_phys))
+        : vgd_curr;
+
+    if (ctx.orderStep == 1) {
+        double geq_gs = (2.0 * Cgs0) / (gamma * ctx.dt);
+        double geq_gd = (2.0 * Cgd0) / (gamma * ctx.dt);
+
+        igs_hist_n = geq_gs * (vgs_curr - vgs_n) - igs_hist_n;
+        igd_hist_n = geq_gd * (vgd_curr - vgd_n) - igd_hist_n;
+    } else if (ctx.orderStep == 2) {
+        double c1 = (2.0 - gamma) / (1.0 - gamma);
+        double c2 = 1.0 / (gamma * (1.0 - gamma));
+
+        double vgs_nc = ctx.midpointStepV
+            ? (getSafeVoltage(ctx.midpointStepV, nG_phys) - getSafeVoltage(ctx.midpointStepV, nS_phys))
+            : vgs_curr;
+        double vgd_nc = ctx.midpointStepV
+            ? (getSafeVoltage(ctx.midpointStepV, nG_phys) - getSafeVoltage(ctx.midpointStepV, nD_phys))
+            : vgd_curr;
+
+        igs_hist_n = (Cgs0 / ctx.dt) * (c1 * vgs_curr - c2 * vgs_nc + (c2 - c1) * vgs_n);
+        igd_hist_n = (Cgd0 / ctx.dt) * (c1 * vgd_curr - c2 * vgd_nc + (c2 - c1) * vgd_n);
+    }
+}
+
+void Mosfet::resetState() {
+    igs_hist_n = 0.0;
+    igd_hist_n = 0.0;
+    ck_igs_hist_n = 0.0;
+    ck_igd_hist_n = 0.0;
+}
+
+void Mosfet::saveCheckpoint() {
+    ck_igs_hist_n = igs_hist_n;
+    ck_igd_hist_n = igd_hist_n;
+}
+
+void Mosfet::restoreCheckpoint() {
+    igs_hist_n = ck_igs_hist_n;
+    igd_hist_n = ck_igd_hist_n;
+}
+
 // ============================================================================
 // 6. ADVANCED BJT
 // ============================================================================
@@ -989,25 +1499,27 @@ void VbicBjtAdvanced::stamp(MnaMatrixContext& ctx) {
 
     // 2. Safely resolve node potentials via bounds-checked NetNode helpers
     double vC = 0.0, vB = 0.0, vE = 0.0;
-    double vold_C = 0.0, vold_B = 0.0, vold_E = 0.0;
-
     if (ctx.currentIterV) {
         vC = getSafeVoltage(ctx.currentIterV, nC);
         vB = getSafeVoltage(ctx.currentIterV, nB);
         vE = getSafeVoltage(ctx.currentIterV, nE);
-    }
-    if (ctx.historicStepV) {
-        vold_C = getSafeVoltage(ctx.historicStepV, nC);
-        vold_B = getSafeVoltage(ctx.historicStepV, nB);
-        vold_E = getSafeVoltage(ctx.historicStepV, nE);
     }
 
     // 3. Polarity Isolation Layer & Temperature Scaling (.TEMP)
     double sig = isNpn ? 1.0 : -1.0;
     double vbe = sig * (vB - vE);
     double vbc = sig * (vB - vC);
-    double vold_be = sig * (vold_B - vold_E);
-    double vold_bc = sig * (vold_B - vold_C);
+
+    // Seed vold from previous Newton-Raphson iteration (or historicStepV if first pass)
+    double vold_be = lastVbe;
+    double vold_bc = lastVbc;
+    if (!hasNrHistory && ctx.historicStepV) {
+        double hC = getSafeVoltage(ctx.historicStepV, nC);
+        double hB = getSafeVoltage(ctx.historicStepV, nB);
+        double hE = getSafeVoltage(ctx.historicStepV, nE);
+        vold_be = sig * (hB - hE);
+        vold_bc = sig * (hB - hC);
+    }
 
     constexpr double T0    = 300.15;      // Nominal 27°C in Kelvin
     constexpr double EG_SI = 1.11;        // Silicon bandgap energy (eV)
@@ -1033,6 +1545,11 @@ void VbicBjtAdvanced::stamp(MnaMatrixContext& ctx) {
     double vcrit_r = vtr * std::log(vtr / (std::sqrt(2.0) * safe_Is));
     double vbe_lim = CircuitMath::pnjlim(vbe, vold_be, vt, vcrit_f);
     double vbc_lim = CircuitMath::pnjlim(vbc, vold_bc, vtr, vcrit_r);
+
+    // Update NR history for the next Newton iteration
+    lastVbe = vbe_lim;
+    lastVbc = vbc_lim;
+    hasNrHistory = true;
 
     // 5. Physical Carrier Transport Calculations with safe exponent bounding
     double exp_vbe = std::exp(std::min(vbe_lim / vt, 40.0));
@@ -1097,10 +1614,17 @@ void VbicBjtAdvanced::stamp(MnaMatrixContext& ctx) {
     double ib_ext = sig * (ibe + ibc);
     double ie_ext = -(ic_ext + ib_ext);
 
-    // RHS Companion Vector Calculations via Taylor Expansion
-    double ieq_c = -ic_ext + (final_gCC * vC + final_gCB * vB + final_gCE * vE);
-    double ieq_b = -ib_ext + (final_gBC * vC + final_gBB * vB + final_gBE * vE);
-    double ieq_e = -ie_ext + (final_gEC * vC + final_gEB * vB + final_gEE * vE);
+    // Convert clamped junction potentials back to signed terminal differences (vB - vE, vB - vC)
+    // Because each row of final_g** sums to 0 (final_gXC + final_gXB + final_gXE == 0),
+    // final_gXC*vC + final_gXB*vB + final_gXE*vE == -final_gXC*(vB - vC) - final_gXE*(vB - vE).
+    // Using vbe_lim and vbc_lim ensures the RHS matches the exact operating point where
+    // ic_ext and final_g** were evaluated even when pnjlim clamps a large Newton step.
+    double vbe_eff = sig * vbe_lim;
+    double vbc_eff = sig * vbc_lim;
+
+    double ieq_c = -ic_ext + (-final_gCC * vbc_eff - final_gCE * vbe_eff);
+    double ieq_b = -ib_ext + (-final_gBC * vbc_eff - final_gBE * vbe_eff);
+    double ieq_e = -ie_ext + (-final_gEC * vbc_eff - final_gEE * vbe_eff);
 
     // 7. Translate 1-based NetNodes into 0-based MnaIndices (trapping Ground automatically)
     MnaIndex mC = MnaIndex::fromNetNode(nC);
@@ -1128,9 +1652,9 @@ void VbicBjtAdvanced::stamp(MnaMatrixContext& ctx) {
     }
 }
 
-
 void VbicBjtAdvanced::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                              double omega, const std::vector<double>& dcState) {
+                              double omega, const std::vector<double>& dcState,
+                              double ambientTempCelsius) {
     (void)B_c; // Small-signal independent AC elements handle B_c vector modifications
 
     // 1. Structural Layer Guard: Ensure the device possesses all 3 mandatory terminals
@@ -1151,9 +1675,27 @@ void VbicBjtAdvanced::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<do
     double vbe = sig * (vB_val - vE_val);
     double vbc = sig * (vB_val - vC_val);
 
-    double vt  = Nf * V_THERMAL_300K;
-    double vtr = Nr * V_THERMAL_300K;
-    double safe_Is = std::max(Is, 1e-20);
+    constexpr double T0             = 300.15;     // Nominal 27°C in Kelvin
+    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
+    constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
+    constexpr double XTI            = 3.0;        // Saturation current temperature exponent
+    constexpr double XTB            = 1.5;        // Forward/reverse beta temperature exponent
+    constexpr double kB             = 1.380649e-23;
+    constexpr double q              = 1.602176634e-19;
+
+    double globalVt  = (kB * (ambientTempCelsius + 273.15)) / q;
+    double vtBase    = getEffectiveThermalVoltage(globalVt);
+    double T         = getEffectiveTempC(ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+
+    double isTemp = Is * std::pow(tempRatio, XTI) *
+                    std::exp((EG_SI / V_THERMAL_300K) - (EG_SI / vtBase));
+    double bfTemp = 100.0 * std::pow(tempRatio, XTB);
+    double brTemp = 50.0  * std::pow(tempRatio, XTB);
+
+    double vt      = Nf * vtBase;
+    double vtr     = Nr * vtBase;
+    double safe_Is = std::max(isTemp, 1e-20);
 
     // 4. DC Operating Point Formulations & Safe Exponential Clamping
     double exp_vbe = std::exp(std::min(vbe / vt, 40.0));
@@ -1168,48 +1710,44 @@ void VbicBjtAdvanced::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<do
     double dibr_dvbc = (safe_Is / vtr) * exp_vbc;
 
     // Guard Gummel Knee square root parameter to eliminate NaN anomalies
-    double safe_ibf = std::max(0.0, ibf);
-    double arg_q2 = 1.0 + 4.0 * (safe_ibf / (Ikf > 1e-20 ? Ikf : 1e-20));
-    if (arg_q2 > 0.0) {
-        double sqrt_arg = std::sqrt(arg_q2);
-        qb = 0.5 * (1.0 + sqrt_arg);
-        dqb_dvbe = (Ikf > 1e-20) ? (2.0 * dibf_dvbe / (Ikf * sqrt_arg)) : 0.0;
-    } else {
-        qb = 0.5;
-        dqb_dvbe = 0.0;
+    if (Ikf > 0.0) {
+        double safe_ibf = std::max(0.0, ibf);
+        double arg_q2 = 1.0 + 4.0 * (safe_ibf / Ikf);
+        if (arg_q2 > 0.0) {
+            double sqrt_arg = std::sqrt(arg_q2);
+            qb = 0.5 * (1.0 + sqrt_arg);
+            dqb_dvbe = 2.0 * dibf_dvbe / (Ikf * sqrt_arg);
+        }
     }
-    if (qb < 1e-3) qb = 1e-3; // Numerical floor protection against divide-by-zero
+    if (qb < 1e-3) {
+        double delta = 1e-3 - qb;
+        double sqrt_val = std::sqrt(delta * delta + 1e-6);
+        qb = 1e-3 + 0.5 * (sqrt_val - delta);
+        dqb_dvbe *= 0.5 * (1.0 + (delta / sqrt_val));
+    }
 
     double itz = (ibf - ibr) / qb;
     double ditz_dvbe = (dibf_dvbe / qb) - (itz / qb) * dqb_dvbe;
     double ditz_dvbc = -(dibr_dvbc / qb);
 
-    // Small-signal linearized linear base current derivatives
-    double dibf_scaled_dvbe = dibf_dvbe / 100.0; // Forward Beta = 100
-    double dibr_scaled_dvbc = dibr_dvbc / 50.0;  // Reverse Beta = 50
+    constexpr double gmin = 1e-12;
+    double g_ice_vbe = ditz_dvbe + gmin;
+    double g_ice_vbc = ditz_dvbc - gmin;
+    double g_ibe_vbe = (dibf_dvbe / bfTemp) + gmin;
+    double g_ibc_vbc = (dibr_dvbc / brTemp) + gmin;
 
-    // Small-signal intrinsic terminal current partial derivatives
-    double diC_dvbe = ditz_dvbe;
-    double diC_dvbc = ditz_dvbc - dibr_scaled_dvbc;
+    // 5. Absolute Oriented Node Conductance Mapping matching stamp() identically
+    double dIc_dvC = g_ibc_vbc - g_ice_vbc;
+    double dIc_dvB = g_ice_vbe + g_ice_vbc - g_ibc_vbc;
+    double dIc_dvE = -g_ice_vbe;
 
-    double diB_dvbe = dibf_scaled_dvbe;
-    double diB_dvbc = dibr_scaled_dvbc;
+    double dIb_dvC = -g_ibc_vbc;
+    double dIb_dvB = g_ibe_vbe + g_ibc_vbc;
+    double dIb_dvE = -g_ibe_vbe;
 
-    double diE_dvbe = -diC_dvbe - diB_dvbe;
-    double diE_dvbc = -diC_dvbc - diB_dvbc;
-
-    // 5. Formal Node Voltage Partial Derivative Conversions (sig^2 = +1 for both NPN and PNP)
-    double dIc_dvC = -diC_dvbc;
-    double dIc_dvB =  (diC_dvbe + diC_dvbc);
-    double dIc_dvE = -diC_dvbe;
-
-    double dIb_dvC = -diB_dvbc;
-    double dIb_dvB =  (diB_dvbe + diB_dvbc);
-    double dIb_dvE = -diB_dvbe;
-
-    double dIe_dvC = -diE_dvbc;
-    double dIe_dvB =  (diE_dvbe + diE_dvbc);
-    double dIe_dvE = -diE_dvbe;
+    double dIe_dvC = g_ice_vbc;
+    double dIe_dvB = -g_ibe_vbe - g_ice_vbe - g_ice_vbc;
+    double dIe_dvE = g_ibe_vbe + g_ice_vbe;
 
     // 6. Dynamic Small-Signal Junction & Diffusion Parasitic Capacitance Evaluation
     constexpr double fc = 0.5;
@@ -1242,20 +1780,18 @@ void VbicBjtAdvanced::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<do
     std::complex<double> y_be(0.0, omega * c_be_total);
     std::complex<double> y_bc(0.0, omega * c_bc_total);
 
-    constexpr double gmin = 1e-12; // Stabilizing shunt conductance
-
     // 7. Assemble Complex Linearized Jacobian MNA Stencils
-    std::complex<double> gCC = std::complex<double>(dIc_dvC + gmin, 0.0) + y_bc;
+    std::complex<double> gCC = std::complex<double>(dIc_dvC, 0.0) + y_bc;
     std::complex<double> gCB = std::complex<double>(dIc_dvB, 0.0) - y_bc;
     std::complex<double> gCE = std::complex<double>(dIc_dvE, 0.0);
 
     std::complex<double> gBC = std::complex<double>(dIb_dvC, 0.0) - y_bc;
-    std::complex<double> gBB = std::complex<double>(dIb_dvB + gmin, 0.0) + y_be + y_bc;
+    std::complex<double> gBB = std::complex<double>(dIb_dvB, 0.0) + y_be + y_bc;
     std::complex<double> gBE = std::complex<double>(dIb_dvE, 0.0) - y_be;
 
     std::complex<double> gEC = std::complex<double>(dIe_dvC, 0.0);
     std::complex<double> gEB = std::complex<double>(dIe_dvB, 0.0) - y_be;
-    std::complex<double> gEE = std::complex<double>(dIe_dvE + gmin, 0.0) + y_be;
+    std::complex<double> gEE = std::complex<double>(dIe_dvE, 0.0) + y_be;
 
     // 8. Translate 1-based NetNodes into 0-based MnaIndices (trapping Ground automatically)
     MnaIndex mC = MnaIndex::fromNetNode(nC);
@@ -1306,8 +1842,10 @@ double VbicBjtAdvanced::calculateCurrent(const SimulationContext& simCtx, MnaInd
     constexpr double XTI   = 3.0;         // Saturation current temperature exponent
     constexpr double XTB   = 1.5;         // Forward/reverse beta temperature exponent
 
-    double vtBase = getEffectiveThermalVoltage(V_THERMAL_300K);
-    double T = getEffectiveTempC(27.0) + 273.15;
+    // Resolves local self-heating temperature first; falls back to global .TEMP / ambient
+    double effTempC  = getEffectiveTempC(simCtx.ambientTempCelsius);
+    double vtBase    = getEffectiveThermalVoltage(simCtx.thermalVoltage);
+    double T         = effTempC + 273.15;
     double tempRatio = std::max(T / T0, 0.1);
 
     double isTemp = Is * std::pow(tempRatio, XTI) *
@@ -1318,44 +1856,35 @@ double VbicBjtAdvanced::calculateCurrent(const SimulationContext& simCtx, MnaInd
     double vtr = Nr * vtBase;
     double safe_Is = std::max(isTemp, 1e-20);
 
-    // 3. Numerical Clamping Layer to eliminate exponential overflow risks during unstable solver sweeps
-    double vcrit_f = vt * std::log(vt / (std::sqrt(2.0) * safe_Is));
-    if (vbe > vcrit_f) {
-        vbe = vcrit_f + (vbe - vcrit_f) / (1.0 + (vbe - vcrit_f) / vt);
-    }
-    double vcrit_r = vtr * std::log(vtr / (std::sqrt(2.0) * safe_Is));
-    if (vbc > vcrit_r) {
-        vbc = vcrit_r + (vbc - vcrit_r) / (1.0 + (vbc - vcrit_r) / vtr);
-    }
-
-    // 4. Core Transport & Diode Formulations matching stamp() exactly
+    // 3. Core Transport & Diode Formulations with exponent bounding (matches stamp() at convergence)
     double exp_vbe = std::exp(std::min(vbe / vt, 40.0));
     double exp_vbc = std::exp(std::min(vbc / vtr, 40.0));
 
     double ibf = safe_Is * (exp_vbe - 1.0);
     double ibr = safe_Is * (exp_vbc - 1.0);
 
-    // 5. High-Injection Gummel-Poon Knee / Base-Charge (qb) Evaluation
-    double safe_ibf = std::max(0.0, ibf);
-    double arg_q2 = 1.0 + 4.0 * (safe_ibf / (Ikf > 1e-20 ? Ikf : 1e-20));
+    // 4. High-Injection Gummel-Poon Knee / Base-Charge (qb) Evaluation
     double qb = 1.0;
-    if (arg_q2 > 0.0) {
-        qb = 0.5 * (1.0 + std::sqrt(arg_q2));
+    if (Ikf > 0.0) {
+        double safe_ibf = std::max(0.0, ibf);
+        double arg_q2 = 1.0 + 4.0 * (safe_ibf / Ikf);
+        if (arg_q2 > 0.0) {
+            qb = 0.5 * (1.0 + std::sqrt(arg_q2));
+        }
     }
-    if (qb < 1e-3) qb = 1e-3; // Numerical floor block to prevent divide-by-zero anomaly
+    if (qb < 1e-3) {
+        double delta = 1e-3 - qb;
+        qb = 1e-3 + 0.5 * (std::sqrt(delta * delta + 1e-6) - delta);
+    }
 
-    double itz = (ibf - ibr) / qb;
-    double ib_r_total = ibr / 50.0; // Static reverse beta = 50
-
-    // 6. Total Internal Collector Device Current Formulation
-    double ic_internal = itz - ib_r_total;
-
-    // Add parallel Gmin shunt factor for consistency with matrix stamps
+    // 5. Total Internal Collector Current matching VbicBjtAdvanced::stamp() identically
     constexpr double gmin = 1e-12;
-    ic_internal += gmin * (sig * (vC - vE));
+    double ice = (ibf - ibr) / qb + gmin * (vbe - vbc);
+    double ibc = (ibr / brTemp) + gmin * vbc;
 
     // Returns the true external collector branch current tracking polarization
-    return sig * ic_internal;
+    return sig * (ice - ibc);
+
 }
 
 double VbicBjtAdvanced::calculateVoltageDrop(const std::vector<double>& state) const {
@@ -1385,6 +1914,235 @@ void VbicBjtAdvanced::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaInde
             }
         }
     }
+}
+
+void VbicBjtAdvanced::updateHistory(const MnaMatrixContext& ctx) {
+    // Selalu reset bendera riwayat Newton-Raphson setelah sub-langkah/langkah waktu konvergen
+    hasNrHistory = false;
+
+    if (nodes.size() < 3 || !ctx.currentIterV) return;
+
+    const NetNode nC = nodes[0];
+    const NetNode nB = nodes[1];
+    const NetNode nE = nodes[2];
+
+    double vC = getSafeVoltage(ctx.currentIterV, nC);
+    double vB = getSafeVoltage(ctx.currentIterV, nB);
+    double vE = getSafeVoltage(ctx.currentIterV, nE);
+
+    // 1. Polaritas perangkat & tegangan sambungan intrinsik
+    double sig = isNpn ? 1.0 : -1.0;
+    double vbe = sig * (vB - vE);
+    double vbc = sig * (vB - vC);
+
+    // 2. Penskalaan suhu dinamis agar Q_diff(vbe, vbc, T) identik dengan stamp()
+    constexpr double T0             = 300.15;
+    constexpr double V_THERMAL_300K = 0.02585199;
+    constexpr double EG_SI          = 1.11;
+    constexpr double XTI            = 3.0;
+
+    double globalVt  = (ctx.thermalVoltage > 1e-6) ? ctx.thermalVoltage : V_THERMAL_300K;
+    double vtBase    = getEffectiveThermalVoltage(globalVt);
+    double T         = getEffectiveTempC(ctx.ambientTempCelsius) + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+
+    double isTemp = Is * std::pow(tempRatio, XTI) *
+                    std::exp((EG_SI / V_THERMAL_300K) - (EG_SI / vtBase));
+
+    double safe_Is = std::max(isTemp, 1e-20);
+    double vt      = Nf * vtBase;
+    double vtr     = Nr * vtBase;
+
+    // 3. Arus injeksi ideal untuk muatan difusi basis (Q_diff = tf * ibf + tr * ibr)
+    double ibf = safe_Is * (std::exp(std::min(vbe / vt, 40.0)) - 1.0);
+    double ibr = safe_Is * (std::exp(std::min(vbc / vtr, 40.0)) - 1.0);
+
+    // 4. Evaluasi muatan deplesi sambungan Base-Emitter (Q_depl,BE)
+    constexpr double fc = 0.5;
+    double safeVje = std::max(Vje, 0.1);
+    double fcp_be  = fc * safeVje;
+    double qbe_depl = 0.0;
+
+    if (vbe < fcp_be) {
+        double arg = std::max(1.0 - vbe / safeVje, 1e-6);
+        if (std::abs(1.0 - Me) > 1e-6) {
+            qbe_depl = (Cje0 * safeVje / (1.0 - Me)) * (1.0 - std::pow(arg, 1.0 - Me));
+        } else {
+            qbe_depl = -Cje0 * safeVje * std::log(arg);
+        }
+    } else {
+        double f1 = (safeVje / (1.0 - Me)) * (1.0 - std::pow(1.0 - fc, 1.0 - Me));
+        double f2 = std::pow(1.0 - fc, 1.0 + Me);
+        double f3 = 1.0 - fc * (1.0 + Me);
+        double dv = vbe - fcp_be;
+        qbe_depl = Cje0 * f1 + (Cje0 / f2) * (f3 * dv + (Me / (2.0 * safeVje)) * dv * dv);
+    }
+
+    // 5. Evaluasi muatan deplesi sambungan Base-Collector (Q_depl,BC)
+    double safeVjc = std::max(Vjc, 0.1);
+    double fcp_bc  = fc * safeVjc;
+    double qbc_depl = 0.0;
+
+    if (vbc < fcp_bc) {
+        double arg = std::max(1.0 - vbc / safeVjc, 1e-6);
+        if (std::abs(1.0 - Mc) > 1e-6) {
+            qbc_depl = (Cjc0 * safeVjc / (1.0 - Mc)) * (1.0 - std::pow(arg, 1.0 - Mc));
+        } else {
+            qbc_depl = -Cjc0 * safeVjc * std::log(arg);
+        }
+    } else {
+        double f1 = (safeVjc / (1.0 - Mc)) * (1.0 - std::pow(1.0 - fc, 1.0 - Mc));
+        double f2 = std::pow(1.0 - fc, 1.0 + Mc);
+        double f3 = 1.0 - fc * (1.0 + Mc);
+        double dv = vbc - fcp_bc;
+        qbc_depl = Cjc0 * f1 + (Cjc0 / f2) * (f3 * dv + (Mc / (2.0 * safeVjc)) * dv * dv);
+    }
+
+    double qbe_total = qbe_depl + (tf * ibf);
+    double qbc_total = qbc_depl + (tr * ibr);
+
+    // 6. Perbarui register state TR-BDF2 sesuai fase integrasi
+    const double gamma = 2.0 - std::sqrt(2.0);
+
+    if (ctx.orderStep == 0 || ctx.dt <= 1e-18) {
+        qbe_hist_n     = qbe_total;
+        qbc_hist_n     = qbc_total;
+        qbe_hist_nc    = qbe_total;
+        qbc_hist_nc    = qbc_total;
+        ibe_cap_hist_n = 0.0;
+        ibc_cap_hist_n = 0.0;
+    } else if (ctx.orderStep == 1) {
+        double h1 = gamma * ctx.dt;
+        ibe_cap_hist_n = (2.0 / h1) * (qbe_total - qbe_hist_n) - ibe_cap_hist_n;
+        ibc_cap_hist_n = (2.0 / h1) * (qbc_total - qbc_hist_n) - ibc_cap_hist_n;
+        qbe_hist_nc    = qbe_total;
+        qbc_hist_nc    = qbc_total;
+        last_dt        = ctx.dt;
+    } else if (ctx.orderStep == 2) {
+        double a0 = (2.0 - gamma) / ((1.0 - gamma) * ctx.dt);
+        double a1 = -1.0 / (gamma * (1.0 - gamma) * ctx.dt);
+        double a2 = (1.0 - gamma) / (gamma * ctx.dt);
+
+        ibe_cap_hist_n = a0 * qbe_total + a1 * qbe_hist_nc + a2 * qbe_hist_n;
+        ibc_cap_hist_n = a0 * qbc_total + a1 * qbc_hist_nc + a2 * qbc_hist_n;
+
+        qbe_hist_n  = qbe_total;
+        qbc_hist_n  = qbc_total;
+        qbe_hist_nc = qbe_total;
+        qbc_hist_nc = qbc_total;
+        last_dt     = ctx.dt;
+    }
+}
+
+double VbicBjtAdvanced::calculateBaseCurrent(const SimulationContext& simCtx) const {
+    if (simCtx.state.empty() || nodes.size() < 3) {
+        return 0.0;
+    }
+
+    // 1. Safe extraction of raw absolute node potentials using NetNode getSafeVoltage helper
+    const NetNode nC = nodes[0];
+    const NetNode nB = nodes[1];
+    const NetNode nE = nodes[2];
+
+    double vC = getSafeVoltage(simCtx.state, nC);
+    double vB = getSafeVoltage(simCtx.state, nB);
+    double vE = getSafeVoltage(simCtx.state, nE);
+
+    // 2. Polarity Device Transformation Upfront (NPN vs PNP)
+    double sig = isNpn ? 1.0 : -1.0;
+    double vbe = sig * (vB - vE);
+    double vbc = sig * (vB - vC);
+
+    // 3. Dynamic Electro-Thermal scaling matching VbicBjtAdvanced::stamp() identically
+    constexpr double T0             = 300.15;     // Nominal SPICE parameter extraction temp (27°C)
+    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
+    constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
+    constexpr double XTI            = 3.0;        // Saturation current temperature exponent
+    constexpr double XTB            = 1.5;        // Forward/reverse beta temperature exponent
+
+    double globalVt  = (simCtx.thermalVoltage > 1e-6) ? simCtx.thermalVoltage : V_THERMAL_300K;
+    double effTempC  = getEffectiveTempC(simCtx.ambientTempCelsius);
+    double vtBase    = getEffectiveThermalVoltage(globalVt);
+    double T         = effTempC + 273.15;
+    double tempRatio = std::max(T / T0, 0.1);
+
+    double isTemp = Is * std::pow(tempRatio, XTI) *
+                    std::exp((EG_SI / V_THERMAL_300K) - (EG_SI / vtBase));
+    double bfTemp = 100.0 * std::pow(tempRatio, XTB);
+    double brTemp = 50.0  * std::pow(tempRatio, XTB);
+
+    double vt      = Nf * vtBase;
+    double vtr     = Nr * vtBase;
+    double safe_Is = std::max(isTemp, 1e-20);
+
+    // 4. Ideal Base-Emitter & Base-Collector Recombination Currents + Gmin Shunt
+    double exp_vbe = std::exp(std::min(vbe / vt, 40.0));
+    double exp_vbc = std::exp(std::min(vbc / vtr, 40.0));
+
+    double ibf = safe_Is * (exp_vbe - 1.0);
+    double ibr = safe_Is * (exp_vbc - 1.0);
+
+    constexpr double gmin = 1e-12;
+    double ibe = (ibf / bfTemp) + gmin * vbe;
+    double ibc = (ibr / brTemp) + gmin * vbc;
+
+    // 5. Returns the true external base branch current tracking polarization (ib_ext)
+    return sig * (ibe + ibc);
+}
+
+void VbicBjtAdvanced::resetState() {
+    lastVbe = 0.0;
+    lastVbc = 0.0;
+    hasNrHistory = false;
+
+    ckLastVbe = 0.0;
+    ckLastVbc = 0.0;
+    ckHasNrHistory = false;
+
+    qbe_hist_n = 0.0;
+    qbc_hist_n = 0.0;
+    qbe_hist_nc = 0.0;
+    qbc_hist_nc = 0.0;
+    ibe_cap_hist_n = 0.0;
+    ibc_cap_hist_n = 0.0;
+
+    ck_qbe_hist_n = 0.0;
+    ck_qbc_hist_n = 0.0;
+    ck_qbe_hist_nc = 0.0;
+    ck_qbc_hist_nc = 0.0;
+    ck_ibe_cap_hist_n = 0.0;
+    ck_ibc_cap_hist_n = 0.0;
+
+    last_dt = 1e-6;
+    ck_last_dt = 1e-6;
+}
+
+void VbicBjtAdvanced::saveCheckpoint() {
+    ckLastVbe = lastVbe;
+    ckLastVbc = lastVbc;
+    ckHasNrHistory = hasNrHistory;
+
+    ck_qbe_hist_n = qbe_hist_n;
+    ck_qbc_hist_n = qbc_hist_n;
+    ck_qbe_hist_nc = qbe_hist_nc;
+    ck_qbc_hist_nc = qbc_hist_nc;
+    ck_ibe_cap_hist_n = ibe_cap_hist_n;
+    ck_ibc_cap_hist_n = ibc_cap_hist_n;
+    ck_last_dt = last_dt;
+}
+
+void VbicBjtAdvanced::restoreCheckpoint() {
+    lastVbe = ckLastVbe;
+    lastVbc = ckLastVbc;
+    hasNrHistory = ckHasNrHistory;
+
+    qbe_hist_n = ck_qbe_hist_n;
+    qbc_hist_n = ck_qbc_hist_n;
+    qbe_hist_nc = ck_qbe_hist_nc;
+    qbc_hist_nc = ck_qbc_hist_nc;
+    ibe_cap_hist_n = ck_ibe_cap_hist_n;
+    ibc_cap_hist_n = ck_ibc_cap_hist_n;
+    last_dt = ck_last_dt;
 }
 
 // ============================================================================
@@ -1477,9 +2235,11 @@ double VoltageSource::calculateVoltageDrop(const std::vector<double>& state) con
 }
 
 void VoltageSource::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                            double omega, const std::vector<double>& dcState) {
+                            double omega, const std::vector<double>& dcState,
+                            double ambientTempCelsius) {
     (void)omega;
     (void)dcState; // Independent sources do not modulate based on the DC operating point state
+    (void)ambientTempCelsius;
 
     // 1. Structural Layer Guards: Ensure nodes and extra row references are safely allocated
     if (nodes.size() < 2) return;
@@ -1683,9 +2443,11 @@ double BehaviorLogicGateComponent::calculateVoltageDrop(const std::vector<double
 }
 
 void BehaviorLogicGateComponent::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                                         double omega, const std::vector<double>& dcState) {
+                                         double omega, const std::vector<double>& dcState,
+                                         double ambientTempCelsius) {
     (void)omega;
     (void)B_c; // Independent phasor load adjustments are handled externally by AC source elements
+    (void)ambientTempCelsius;
 
     // 1. Structural Layer Guards: Ensure nodes and extra row references are safely allocated
     if (nodes.empty()) return;
@@ -1903,9 +2665,11 @@ void MutualInductance::stamp(MnaMatrixContext& ctx) {
 }
 
 void MutualInductance::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
-                               double omega, const std::vector<double>& dcState) {
+                               double omega, const std::vector<double>& dcState,
+                               double ambientTempCelsius) {
     (void)B_c;
     (void)dcState;
+    (void)ambientTempCelsius;
     if (!ind1 || !ind2 || std::abs(mutualM) < 1e-24) return;
 
     MnaIndex r1 = ind1->getAssignedExtraIdx();
@@ -1944,6 +2708,15 @@ void MutualInductance::updateHistory(const MnaMatrixContext& ctx) {
         prevI1 = currI1;
         prevI2 = currI2;
     }
+}
+
+void MutualInductance::resetState() {
+    prevI1 = 0.0; prevI2 = 0.0;
+    prevDidt1 = 0.0; prevDidt2 = 0.0;
+    midI1 = 0.0; midI2 = 0.0;
+    ckPrevI1 = 0.0; ckPrevI2 = 0.0;
+    ckPrevDidt1 = 0.0; ckPrevDidt2 = 0.0;
+    ckMidI1 = 0.0; ckMidI2 = 0.0;
 }
 
 void MutualInductance::saveCheckpoint() {

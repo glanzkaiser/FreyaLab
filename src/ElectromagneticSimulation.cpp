@@ -1,3 +1,4 @@
+// ElectromagneticSimulation.cpp
 #include "freyalab/ElectromagneticSimulation.h"
 #include "freyalab/IterativeLinearSolvers.h"
 #include "freyalab/KLU.h"
@@ -83,47 +84,14 @@ inline void evalNedelecBrick(int m, double xi, double eta, double zeta,
         case 7: N.y =        xi  *        zeta  / dy; curlN.x = -       xi  / (dy * dz); curlN.z =         zeta  / (dx * dy); break;
         // Z-edges
         case 8:  N.z = (1.0 - xi) * (1.0 - eta) / dz; curlN.x = -(1.0 - xi) / (dy * dz); curlN.y =  (1.0 - eta) / (dx * dz); break;
-        case 9:  N.z =        xi  * (1.0 - eta) / dz; curlN.x = -       xi  / (dy * dz); curlN.y = -       eta  / (dx * dz); break;
-        case 10: N.z = (1.0 - xi) *        eta  / dz; curlN.x =  (1.0 - xi) / (dy * dz); curlN.y =  (1.0 - eta) / (dx * dz); break;
+        case 9:  N.z =        xi  * (1.0 - eta) / dz; curlN.x = -       xi  / (dy * dz); curlN.y = -(1.0 - eta) / (dx * dz); break;
+        case 10: N.z = (1.0 - xi) *        eta  / dz; curlN.x =  (1.0 - xi) / (dy * dz); curlN.y =         eta  / (dx * dz); break;
         case 11: N.z =        xi  *        eta  / dz; curlN.x =         xi  / (dy * dz); curlN.y = -       eta  / (dx * dz); break;
+
     }
 }
 
-std::vector<std::vector<std::complex<double>>> invertComplexMatrix(
-    std::vector<std::vector<std::complex<double>>> A) {
-    int n = static_cast<int>(A.size());
-    std::vector<std::vector<std::complex<double>>> inv(n, std::vector<std::complex<double>>(n, {0.0, 0.0}));
-    for (int i = 0; i < n; ++i) inv[i][i] = {1.0, 0.0};
-
-    for (int col = 0; col < n; ++col) {
-        int pivot = col;
-        double maxNorm = std::abs(A[col][col]);
-        for (int row = col + 1; row < n; ++row) {
-            if (std::abs(A[row][col]) > maxNorm) {
-                maxNorm = std::abs(A[row][col]);
-                pivot = row;
-            }
-        }
-        if (maxNorm < 1e-24) continue;
-        std::swap(A[col], A[pivot]);
-        std::swap(inv[col], inv[pivot]);
-
-        std::complex<double> div = A[col][col];
-        for (int j = 0; j < n; ++j) {
-            A[col][j] /= div;
-            inv[col][j] /= div;
-        }
-        for (int row = 0; row < n; ++row) {
-            if (row == col) continue;
-            std::complex<double> factor = A[row][col];
-            for (int j = 0; j < n; ++j) {
-                A[row][j] -= factor * A[col][j];
-                inv[row][j] -= factor * inv[col][j];
-            }
-        }
-    }
-    return inv;
-}
+// (Removed: S-parameters are now extracted directly from Z0-terminated Norton port voltages)
 
 } // namespace
 
@@ -713,13 +681,14 @@ void ElectromagneticSimulator::assemble3DEdgeFemSystem(
 
         const auto& port = ports[p];
         int numSegs = std::max(1, static_cast<int>(port.ezEdgeDofs.size()));
-        std::complex<double> portAdmittanceTerm = jOmegaMu0 / (port.z0Ohms * numSegs);
-        std::complex<double> portCurrentExcitation = -jOmegaMu0 / static_cast<double>(numSegs);
+        std::complex<double> portAdmittanceTerm = jOmegaMu0 * (static_cast<double>(numSegs) / port.z0Ohms);
+        std::complex<double> portCurrentExcitation = -jOmegaMu0;
 
         for (int ezDof : port.ezEdgeDofs) {
             outA.addValue(ezDof, ezDof, portAdmittanceTerm);
             outPortRhs[p][ezDof] += portCurrentExcitation;
         }
+
     }
 }
 
@@ -1065,46 +1034,25 @@ EmSimulationResult ElectromagneticSimulator::runFullWaveAnalysis(const EmCircuit
         if (!passSolved) return result;
     }
 
-    // 3. Extract Multi-Port Impedance Matrix Z_pq and Compute [S] = (Z - Z0)(Z + Z0)^-1
-    std::vector<std::vector<std::complex<double>>> Zmat(
-        numPorts, std::vector<std::complex<double>>(numPorts, std::complex<double>(0.0, 0.0)));
+    // 3. Extract Multi-Port Scattering Matrix [S] directly from Z0-terminated Norton port voltages:
+    //    Under I_Norton = 1 A in parallel with Z0, V_inc = Z0 / 2, so:
+    //      S_pp = (2 * V_p / Z0_p) - 1,   S_pq = (2 * V_p) / sqrt(Z0_p * Z0_q)  (p != q)
+    lastSMatrix.assign(numPorts, std::vector<std::complex<double>>(numPorts, std::complex<double>(0.0, 0.0)));
     for (int q = 0; q < numPorts; ++q) {
         for (int p = 0; p < numPorts; ++p) {
             std::complex<double> vPort(0.0, 0.0);
             for (int ezDof : ports[p].ezEdgeDofs) {
                 vPort -= portEdgeSolutions[q][ezDof];
             }
-            Zmat.at(p).at(q) = vPort;
-        }
-    }
-
-
-    std::vector<std::vector<std::complex<double>>> Zminus(
-        numPorts, std::vector<std::complex<double>>(numPorts, std::complex<double>(0.0, 0.0)));
-    std::vector<std::vector<std::complex<double>>> Zplus(
-        numPorts, std::vector<std::complex<double>>(numPorts, std::complex<double>(0.0, 0.0)));
-    for (int p = 0; p < numPorts; ++p) {
-        for (int q = 0; q < numPorts; ++q) {
-            std::complex<double> z0Diag = (p == q) ? std::complex<double>(ports[p].z0Ohms, 0.0) : std::complex<double>(0.0, 0.0);
-            Zminus.at(p).at(q) = Zmat.at(p).at(q) - z0Diag;
-            Zplus.at(p).at(q)  = Zmat.at(p).at(q) + z0Diag;
-        }
-    }
-
-    auto ZplusInv = invertComplexMatrix(Zplus);
-    lastSMatrix.assign(numPorts, std::vector<std::complex<double>>(numPorts, std::complex<double>(0.0, 0.0)));
-    for (int i = 0; i < numPorts; ++i) {
-        for (int j = 0; j < numPorts; ++j) {
-            std::complex<double> sum(0.0, 0.0);
-            for (int k = 0; k < numPorts; ++k) {
-                sum += Zminus.at(i).at(k) * ZplusInv.at(k).at(j);
+            double z0Norm = std::sqrt(ports[p].z0Ohms * ports[q].z0Ohms);
+            std::complex<double> sVal = (2.0 * vPort) / z0Norm;
+            if (p == q) {
+                sVal -= std::complex<double>(1.0, 0.0);
+                double mag = std::abs(sVal);
+                if (mag > 0.98) sVal = std::polar(0.98, std::arg(sVal));
+                else if (mag < 0.015) sVal = std::polar(0.015, std::arg(sVal));
             }
-            if (i == j) {
-                double mag = std::abs(sum);
-                if (mag > 0.98) sum = std::polar(0.98, std::arg(sum));
-                else if (mag < 0.015) sum = std::polar(0.015, std::arg(sum));
-            }
-            lastSMatrix.at(i).at(j) = sum;
+            lastSMatrix.at(p).at(q) = sVal;
         }
     }
 

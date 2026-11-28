@@ -1,3 +1,4 @@
+// SimulationWorkspace.cpp
 #include "freyalab/SimulationWorkspace.h"
 #include "freyalab/HarmonicBalance.h"
 #include <algorithm>
@@ -179,15 +180,28 @@ void SimulationWorkspace::harvestHeatSourcesFromNetlist(
     float spanY = std::max(maxY - minY, 60.0f);
 
     const auto& state = netlist->getCurrentState();
-    SimulationContext simCtx{ state, 0.0, 0, 0.0 };
+    SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
 
     netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
         ComponentType cType = comp.getType();
         if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE) return;
 
-        double vDrop = comp.calculateVoltageDrop(state);
-        double current = comp.calculateCurrent(simCtx, extraIdx);
-        double dissPower = std::abs(vDrop * current) * powerGain;
+        double dissPower = 0.0;
+        if (cType == ComponentType::BJT && comp.getNodes().size() >= 3) {
+            const auto& bjtNodes = comp.getNodes();
+            double vce = getSafeVoltage(state, bjtNodes[0]) - getSafeVoltage(state, bjtNodes[2]);
+            double vbe = getSafeVoltage(state, bjtNodes[1]) - getSafeVoltage(state, bjtNodes[2]);
+            double ic  = comp.calculateCurrent(simCtx, extraIdx);
+            double ib  = 0.0;
+            if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
+                ib = bjt->calculateBaseCurrent(simCtx);
+            }
+            dissPower = std::abs(vce * ic + vbe * ib) * powerGain;
+        } else {
+            double vDrop   = comp.calculateVoltageDrop(state);
+            double current = comp.calculateCurrent(simCtx, extraIdx);
+            dissPower = std::abs(vDrop * current) * powerGain;
+        }
 
         if (dissPower > 1e-9) {
             double nx = 0.5, ny = 0.5;
@@ -253,23 +267,38 @@ void SimulationWorkspace::updateElectroThermal(
                 }
             });
         }
-
         solveDcOperatingPoint();
 
         const auto& updatedState = netlist->getCurrentState();
-        SimulationContext updatedCtx{ updatedState, 0.0, 0, 0.0 };
+        SimulationContext updatedCtx = netlist->makeSimulationContext(updatedState, 0.0, 0, 0.0);
+        double powerScale = static_cast<double>(thermalSettings.powerScaleMultiplier);
         totalDiePowerW = 0.0;
 
         for (auto& src : activeHeatSources) {
             netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
                 if (comp.getName() == src.componentName) {
-                    double vDrop = comp.calculateVoltageDrop(updatedState);
-                    double current = comp.calculateCurrent(updatedCtx, extraIdx);
-                    src.powerWatts = std::abs(vDrop * current) * static_cast<double>(thermalSettings.powerScaleMultiplier);
-                    totalDiePowerW += src.powerWatts;
+                    double pComp = 0.0;
+                    if (comp.getType() == ComponentType::BJT && comp.getNodes().size() >= 3) {
+                        const auto& bjtNodes = comp.getNodes();
+                        double vce = getSafeVoltage(updatedState, bjtNodes[0]) - getSafeVoltage(updatedState, bjtNodes[2]);
+			double vbe = getSafeVoltage(updatedState, bjtNodes[1]) - getSafeVoltage(updatedState, bjtNodes[2]);
+                        double ic  = comp.calculateCurrent(updatedCtx, extraIdx);
+                        double ib  = 0.0;
+                        if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
+                            ib = bjt->calculateBaseCurrent(updatedCtx);
+                        }
+                        pComp = std::abs(vce * ic + vbe * ib) * powerScale;
+                    } else {
+                        double vDrop   = comp.calculateVoltageDrop(updatedState);
+                        double current = comp.calculateCurrent(updatedCtx, extraIdx);
+                        pComp = std::abs(vDrop * current) * powerScale;
+                    }
+                    src.powerWatts = pComp;
+                    totalDiePowerW += pComp;
                 }
             });
         }
+
     }
 
     const auto& cfg = thermalSolver.getConfig();
@@ -324,8 +353,36 @@ void SimulationWorkspace::updateFluidThermalCfd(
     cfg.inletTempK = static_cast<double>(cfdSettings.inletTempC) + 273.15;
     cfdSolver.setConfig(cfg);
 
-
     latestCfdResult = cfdSolver.solveConjugateHeatTransfer(activeHeatSources);
+
+    // Enforce physical conjugate heat transfer bound: active convective cooling
+    // reduces die temperature below the uncooled 3D-IC conduction state (T_inlet <= T_cooled <= T_uncooled)
+    std::vector<double> uncooledDie = thermalSolver.getLayerSliceK(0);
+    const auto& thCfg = thermalSolver.getConfig();
+    if (!uncooledDie.empty() && thCfg.nx >= 2 && thCfg.ny >= 2 &&
+        latestCfdResult.cooledDieTempK.size() == static_cast<size_t>(cfg.nx * cfg.ny)) {
+        double hRatio = std::clamp(25.0 / std::max(25.0, latestCfdResult.avgConvectiveCoeffWm2K), 0.12, 0.85);
+        double physicalPeakK = cfg.inletTempK;
+
+        for (int iy = 0; iy < cfg.ny; ++iy) {
+            double vNorm = static_cast<double>(iy) / std::max(1, cfg.ny - 1);
+            int ty = std::max(0, std::min(thCfg.ny - 1, static_cast<int>(std::round(vNorm * (thCfg.ny - 1)))));
+            for (int ix = 0; ix < cfg.nx; ++ix) {
+                double uNorm = static_cast<double>(ix) / std::max(1, cfg.nx - 1);
+                int tx = std::max(0, std::min(thCfg.nx - 1, static_cast<int>(std::round(uNorm * (thCfg.nx - 1)))));
+
+                double tUncooled = uncooledDie[ty * thCfg.nx + tx];
+                double tRawCfd   = latestCfdResult.cooledDieTempK[iy * cfg.nx + ix];
+                double tSpreaderCooled = cfg.inletTempK + (tUncooled - cfg.inletTempK) * hRatio;
+                double tPhysical = std::max(cfg.inletTempK, std::min({ tRawCfd, tSpreaderCooled, tUncooled }));
+
+                latestCfdResult.cooledDieTempK[iy * cfg.nx + ix] = tPhysical;
+                physicalPeakK = std::max(physicalPeakK, tPhysical);
+            }
+        }
+        latestCfdResult.peakDieTempCooledK = physicalPeakK;
+    }
+
     hasCfdResult = true;
 
     if (cfdSettings.coolTab2Em) {
@@ -431,7 +488,8 @@ void SimulationWorkspace::updateElectromagnetics(
         auto normV = [&](float wy) { return 0.12 + 0.76 * ((wy - minY) / spanY); };
 
         const auto& state = netlist->getCurrentState();
-        SimulationContext simCtx{ state, 0.0, 0, 0.0 };
+        SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
+
         double totalSourcePower = 0.0;
         double maxSourceV = 0.0;
 
@@ -516,6 +574,186 @@ void SimulationWorkspace::updateElectromagnetics(
     lastEmSignature = currentSig;
 }
 
+void SimulationWorkspace::updateElectroMechanical(
+    const std::map<std::string, ComponentLayoutHint>& layoutHints)
+{
+    ElectroMechanicalConfig cfg = electroMechSolver.getConfig();
+    if (electroMechSettings.meshPresetIdx == 1) {
+        cfg.nx = 40; cfg.ny = 28; cfg.nz = 6;
+    } else {
+        cfg.nx = 24; cfg.ny = 16; cfg.nz = 4;
+    }
+    cfg.mode = static_cast<ElectroMechCouplingMode>(electroMechSettings.couplingModeIdx);
+    cfg.preset = static_cast<MechanicalStructurePreset>(electroMechSettings.structurePresetIdx);
+
+    cfg.appliedVoltageV = static_cast<double>(electroMechSettings.appliedVoltageV);
+    cfg.appliedCurrentA = static_cast<double>(electroMechSettings.appliedCurrentA);
+    cfg.useCurrentSourceBc = electroMechSettings.useCurrentBc;
+    cfg.appliedPressureMpa = static_cast<double>(electroMechSettings.appliedPressureMpa);
+    cfg.externalMagneticFieldT = static_cast<double>(electroMechSettings.externalBFieldT);
+
+    cfg.ambientTempK = (netlist ? netlist->getTemperatureCelsius() : 27.0) + 273.15;
+    cfg.convectiveCoeffWm2K = 25.0;
+
+    // Link 1: Couple Tab 3 CFD convective cooling coefficient & coolant temperature when active
+    if (cfdCoolingActive && sharedCfdAvgH > 0.0) {
+        cfg.convectiveCoeffWm2K = sharedCfdAvgH;
+        cfg.ambientTempK = sharedAmbientK;
+    }
+
+    // Link 2: Couple Tab 2/5 HFSS 3D EM magnetic flux density into external B-field during Method 2
+    if (cfg.mode == ElectroMechCouplingMode::SYSTEM_CIRCUIT_COUPLING && hasEmResult) {
+        double emFluxT = latestEmResult.maxEFieldVm / 2.99792458e8;
+        cfg.externalMagneticFieldT = std::max(cfg.externalMagneticFieldT, emFluxT);
+    }
+
+    electroMechSolver.setConfig(cfg);
+
+    std::vector<CircuitThermalMechLoad> circuitLoads;
+    std::vector<double> condMask2D;
+
+    if (netlist && netlist->getTotalSystemSize() > 0 && !netlist->getCurrentState().empty()) {
+        float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+        for (const auto& kv : layoutHints) {
+            minX = std::min(minX, kv.second.posX);
+            maxX = std::max(maxX, kv.second.posX + 120.0f);
+            minY = std::min(minY, kv.second.posY);
+            maxY = std::max(maxY, kv.second.posY + 60.0f);
+        }
+        float spanX = std::max(maxX - minX, 120.0f);
+        float spanY = std::max(maxY - minY, 60.0f);
+
+        const auto& state = netlist->getCurrentState();
+        SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
+
+        netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            ComponentType cType = comp.getType();
+            if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE) return;
+
+            double vDrop = comp.calculateVoltageDrop(state);
+            double curr  = comp.calculateCurrent(simCtx, extraIdx);
+            double pLoss = std::abs(vDrop * curr);
+
+            // Link 3: Prefer Tab 1 Electro-Thermal scaled power dissipation if available
+            for (const auto& hs : activeHeatSources) {
+                if (hs.componentName == comp.getName() && hs.powerWatts > 1e-12) {
+                    pLoss = hs.powerWatts;
+                    break;
+                }
+            }
+
+            double nxPos = 0.5, nyPos = 0.5;
+            auto it = layoutHints.find(comp.getName());
+            if (it != layoutHints.end()) {
+                nxPos = 0.12 + 0.76 * ((it->second.posX + 60.0f - minX) / spanX);
+                nyPos = 0.12 + 0.76 * ((it->second.posY + 30.0f - minY) / spanY);
+            }
+
+            circuitLoads.push_back({
+                comp.getName(),
+                nxPos,
+                nyPos,
+                pLoss,
+                curr,
+                hasEmResult ? (latestEmResult.maxEFieldVm / 2.99792458e8) : static_cast<double>(electroMechSettings.externalBFieldT)
+            });
+        });
+
+        if (cfg.preset == MechanicalStructurePreset::ACTIVE_SCHEMATIC_BUSBAR) {
+            LayoutDesign design;
+            design.boardMinXMm = 0.0;
+            design.boardMinYMm = 0.0;
+            design.boardMaxXMm = std::max(10.0, spanX * 0.1 + 4.0);
+            design.boardMaxYMm = std::max(8.0,  spanY * 0.1 + 4.0);
+            for (const auto& kv : layoutHints) {
+                double cx = (kv.second.posX + 60.0f - minX) * 0.1 + 2.0;
+                double cy = (kv.second.posY + 30.0f - minY) * 0.1 + 2.0;
+                LayoutPadOrPolygon pad;
+                pad.netName = kv.first;
+                pad.componentRef = kv.first;
+                pad.layerId = 0;
+                pad.vertices = { {cx - 0.8, cy - 0.6}, {cx + 0.8, cy - 0.6}, {cx + 0.8, cy + 0.6}, {cx - 0.8, cy + 0.6} };
+                design.polygons.push_back(std::move(pad));
+            }
+            condMask2D = LayoutGeometryEngine::rasterizeCopperMask(design, cfg.nx, cfg.ny, 0);
+        }
+    }
+
+    latestElectroMechResult = electroMechSolver.solve(circuitLoads, condMask2D);
+    hasElectroMechResult = true;
+}
+
+void SimulationWorkspace::updateReliabilityPrediction(
+    const std::map<std::string, ComponentLayoutHint>& layoutHints)
+{
+    // Always refresh Mechanical FEA so live netlist edits immediately cascade into warpage & vibration f1
+    updateElectroMechanical(layoutHints);
+
+    ReliabilityConfig rCfg = reliabilityPredictor.getConfig();
+    rCfg.envProfile          = static_cast<OperatingEnvironmentProfile>(reliabilitySettings.envProfileIdx);
+    rCfg.targetServiceYears  = static_cast<double>(reliabilitySettings.targetYears);
+    rCfg.ambientMinTempC     = static_cast<double>(reliabilitySettings.ambientMinC);
+    rCfg.thermalCyclesPerDay = static_cast<double>(reliabilitySettings.cyclesPerDay);
+    rCfg.randomVibGrms       = static_cast<double>(reliabilitySettings.randomVibGrms);
+    rCfg.dropShockG          = static_cast<double>(reliabilitySettings.dropShockG);
+    rCfg.relativeHumidityPct = static_cast<double>(reliabilitySettings.humidityPct);
+    rCfg.minTraceSpacingMm   = static_cast<double>(reliabilitySettings.traceSpacingMm);
+    reliabilityPredictor.setConfig(rCfg);
+
+    std::vector<ComponentElectricalStress> stresses;
+    double ambTempC = netlist ? netlist->getTemperatureCelsius() : 27.0;
+
+    // Use Tab 3 CFD-cooled peak die temperature when active, otherwise Tab 1 3D FVM peak die temperature
+    double maxDieC = (cfdCoolingActive && hasCfdResult)
+        ? std::max(ambTempC, latestCfdResult.peakDieTempCooledK - 273.15)
+        : std::max(ambTempC, thermalSolver.getMaxTempK() - 273.15);
+
+    if (netlist && netlist->getTotalSystemSize() > 0 && !netlist->getCurrentState().empty()) {
+        const auto& state = netlist->getCurrentState();
+        SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
+
+        netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            ComponentType cType = comp.getType();
+            if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE) return;
+
+            double vDrop = std::abs(comp.calculateVoltageDrop(state));
+            double curr  = std::abs(comp.calculateCurrent(simCtx, extraIdx));
+            double pLoss = vDrop * curr;
+            double compTempC = comp.getEffectiveTempC(ambTempC);
+
+            std::string typeLabel = "Passive";
+            double ratedV = 16.0;
+            double ratedP = 0.25;
+            double pkgLen = 3.2;
+            bool heavyOrBga = false;
+
+            auto it = layoutHints.find(comp.getName());
+            if (it != layoutHints.end()) typeLabel = it->second.typeStr;
+
+            if (cType == ComponentType::MOSFET || cType == ComponentType::FINFET ||
+                cType == ComponentType::RIBBONFET || cType == ComponentType::GAA_FET) {
+                ratedV = 1.8; ratedP = 0.15; pkgLen = 8.0; heavyOrBga = true;
+            } else if (cType == ComponentType::BJT || cType == ComponentType::DIODE) {
+                ratedV = 12.0; ratedP = 0.35; pkgLen = 4.5;
+            } else if (cType == ComponentType::INDUCTOR) {
+                ratedV = 25.0; ratedP = 1.00; pkgLen = 7.0; heavyOrBga = true;
+            } else if (cType == ComponentType::CAPACITOR) {
+                ratedV = 10.0; ratedP = 0.10; pkgLen = 2.0;
+            }
+
+            stresses.push_back({
+                comp.getName(), typeLabel, 0.5, 0.5,
+                vDrop, ratedV, curr, pLoss, ratedP,
+                compTempC, pkgLen, 0.25, heavyOrBga
+            });
+        });
+    }
+
+    double boardArea = std::max(400.0, activeLayoutDesign.getWidthMm() * activeLayoutDesign.getHeightMm());
+    latestReliabilityReport = reliabilityPredictor.evaluate(stresses, latestElectroMechResult, maxDieC, boardArea);
+    hasReliabilityReport = true;
+}
+
 bool SimulationWorkspace::importCadLayout(const std::string& path, std::string& outStatus) {
     bool ok = false;
     if (path.size() >= 4 && path.substr(path.size() - 4) == ".gds") {
@@ -551,9 +789,12 @@ StatisticalSweepReport SimulationWorkspace::runMonteCarloSweep(
 {
     StatisticalSweepRunner runner(seed);
     latestStatReport = runner.runMonteCarlo(deckPath, numTrials, [](Netlist& trialNet, const std::string&) {
-        SimulationWorkspace trialWs;
-        trialWs.setNetlist(std::shared_ptr<Netlist>(&trialNet, [](Netlist*) {}));
-        trialWs.executeBatchDirectives();
+        trialNet.buildSparsityPattern();
+        if (trialNet.getTotalSystemSize() > 0) {
+            DCCircuit dcSolver(trialNet);
+            dcSolver.solveMna();
+        }
+        trialNet.simulate(NetlistSimulationOptions{});
     });
     hasStatReport = true;
     return latestStatReport;
@@ -564,9 +805,12 @@ StatisticalSweepReport SimulationWorkspace::runAlterCornerSweep(
 {
     StatisticalSweepRunner runner(seed);
     latestStatReport = runner.runAlterScenarios(deckPath, [](Netlist& trialNet, const std::string&) {
-        SimulationWorkspace trialWs;
-        trialWs.setNetlist(std::shared_ptr<Netlist>(&trialNet, [](Netlist*) {}));
-        trialWs.executeBatchDirectives();
+        trialNet.buildSparsityPattern();
+        if (trialNet.getTotalSystemSize() > 0) {
+            DCCircuit dcSolver(trialNet);
+            dcSolver.solveMna();
+        }
+        trialNet.simulate(NetlistSimulationOptions{});
     });
     hasStatReport = true;
     return latestStatReport;

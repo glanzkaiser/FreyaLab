@@ -1,3 +1,4 @@
+// FileParser.cpp
 #include "freyalab/FileParser.h"
 #include "freyalab/BehavioralSource.h"
 #include "freyalab/CircuitComponents.h"
@@ -762,12 +763,17 @@ void FileParser::flattenSubcircuitInstance(
                 }
             } else if (firstChar == 'q') {
                 nodeCount = 3; // Collector Base Emitter
-            } else if (firstChar == 'e' || firstChar == 'g') {
-                nodeCount = 4; // N+ N- NC+ NC-
+            } else if (firstChar == 'e' || firstChar == 'g' || firstChar == 'o' || firstChar == 'w') {
+                nodeCount = 4; // N+ N- NC+ NC- or P1+ P1- P2+ P2-
             }
 
-            for (size_t i = 1; i <= nodeCount && i < expandedLine.size(); ++i) {
-                expandedLine.at(i) = resolveNode(expandedLine.at(i));
+            if (firstChar == 'k') {
+                if (expandedLine.size() > 1) expandedLine[1] = newPrefix + "_" + expandedLine[1];
+                if (expandedLine.size() > 2) expandedLine[2] = newPrefix + "_" + expandedLine[2];
+            } else {
+                for (size_t i = 1; i <= nodeCount && i < expandedLine.size(); ++i) {
+                    expandedLine.at(i) = resolveNode(expandedLine.at(i));
+                }
             }
 
             if (firstChar == 'b' && expandedLine.size() > 3) {

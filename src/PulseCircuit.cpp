@@ -1,3 +1,4 @@
+// PulseCircuit.cpp
 #include "freyalab/PulseCircuit.h"
 #include "freyalab/MeasureEvaluator.h"
 #include "freyalab/CircuitComponents.h"
@@ -66,8 +67,13 @@ void PulseCircuit::detectAndPrintCauseEffectNodes(std::vector<NetNode>& causevec
         if (type == ComponentType::VOLTAGE_SOURCE || type == ComponentType::CURRENT_SOURCE) {
             if (!nodes[0].isGround()) causeNodes.insert(nodes[0]);
         }
-        else if (type == ComponentType::DIGITAL_IC ||
-                 (!comp.getName().empty() && (comp.getName()[0] == 'U' || comp.getName()[0] == 'X'))) {
+        else if (type == ComponentType::DIGITAL_IC) {
+            // BehaviorLogicGateComponent convention: [InA, (InB...), Out] -> output pin is nodes.back()
+            if (nodes.size() >= 2 && !nodes.back().isGround()) {
+                causeNodes.insert(nodes.back());
+            }
+        }
+        else if (!comp.getName().empty() && (comp.getName()[0] == 'U' || comp.getName()[0] == 'X')) {
             if (nodes.size() >= 2 && !nodes.back().isGround()) {
                 causeNodes.insert(nodes.back());
             }
@@ -213,30 +219,24 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     MnaMatrixContext ctx{ G_mat, B_vec, &state_V, &hist_V, &mid_V, t, dt, 0, MnaIndex{}, netlist.getTemperatureCelsius(), netlist.getThermalVoltage() };
 
-    auto calculateVbicCurrents = [&](const std::vector<double>& targetedState, double& ib, double& ic, double& ie) {
+    auto calculateVbicCurrents = [&](const std::vector<double>& targetedState, double simTime, double simDt, int stepOrder,
+                                     double& ib, double& ic, double& ie) {
         ib = 0.0;
         ic = 0.0;
         ie = 0.0;
+        SimulationContext simCtx = netlist.makeSimulationContext(targetedState, simDt, stepOrder, simTime);
+
         netlist.inspectComponents([&](const Component& comp, MnaIndex extraIdx) {
-            (void)extraIdx;
-            if (comp.getType() == ComponentType::BJT) {
-                const auto& bjtNodes = comp.getNodes();
-                if (bjtNodes.size() >= 3) {
-                    NetNode nC = bjtNodes[0];
-                    NetNode nB = bjtNodes[1];
-                    NetNode nE = bjtNodes[2];
-                    double vB = getSafeVoltage(targetedState, nB);
-                    double vC = getSafeVoltage(targetedState, nC);
-                    double vE = getSafeVoltage(targetedState, nE);
-                    double ibe = 1e-16 * (std::exp(std::min((vB - vE) / netlist.getThermalVoltage(), 40.0)) - 1.0);
-                    double ibbc = 1e-16 * (std::exp(std::min((vB - vC) / netlist.getThermalVoltage(), 40.0)) - 1.0);
-                    ib = ibe + ibbc;
-                    ic = ibe - ibbc;
-                    ie = -(ib + ic);
+            if (comp.getType() == ComponentType::BJT && comp.getNodes().size() >= 3) {
+                ic = comp.calculateCurrent(simCtx, extraIdx);
+                if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
+                    ib = bjt->calculateBaseCurrent(simCtx);
                 }
+                ie = -(ic + ib);
             }
         });
     };
+
 
     try {
         // --- PHASE 0: INITIAL OPERATING POINT STATE ---
@@ -256,8 +256,8 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         measTimePoints.push_back(t);
         measStateHistory.push_back(state_V);
 
-	double i_b = 0.0, i_c = 0.0, i_e = 0.0;
-        calculateVbicCurrents(state_V, i_b, i_c, i_e);
+        double i_b = 0.0, i_c = 0.0, i_e = 0.0;
+        calculateVbicCurrents(state_V, t, 0.0, 0, i_b, i_c, i_e);
         double initialFillVelocity = 0.0;
 
         std::cout << std::left << std::setw(12) << (t * 1e6);
@@ -369,7 +369,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             ctx.time = t;
             measTimePoints.push_back(t);
             measStateHistory.push_back(state_V);
-            calculateVbicCurrents(state_V, i_b, i_c, i_e);
+            calculateVbicCurrents(state_V, t, dt, 2, i_b, i_c, i_e);
 
             std::cout << std::left << std::setw(12) << (t * 1e6);
 
@@ -411,5 +411,4 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     std::cout << "=" << std::string(columnsWidth, '=') << "\n" << std::endl;
 }
-
 

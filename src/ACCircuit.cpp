@@ -1,3 +1,4 @@
+// ACCircuit.cpp
 #include "freyalab/ACCircuit.h"
 #include "freyalab/MeasureEvaluator.h"
 #include "freyalab/math.h"
@@ -387,8 +388,11 @@ void ACCircuit::runFrequencySweepAnalysis(double startFreq,
         std::cerr << "Warning: DC Operating Point did not fully converge prior to AC Sweep; "
                   << "linearizing around best available state.\n";
     }
+    netlist.commitComponentHistories(dcCtx);
 
     const std::vector<double> dcState = netlist.getCurrentState();
+    const double activeTempC = netlist.getTemperatureCelsius();
+
 
     // 2. Inisialisasi matriks kompleks dari pola spasial G
     CsrMatrixComplex A_complex, L_complex, U_complex;
@@ -430,10 +434,11 @@ void ACCircuit::runFrequencySweepAnalysis(double startFreq,
         A_complex.zero();
         std::fill(B_complex.begin(), B_complex.end(), std::complex<double>(0.0, 0.0));
 
-        netlist.inspectComponents([&A_complex, &B_complex, omega, &dcState](Component& comp, MnaIndex extraIdx) {
+        netlist.inspectComponents([&A_complex, &B_complex, omega, &dcState, activeTempC](Component& comp, MnaIndex extraIdx) {
             (void)extraIdx;
-            comp.stampAC(A_complex, B_complex, omega, dcState);
+            comp.stampAC(A_complex, B_complex, omega, dcState, activeTempC);
         });
+
 
 	// --- HFSS S11 -> Y_EM(omega) BACK-ANNOTATION STAMP ---
 	const auto& emPort = netlist.getEmBackAnnotation();

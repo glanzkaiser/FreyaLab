@@ -428,9 +428,11 @@ void BehavioralSource::stamp(MnaMatrixContext& ctx) {
 void BehavioralSource::stampAC(CsrMatrixComplex& A_c,
                                std::vector<std::complex<double>>& B_c,
                                double omega,
-                               const std::vector<double>& dcState) {
+                               const std::vector<double>& dcState,
+                               double ambientTempCelsius) {
     (void)B_c;
     (void)omega;
+    (void)ambientTempCelsius;
     if (nodes.size() < 2) return;
 
     MnaIndex mPos = MnaIndex::fromNetNode(nodes[0]);
