@@ -6,9 +6,12 @@
 #include <vector>
 #include <complex>
 #include <iostream>
+#include <limits>
 
-
-constexpr double V_THERMAL_300K = 0.0258563;
+constexpr double K_BOLTZMANN    = 1.380649e-23; // J/K (exact SI)
+constexpr double Q_ELECTRON     = 1.602176634e-19; // C (exact SI)
+constexpr double T_NOMINAL_K    = 300.15; // 27.0 °C
+constexpr double V_THERMAL_300K = (K_BOLTZMANN * T_NOMINAL_K) / Q_ELECTRON; // ~0.02586492 V
 
 // ============================================================================
 // 1. RESISTOR PRIMITIVE
@@ -271,7 +274,6 @@ void Diode::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_
 
     // 1. Local Electro-Thermal scaling matching Diode::stamp() identically
     constexpr double T0             = 300.15;     // Nominal 27°C in Kelvin
-    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
     constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
     constexpr double XTI            = 3.0;        // Saturation current temperature exponent
     constexpr double kB             = 1.380649e-23;
@@ -362,7 +364,6 @@ double Diode::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraId
 
     // 1. Local Electro-Thermal temperature scaling matching Diode::stamp() dynamically
     constexpr double T0             = 300.15;     // Nominal SPICE parameter extraction temp (27°C)
-    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
     constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
     constexpr double XTI            = 3.0;        // Saturation current temperature exponent
 
@@ -434,7 +435,6 @@ void Diode::updateHistory(const MnaMatrixContext& ctx) {
 
     // 2. Penskalaan suhu dinamis agar Q_diff(vd, T) identik dengan stamp()
     constexpr double T0             = 300.15;
-    constexpr double V_THERMAL_300K = 0.02585199;
     constexpr double EG_SI          = 1.11;
     constexpr double XTI            = 3.0;
 
@@ -1676,7 +1676,6 @@ void VbicBjtAdvanced::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<do
     double vbc = sig * (vB_val - vC_val);
 
     constexpr double T0             = 300.15;     // Nominal 27°C in Kelvin
-    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
     constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
     constexpr double XTI            = 3.0;        // Saturation current temperature exponent
     constexpr double XTB            = 1.5;        // Forward/reverse beta temperature exponent
@@ -1937,7 +1936,6 @@ void VbicBjtAdvanced::updateHistory(const MnaMatrixContext& ctx) {
 
     // 2. Penskalaan suhu dinamis agar Q_diff(vbe, vbc, T) identik dengan stamp()
     constexpr double T0             = 300.15;
-    constexpr double V_THERMAL_300K = 0.02585199;
     constexpr double EG_SI          = 1.11;
     constexpr double XTI            = 3.0;
 
@@ -2055,7 +2053,6 @@ double VbicBjtAdvanced::calculateBaseCurrent(const SimulationContext& simCtx) co
 
     // 3. Dynamic Electro-Thermal scaling matching VbicBjtAdvanced::stamp() identically
     constexpr double T0             = 300.15;     // Nominal SPICE parameter extraction temp (27°C)
-    constexpr double V_THERMAL_300K = 0.02585199; // kB * 300.15 / q
     constexpr double EG_SI          = 1.11;       // Silicon bandgap energy (eV)
     constexpr double XTI            = 3.0;        // Saturation current temperature exponent
     constexpr double XTB            = 1.5;        // Forward/reverse beta temperature exponent
@@ -2270,6 +2267,57 @@ void VoltageSource::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<doub
     setSafeRhs(B_c, idx, v_phasor);
 }
 
+double VoltageSource::getNextBreakpoint(double t) const {
+    if (!isPulse) {
+        return std::numeric_limits<double>::infinity();
+    }
+
+    // Small tolerance to avoid getting stuck on a breakpoint we already reached
+    // due to floating-point rounding in the solver's time accumulator.
+    const double eps = std::max(1e-15, 1e-12 * std::abs(t));
+
+    // 1. Before initial delay (TD): the very first corner is t = TD
+    if (t < pulseTd - eps) {
+        return pulseTd;
+    }
+
+    // 2. Determine which period cycle we are currently in
+    double timeSinceTd = t - pulseTd;
+    double cycleIdx = 0.0;
+    int maxOffset = 0;
+    if (pulsePer > 0.0) {
+        maxOffset = 1;
+        if (timeSinceTd > 0.0) {
+            cycleIdx = std::floor(timeSinceTd / pulsePer);
+        }
+    }
+
+    // Check current cycle (and the following cycle if periodic)
+    for (int offset = 0; offset <= maxOffset; ++offset) {
+        double cycleStart = pulseTd + (cycleIdx + offset) * pulsePer;
+
+        // The 4 transition corners within a single SPICE PULSE period:
+        // t0: Start of rising edge  (V1 -> V2)
+        // t1: End of rising edge    (reaches V2)
+        // t2: Start of falling edge (V2 -> V1)
+        // t3: End of falling edge   (reaches V1)
+        const double edges[4] = {
+            cycleStart,
+            cycleStart + pulseTr,
+            cycleStart + pulseTr + pulsePw,
+            cycleStart + pulseTr + pulsePw + pulseTf
+        };
+
+        for (double edgeTime : edges) {
+            if (edgeTime > t + eps) {
+                return edgeTime;
+            }
+        }
+    }
+
+    return std::numeric_limits<double>::infinity();
+}
+
 void VoltageSource::setAcParameters(double mag, double phase) {
     acMagnitude = mag;
     acPhase = phase;
@@ -2304,7 +2352,8 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
 
     NetNode nOut = nodes.back(); // Output pin is mapped to the final index element
     double continuousLogicState = 0.0;
-    constexpr double kTransitionSharpness = 4.0; // Defines the tanh voltage transition steepness slope
+    constexpr double kTransitionSharpness = 350.0; // Saturates within ±10 mV of threshold while staying Newton-friendly
+    constexpr double kMaxTanhArg = 20.0;           // Prevents floating-point saturation loss in 1 - tanh^2
 
     // Analytical derivative trackers mapping: d(continuousLogicState) / dV_node
     double dLogic_dvA = 0.0;
@@ -2315,7 +2364,7 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
         NetNode nIn = nodes[0];
         double vIn = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nIn) : 0.0;
 
-        double tanhArg = kTransitionSharpness * (vIn - thresholdVoltage);
+        double tanhArg = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vIn - thresholdVoltage)));
         double tanhVal = std::tanh(tanhArg);
         double sech2 = 1.0 - tanhVal * tanhVal;
 
@@ -2328,8 +2377,8 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
         double vA = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nA) : 0.0;
         double vB = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nB) : 0.0;
 
-        double tanhArgA = kTransitionSharpness * (vA - thresholdVoltage);
-        double tanhArgB = kTransitionSharpness * (vB - thresholdVoltage);
+        double tanhArgA = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vA - thresholdVoltage)));
+        double tanhArgB = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vB - thresholdVoltage)));
 
         double tanhValA = std::tanh(tanhArgA);
         double tanhValB = std::tanh(tanhArgB);

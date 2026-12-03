@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 #include <complex>
+#include <limits>
 
 struct CsrMatrix; 
 struct CsrMatrixComplex;
@@ -123,7 +124,7 @@ struct MnaMatrixContext {
 
     // Global SPICE .TEMP registers (Default: 27.0 C = 300.15 K, VT ~ 25.85 mV)
     double ambientTempCelsius = 27.0;
-    double thermalVoltage = 0.02585199;
+    double thermalVoltage = 0.02586492;
 };
 
 struct SimulationContext {
@@ -134,7 +135,7 @@ struct SimulationContext {
 
     // Global SPICE TEMP registers (Default: 27.0 C / 300.15 K, VT ~ 25.85 mV)
     double ambientTempCelsius = 27.0;
-    double thermalVoltage = 0.02585199;
+    double thermalVoltage = 0.02586492;
 };
 
 // Base Component Interface
@@ -182,6 +183,11 @@ public:
     // Numerical Solver Pipeline Hooks
     virtual void stamp(MnaMatrixContext& ctx) = 0;
     virtual void updateHistory(const MnaMatrixContext& ctx) {}
+    virtual double getNextBreakpoint(double t) const {
+        (void)t;
+        return std::numeric_limits<double>::infinity();
+    }
+
     virtual void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
                                     MnaIndex extraIdx = MnaIndex{}) const = 0;
     virtual double calculateCurrent(const SimulationContext& simCtx,
@@ -444,6 +450,7 @@ public:
     double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
     void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c, double omega, const std::vector<double>& dcState, double ambientTempCelsius = 27.0) override;
 
+    double getNextBreakpoint(double t) const override;
     double getValue() const override { return value; }
     void setAcParameters(double mag, double phase);
 

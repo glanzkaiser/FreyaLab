@@ -116,6 +116,11 @@ Electronics Reliability example:
 
 <img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabElectroElectronicsReliability.gif" width="60%">
 
+3D PCB Viewer example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLab3DPCB1.gif" width="60%">
+
+
 ## 🗺️ Roadmap
 
 * [x] Left-looking Gilbert-Peierls sparse LU solver (real & complex CSR)

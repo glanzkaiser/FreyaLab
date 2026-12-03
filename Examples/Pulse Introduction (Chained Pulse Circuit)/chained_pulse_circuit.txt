@@ -1,0 +1,17 @@
+* --- 1. SYSTEM POWER & MAIN FORCING STIMULUS ---
+VCC net_vcc GND 5.0
+VIN net_in  GND PULSE(5.0 0.0 10u 100n 100n 40u 100u)
+
+* --- 2. STAGE 1: FIRST LOGIC GATE & STORAGE TANK ---
+M_U1      net_in   net_gate1 NOT
+R_PullUp1 net_vcc  net_out1  470
+C_Load1   net_out1 GND       10.0n
+R_Base1   net_gate1 net_b1   1.0k
+Q1        net_out1 net_b1    GND NPN
+
+* --- 3. STAGE 2: SECOND LOGIC GATE & STORAGE TANK ---
+M_U2      net_out1 net_gate2 NOT
+R_PullUp2 net_vcc  net_out2  470
+C_Load2   net_out2 GND       10.0n
+R_Base2   net_gate2 net_b2   1.0k
+Q2        net_out2 net_b2    GND NPN

@@ -1,0 +1,13 @@
+* Low-Power FinFET Inverter (NFIN = 1)
+Vdd vdd_src 0 0.8
+Rvdd vdd_src vdd 10
+Vin in_src 0 0.8
+Rin in_src in 10
+Mp1 out_lp in vdd PFINFET L=14n NFIN=1
+Mn1 out_lp in 0 NFINFET L=14n NFIN=1
+Cload1 out_lp 0 5f
+
+* High-Speed FinFET Inverter (NFIN = 4)
+Mp2 out_hs in vdd PFINFET L=14n NFIN=4
+Mn2 out_hs in 0 NFINFET L=14n NFIN=4
+Cload2 out_hs 0 5f

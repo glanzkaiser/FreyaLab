@@ -163,7 +163,7 @@ bool PulseCircuit::solveTransientStep(MnaMatrixContext& ctx, double targetTime, 
     ctx.time = targetTime;
     ctx.dt = currentDt;
     ctx.orderStep = stepPhase; // 1 = Trapezoidal Midpoint Substep, 2 = BDF2 Final Step Boundary
-    constexpr int maxIterations = 50;
+    constexpr int maxIterations = 150;
     constexpr double relTol = 1e-3;
     constexpr double absTol = 1e-6;
     return netlist.runNewtonRaphson(ctx, maxIterations, relTol, absTol);
@@ -177,11 +177,16 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     int columnsWidth = static_cast<int>(monitorPairs.size()) * 28 + 80;
 
+    // Save caller stream formatting and enforce scientific precision for sub-ns telemetry
+    std::ios_base::fmtflags savedFlags = std::cout.flags();
+    std::streamsize savedPrec = std::cout.precision();
+    std::cout << std::scientific << std::setprecision(4);
+
     std::cout << "\n=" << std::string(columnsWidth, '=') << "\n"
               << "                        PULSE TRANSIENT SIMULATION METRIC TABLE (TR-BDF2)                        \n"
               << "=" << std::string(columnsWidth, '=') << "\n";
 
-    std::cout << std::left << std::setw(12) << "Time(us)";
+    std::cout << std::left << std::setw(14) << "Time(us)";
     for (const auto& pair : monitorPairs) {
         std::string label = "V(" + std::to_string(pair.first.id) + ")[V]";
         std::cout << std::setw(28) << label;
@@ -194,8 +199,11 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     std::ofstream pulseCsv("pulse_transient_comprehensive_data.csv");
     if (!pulseCsv.is_open()) {
+        std::cout.flags(savedFlags);
+        std::cout.precision(savedPrec);
         throw std::runtime_error("Fatal Error: Unable to instantiate comprehensive pulse data output file handle.");
     }
+    pulseCsv << std::scientific << std::setprecision(8);
 
     pulseCsv << "Time(s)";
     for (const auto& pair : monitorPairs) {
@@ -260,7 +268,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         calculateVbicCurrents(state_V, t, 0.0, 0, i_b, i_c, i_e);
         double initialFillVelocity = 0.0;
 
-        std::cout << std::left << std::setw(12) << (t * 1e6);
+        std::cout << std::left << std::setw(14) << (t * 1e6);
         pulseCsv << t;
         for (const auto& pair : monitorPairs) {
             double vDiff = getSafeVoltage(state_V, pair.first) - getSafeVoltage(state_V, pair.second);
@@ -275,9 +283,26 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
         // --- TIME INTEGRATION TRANSITION TIMELINE LOOP ---
         constexpr double TIME_SLACK = 1e-15;
+        size_t acceptedSteps = 0;
+        int forcedMinDtStreak = 0;
         while (t < (stopT - TIME_SLACK)) {
+
             if (t + dt > stopT) {
                 dt = stopT - t;
+            }
+
+            // Clamp dt so the step lands EXACTLY on any PULSE corner (TD, TD+TR, etc.)
+            bool hitBreakpoint = false;
+            double nextBp = stopT;
+            netlist.inspectComponents([&](const Component& comp, MnaIndex) {
+                double bp = comp.getNextBreakpoint(t);
+                if (bp > t + TIME_SLACK && bp < nextBp) {
+                    nextBp = bp;
+                }
+            });
+            if (t + dt >= nextBp - TIME_SLACK) {
+                dt = nextBp - t;
+                hitBreakpoint = true;
             }
 
             std::vector<double> backupState = state_V;
@@ -337,11 +362,9 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
             // LTE Validation Pass
             double error = netlist.estimateLocalTruncationError(dt, gamma, options.relTol, options.absTol);
-            if (error > 1.0) {
-                if (dt <= options.minDt) {
-                    throw std::runtime_error("Pulse transient hit minDt floor on LTE truncation check.");
-                }
-                dt = std::max(dt * 0.5, options.minDt);
+            if (error > 1.0 && dt > options.minDt * (1.0 + 1e-9)) {
+		dt = std::max(dt * 0.5, options.minDt);
+
                 state_V = backupState;
                 mid_V = backupMid;
                 netlist.inspectComponents([](Component& comp, MnaIndex extraIdx) {
@@ -367,34 +390,63 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
             t += dt;
             ctx.time = t;
+            ++acceptedSteps;
             measTimePoints.push_back(t);
             measStateHistory.push_back(state_V);
             calculateVbicCurrents(state_V, t, dt, 2, i_b, i_c, i_e);
 
-            std::cout << std::left << std::setw(12) << (t * 1e6);
+            bool printToConsole = (acceptedSteps % 25 == 0) || (t >= (stopT - TIME_SLACK));
+            if (printToConsole) {
+                std::cout << std::left << std::setw(14) << (t * 1e6);
+            }
 
             pulseCsv << t;
             for (const auto& pair : monitorPairs) {
                 double vDiff = getSafeVoltage(state_V, pair.first) - getSafeVoltage(state_V, pair.second);
-                std::cout << std::setw(28) << vDiff;
+                if (printToConsole) {
+                    std::cout << std::setw(28) << vDiff;
+                }
                 pulseCsv << "," << vDiff;
             }
-            std::cout << std::setw(16) << i_b
-                      << std::setw(16) << i_c
-                      << std::setw(16) << i_e
-                      << std::setw(20) << fillVelocity << "\n";
+            if (printToConsole) {
+                std::cout << std::setw(16) << i_b
+                          << std::setw(16) << i_c
+                          << std::setw(16) << i_e
+                          << std::setw(20) << fillVelocity << "\n";
+            }
             pulseCsv << "," << i_b << "," << i_c << "," << i_e << "," << fillVelocity << "\n";
 
-            if (error > 1e-12) {
+            // Track if solver is pinned at minDt by branch-current ringing
+            if (dt <= options.minDt * (1.0 + 1e-9)) {
+                ++forcedMinDtStreak;
+            } else {
+                forcedMinDtStreak = 0;
+            }
+
+            if (forcedMinDtStreak >= 10) {
+                // Escape minDt trap by gently stepping back up toward initialDt
+                dt = std::min(std::max(dt * 2.0, options.initialDt * 0.25), options.maxDt);
+                forcedMinDtStreak = 0;
+            } else if (error > 1e-12) {
                 double hFactor = 0.9 * std::pow(1.0 / error, 1.0 / 3.0);
                 dt = std::min(dt * std::max(0.5, std::min(1.5, hFactor)), options.maxDt);
             } else {
                 dt = std::min(dt * 1.5, options.maxDt);
             }
+
+            // Use a fine initial step immediately after crossing a pulse corner
+            if (hitBreakpoint) {
+                dt = std::max(options.minDt, std::min(dt, options.initialDt * 0.1));
+            }
         }
+
     } catch (const std::exception& e) {
         std::cerr << "\n[FATAL] Pulse Transient Matrix Sweep Loop Aborted: " << e.what() << std::endl;
     }
+
+    // Restore original cout stream formatting flags and precision
+    std::cout.flags(savedFlags);
+    std::cout.precision(savedPrec);
 
     if (!netlist.getMeasureDirectives().empty() && measTimePoints.size() >= 2) {
         auto tranMeas = MeasureEvaluator::evaluateTransientMeasures(netlist, measTimePoints, measStateHistory);

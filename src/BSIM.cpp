@@ -236,7 +236,10 @@ void BsimCmgFet::setupOsdiBuffers() {
     instanceData.assign(osdiDesc->instance_size, 0);
 
     // 1. Apply default & geometry parameters before setup_model / setup_instance
-    setOsdiParamByName("TYPE",    params.isNChannel ? 1.0 : -1.0);
+    // BSIM-CMG 112.1.0 uses DEVTYPE (1 = NMOS, -1 = PMOS); keep TYPE as fallback alias
+    const double devPol = params.isNChannel ? 1.0 : -1.0;
+    setOsdiParamByName("DEVTYPE", devPol);
+    setOsdiParamByName("TYPE",    devPol);
     setOsdiParamByName("GEOMOD",  static_cast<double>(static_cast<int>(params.geomod)));
     setOsdiParamByName("L",       params.L);
     setOsdiParamByName("TFIN",    params.TFIN);
@@ -244,16 +247,21 @@ void BsimCmgFet::setupOsdiBuffers() {
     setOsdiParamByName("WSHEET",  params.WSHEET);
     setOsdiParamByName("NFIN",    static_cast<double>(params.NFIN));
     setOsdiParamByName("EOT",     params.EOT);
-    setOsdiParamByName("VTH0",    params.VTH0);
     setOsdiParamByName("NFACTOR", params.NFACTOR);
     setOsdiParamByName("ETA0",    params.ETA0);
     setOsdiParamByName("U0",      params.U0);
     setOsdiParamByName("VSAT",    params.VSAT);
     setOsdiParamByName("PCLM",    params.PCLM);
+    // Only override VTH0 if explicitly requested (otherwise use BSIM-CMG's calibrated PHIG workfunction)
+    if (params.rawOverrides.count("VTH0")) {
+        setOsdiParamByName("VTH0", params.VTH0);
+    }
     // Default intrinsic channel contacts (eliminates floating internal series nodes unless overridden)
-    setOsdiParamByName("RDSW",    0.0);
-    setOsdiParamByName("RSW",     0.0);
-    setOsdiParamByName("RDW",     0.0);
+    setOsdiParamByName("RDSW",     0.0);
+    setOsdiParamByName("RSW",      0.0);
+    setOsdiParamByName("RDW",      0.0);
+    setOsdiParamByName("M",        1.0);
+    setOsdiParamByName("$MFACTOR", 1.0);
 
     for (const auto& kv : params.rawOverrides) {
         setOsdiParamByName(kv.first, kv.second);
@@ -288,10 +296,10 @@ void BsimCmgFet::setupOsdiBuffers() {
         return;
     }
 
-    // Map internal node indices & state indices
+    // Map internal node indices (redirecting collapsed nodes to their parent external terminals)
     uint32_t totalOsdiNodes = osdiDesc->num_nodes;
     for (uint32_t n = numTerms; n < totalOsdiNodes; ++n) {
-        *(nodeMappingPtr + n) = n;
+        *(nodeMappingPtr + n) = resolveCollapsedOsdiNode(n);
     }
 
     auto* stateIdxPtr = reinterpret_cast<uint32_t*>(instanceData.data() + osdiDesc->state_idx_off);
@@ -328,25 +336,56 @@ void BsimCmgFet::allocateRows(int& globalExtraRowCounter) {
     }
 }
 
+uint32_t BsimCmgFet::resolveCollapsedOsdiNode(uint32_t osdiNodeIdx) const {
+    if (!osdiDesc) return osdiNodeIdx;
+    const uint32_t numTerms = osdiDesc->num_terminals;
+    if (osdiNodeIdx < numTerms || osdiNodeIdx >= osdiDesc->num_nodes) {
+        return osdiNodeIdx;
+    }
+
+    const auto* collapsed = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
+    if (!*(collapsed + osdiNodeIdx)) {
+        return osdiNodeIdx; // Uncollapsed internal node keeps its dedicated extra MNA row
+    }
+
+    const char* rawName = (osdiDesc->nodes && osdiDesc->nodes[osdiNodeIdx].name)
+                              ? osdiDesc->nodes[osdiNodeIdx].name
+                              : "";
+    std::string upName = toUpperStr(rawName);
+
+    if (upName == "DI" || upName == "D") return 0; // Drain
+    if (upName == "GE" || upName == "GI" || upName == "G") return 1; // Gate
+    if (upName == "SI" || upName == "S") return 2; // Source
+    if (upName == "BI" || upName == "EI" || upName == "B" || upName == "E") return 3; // Bulk
+
+    return UINT32_MAX; // Thermal ('T') or noise nodes collapse to Ground (0 V)
+}
+
 MnaIndex BsimCmgFet::resolveMnaRowIndex(uint32_t osdiNodeIdx, MnaIndex extraIdx) const {
     if (!osdiDesc) return MnaIndex{};
     uint32_t numTerms = osdiDesc->num_terminals;
 
+    // Redirect collapsed internal nodes (di->0, gi/ge->1, si->2, bi/ei->3, t->GND)
+    uint32_t targetNode = resolveCollapsedOsdiNode(osdiNodeIdx);
+    if (targetNode == UINT32_MAX) {
+        return MnaIndex{}; // Ground (0 V)
+    }
+
     // External terminals: 0=Drain, 1=Gate, 2=Source, 3=Body (defaults to Source if 3-pin netlist)
-    if (osdiNodeIdx < numTerms) {
+    if (targetNode < numTerms) {
         NetNode netNode{0};
-        if (osdiNodeIdx < nodes.size()) {
-            netNode = nodes.at(osdiNodeIdx);
-        } else if (osdiNodeIdx == 3 && nodes.size() >= 3) {
+        if (targetNode < nodes.size()) {
+            netNode = nodes.at(targetNode);
+        } else if (targetNode == 3 && nodes.size() >= 3) {
             netNode = nodes.at(2); // Tie Bulk to Source when 3-pin netlist card is used
         }
         return MnaIndex::fromNetNode(netNode);
     }
 
-    // Internal BSIM-CMG nodes (Di, Si, Gi, thermal T, etc.)
+    // Uncollapsed internal BSIM-CMG nodes (active when RDSW > 0, RGATEMOD > 0, etc.)
     MnaIndex baseExtra = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
     if (!baseExtra.isValid()) return MnaIndex{};
-    return MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(osdiNodeIdx - numTerms));
+    return MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(targetNode - numTerms));
 }
 
 // ============================================================================
@@ -374,11 +413,14 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     }
 
     // Prevent singular extra rows for collapsed internal nodes
-    for (uint32_t n = numTerms; n < totalNodes; ++n) {
-        if (*(collapsed + n)) {
-            MnaIndex row = resolveMnaRowIndex(n, ctx.assignedExtraIdx);
-            if (row.isValid()) {
-                ctx.G.addValue(row.idx, row.idx, 1.0);
+    MnaIndex baseExtra = ctx.assignedExtraIdx.isValid() ? ctx.assignedExtraIdx : assignedExtraRowIdx;
+    if (baseExtra.isValid()) {
+        for (uint32_t n = numTerms; n < totalNodes; ++n) {
+            if (*(collapsed + n)) {
+                MnaIndex unusedRow = MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(n - numTerms));
+                if (unusedRow.isValid()) {
+                    ctx.G.addValue(unusedRow.idx, unusedRow.idx, 1.0);
+                }
             }
         }
     }
@@ -414,21 +456,22 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     simInfo.next_state = currentState.data();
     simInfo.flags      = simFlags;
 
+    // Bind Jacobian slots inside instanceData BEFORE calling eval()
+    std::vector<double> resistJac;
+    std::vector<double> reactJac;
+    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
+
     uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         stampPhase1(ctx);
         return;
     }
 
-    // Bind Jacobian slots inside instanceData and load resistive + reactive entries
-    std::vector<double> resistJac;
-    std::vector<double> reactJac;
-    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
-
     osdiDesc->load_jacobian_resist(instanceData.data(), modelData.data());
     if (ctx.orderStep > 0) {
         osdiDesc->load_jacobian_react(instanceData.data(), modelData.data(), alpha);
     }
+
 
     for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
         const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
@@ -456,7 +499,6 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     constexpr double W_N  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
 
     for (uint32_t n = 0; n < totalNodes; ++n) {
-        if (n >= numTerms && *(collapsed + n)) continue;
         MnaIndex row = resolveMnaRowIndex(n, ctx.assignedExtraIdx);
         if (!row.isValid()) continue;
 
@@ -510,7 +552,7 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
     simInfo.prev_solve = convergedV.data();
     simInfo.prev_state = (ctx.orderStep == 2) ? stateHistNc.data() : stateHistN.data();
     simInfo.next_state = nextState.data();
-    simInfo.flags      = ((ctx.orderStep == 0) ? ANALYSIS_DC : ANALYSIS_TRAN) | CALC_REACT_RESIDUAL;
+    simInfo.flags      = ((ctx.orderStep == 0) ? ANALYSIS_DC : ANALYSIS_TRAN) | CALC_RESIST_RESIDUAL | CALC_REACT_RESIDUAL;
 
     osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
 
@@ -580,14 +622,17 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
         dcSolve.at(n) = getSafeExtraValue(dcState, mnaIdx);
     }
 
-    for (uint32_t n = numTerms; n < totalNodes; ++n) {
-        if (*(collapsed + n)) {
-            MnaIndex row = resolveMnaRowIndex(n, assignedExtraRowIdx);
-            if (row.isValid()) {
-                A_c.addValue(row.idx, row.idx, std::complex<double>(1.0, 0.0));
+    if (assignedExtraRowIdx.isValid()) {
+        for (uint32_t n = numTerms; n < totalNodes; ++n) {
+            if (*(collapsed + n)) {
+                MnaIndex unusedRow = MnaIndex::fromExtraRow(assignedExtraRowIdx.idx + static_cast<int>(n - numTerms));
+                if (unusedRow.isValid()) {
+                    A_c.addValue(unusedRow.idx, unusedRow.idx, std::complex<double>(1.0, 0.0));
+                }
             }
         }
     }
+
 
     std::vector<double> dummyState(osdiDesc->num_states, 0.0);
     DefaultOsdiSimParas simEnv(localTempC);
@@ -600,15 +645,15 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
     simInfo.next_state = dummyState.data();
     simInfo.flags      = ANALYSIS_AC | CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN;
 
+    std::vector<double> resistJac;
+    std::vector<double> reactJac;
+    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
+
     uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         stampACPhase1(A_c, omega, dcState, ambientTempCelsius);
         return;
     }
-
-    std::vector<double> resistJac;
-    std::vector<double> reactJac;
-    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
 
     osdiDesc->load_jacobian_resist(instanceData.data(), modelData.data());
     osdiDesc->load_jacobian_react(instanceData.data(), modelData.data(), 1.0);
@@ -639,11 +684,14 @@ void BsimCmgFet::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& 
         const uint32_t numTerms   = osdiDesc->num_terminals;
         const auto* collapsed     = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
 
-        for (uint32_t n = numTerms; n < totalNodes; ++n) {
-            if (*(collapsed + n)) {
-                MnaIndex row = resolveMnaRowIndex(n, extraIdx);
-                if (row.isValid()) {
-                    patterns.push_back({row, row});
+        MnaIndex baseExtra = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
+        if (baseExtra.isValid()) {
+            for (uint32_t n = numTerms; n < totalNodes; ++n) {
+                if (*(collapsed + n)) {
+                    MnaIndex unusedRow = MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(n - numTerms));
+                    if (unusedRow.isValid()) {
+                        patterns.push_back({unusedRow, unusedRow});
+                    }
                 }
             }
         }
@@ -728,6 +776,9 @@ double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex ex
         const int settleIters = hasInternalRows ? 1 : 12;
         const auto* collapsed = reinterpret_cast<const bool*>(instCopy.data() + osdiDesc->collapsed_offset);
 
+        std::vector<double> resistJac, reactJac;
+        bindOsdiJacobianSlots(osdiDesc, instCopy.data(), resistJac, reactJac);
+
         for (int it = 0; it < settleIters; ++it) {
             OsdiSimInfo simInfo{};
             simInfo.paras      = simEnv.paras;
@@ -747,9 +798,6 @@ double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex ex
                 uint32_t nInt = totalNodes - numTerms;
                 std::vector<double> resistRhs(totalNodes, 0.0);
                 osdiDesc->load_residual_resist(instCopy.data(), modCopy.data(), resistRhs.data());
-
-                std::vector<double> resistJac, reactJac;
-                bindOsdiJacobianSlots(osdiDesc, instCopy.data(), resistJac, reactJac);
                 osdiDesc->load_jacobian_resist(instCopy.data(), modCopy.data());
 
                 // Build dense mini-Jacobian for internal nodes (typically 2-4 nodes: di, si, gi)
@@ -803,8 +851,15 @@ double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex ex
         if (canUseOsdi) {
             std::vector<double> resistRhs(totalNodes, 0.0);
             osdiDesc->load_residual_resist(instCopy.data(), modCopy.data(), resistRhs.data());
-            return resistRhs.front(); // Terminal 0 is Drain current
+            double drainCurrent = 0.0;
+            for (uint32_t n = 0; n < totalNodes; ++n) {
+                if (resolveCollapsedOsdiNode(n) == 0) {
+                    drainCurrent += resistRhs.at(n);
+                }
+            }
+            return drainCurrent;
         }
+
     }
 
     // Built-in Phase-1 fallback current evaluation via NetNode getSafeVoltage helper
@@ -853,10 +908,12 @@ void BsimCmgFet::restoreCheckpoint() {
 
 void BsimCmgFet::setValue(double newVth0) {
     params.VTH0 = newVth0;
+    params.rawOverrides["VTH0"] = newVth0;
     if (osdiReady) {
-        setOsdiParamByName("VTH0", newVth0);
+        setupOsdiBuffers();
     }
 }
+
 
 void BsimCmgFet::setAmbientTemperature(double tempC) {
     params.ambientTempCelsius = tempC;
@@ -1024,9 +1081,8 @@ void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::v
     evaluatePhase1Physics(vG - vS, vds, ids, gm, gds, ambientTempCelsius);    
 
     const double nfinScale = static_cast<double>(std::max(1, params.NFIN));
-    std::complex<double> y_gs(0.0, omega * params.CGS0 * nfinScale);
-    std::complex<double> y_gd(0.0, omega * params.CGD0 * nfinScale);
-    if (swapped) std::swap(y_gs, y_gd);
+    const std::complex<double> y_gs(0.0, omega * params.CGS0 * nfinScale);
+    const std::complex<double> y_gd(0.0, omega * params.CGD0 * nfinScale);
 
     const MnaIndex mD = MnaIndex::fromNetNode(swapped ? nS : nD);
     const MnaIndex mG = MnaIndex::fromNetNode(nG);

@@ -1,0 +1,22 @@
+* 1. Power Supplies and Signal Sources
+VCC net_vcc GND 5.0
+
+* PULSE(V1 V2 TD TR TF PW PER)
+* Starts at 5.0V (Q1 OFF, C_Load charged to 5V), drops to 0.0V at t=10us for 40us (Q1 ON)
+VIN net_in GND PULSE(5.0 0.0 10u 100n 100n 40u 100u)
+
+* 2. Digital Control Block (Pulse Switching Stimulus)
+* Syntax: M_Name In1 Out GATE_TYPE
+* Inverts VIN: outputs 0V when VIN=5V (Q1 OFF), and 5V when VIN=0V (Q1 ON)
+M_U1 net_in net_gate NOT
+
+* 3. Transistor Base Drive Network
+R_Base net_gate net_b 1.0k
+
+* 4. Advanced VBIC BJT Common-Emitter Switch Stage
+* Syntax: Q_Name Collector Base Emitter ModelVariant
+Q1 net_out net_b GND NPN
+
+* 5. Pull-Up Network and Dynamic Output Load
+R_PullUp net_vcc net_out 470
+C_Load   net_out GND     10.0n

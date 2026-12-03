@@ -14,7 +14,7 @@
 #include <functional>
 #include <cmath>
 #include <filesystem>
-
+#include <iomanip>
 namespace {
 
 class SpiceExprParser {
@@ -1336,6 +1336,7 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 double pulseTd = 0.0, pulseTr = 1e-12, pulseTf = 1e-12;
                 double pulsePw = 10e-6, pulsePer = 20e-6;
 
+                bool dcExplicit = false;
                 size_t cursor = 3;
                 std::string tok3Lower = tokens.at(cursor);
                 std::transform(tok3Lower.begin(), tok3Lower.end(), tok3Lower.begin(),
@@ -1345,9 +1346,11 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     ++cursor;
                     if (cursor < tokens.size()) {
                         dcVal = evaluateExpression(extractBracedExpr(tokens, cursor));
+                        dcExplicit = true;
                     }
                 } else if (tok3Lower != "ac" && tok3Lower.rfind("pulse", 0) != 0) {
                     dcVal = evaluateExpression(extractBracedExpr(tokens, cursor));
+                    dcExplicit = true;
                 }
 
                 // Scan remaining tokens for AC and/or PULSE(...) specifications
@@ -1415,8 +1418,11 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                         if (pVals.size() >= 6) pulsePw  = pVals[5];
                         if (pVals.size() >= 7) pulsePer = std::max(1e-15, pVals[6]);
 
-                        dcVal = pulseV1; // Initial t=0 DC operating point matches V1
+                        if (!dcExplicit) {
+                            dcVal = pulseV1; // Default t=0 DC operating point matches V1 if no explicit DC value was given
+                        }
                     } else {
+
                         ++cursor;
                     }
                 }
@@ -1631,6 +1637,26 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 }
 
                 netlist.addComponent(std::make_shared<freyalab::LossyTransmissionLine>(compName, nodes, lp));
+            }
+            // =================================================================
+            // VOLTAGE-CONTROLLED VOLTAGE SOURCE (VCVS):
+            //   Ename N+ N- NC+ NC- Gain
+            // =================================================================
+            else if (compTypeIndicator == 'e' && tokens.size() >= 6) {
+                std::vector<NetNode> outNodes = parseNodes(tokens, 2, netlist);
+                size_t gainIdx = 5;
+                double gain = evaluateExpression(extractBracedExpr(tokens, gainIdx));
+
+                std::ostringstream exprOss;
+                exprOss << std::setprecision(15) << gain << " * V(" << tokens.at(3) << "," << tokens.at(4) << ")";
+
+                auto resolver = [this, &netlist](const std::string& rawNode) -> NetNode {
+                    return this->getOrAssignNode(rawNode, netlist);
+                };
+
+                netlist.addComponent(std::make_shared<BehavioralSource>(
+                    compName, outNodes, BehavioralSource::Mode::VOLTAGE, exprOss.str(), paramRegistry, resolver
+                ));
             }
 	    // =================================================================
             // BEHAVIORAL SOURCE PARSING:

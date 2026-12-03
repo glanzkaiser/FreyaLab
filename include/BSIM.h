@@ -107,6 +107,7 @@ private:
 
     void setupOsdiBuffers();
     void setOsdiParamByName(const std::string& paramName, double val);
+    uint32_t resolveCollapsedOsdiNode(uint32_t osdiNodeIdx) const;
     MnaIndex resolveMnaRowIndex(uint32_t osdiNodeIdx, MnaIndex extraIdx) const;
 
     // --- Built-In Phase-1 Analytical Fallback Kernel ---

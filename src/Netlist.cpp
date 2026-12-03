@@ -371,12 +371,11 @@ double Netlist::estimateLocalTruncationError(double dt, double gamma, double rel
     const double termMid  = 1.0 / gamma;
     const double termHist = (1.0 - gamma) / gamma;
 
-    // Derive a dedicated absolute current floor for auxiliary branch/internal rows
-    const double absTolCurrent = absTol * 1e-3;
-
     double maxNormalizedError = 0.0;
 
-    for (int i = 0; i < totalSize; ++i) {
+    // Evaluate TR-BDF2 Local Truncation Error strictly on differential node voltages
+    // (rows >= numNodes are algebraic branch currents like I_Vdd/I_Vin, not integrated states)
+    for (int i = 0; i < numNodes; ++i) {
         MnaIndex row{ i };
         if (!row.isValid()) continue;
 
@@ -390,10 +389,8 @@ double Netlist::estimateLocalTruncationError(double dt, double gamma, double rel
 
         double maxVal = std::max({std::abs(vState), std::abs(vMid), std::abs(vHist)});
 
-        // Enforce distinct dimensional physical floors based on variable types (Voltages vs Currents/Internal)
-        double currentAbsFloor = (row.idx < numNodes) ? absTol : absTolCurrent;
+        double tol = absTol + relTol * maxVal;
 
-        double tol = currentAbsFloor + relTol * maxVal;
         if (tol < 1e-12) {
             tol = 1e-12;
         }
