@@ -213,19 +213,22 @@ void BsimCmgFet::setOsdiParamByName(const std::string& paramName, double val) {
         }
         if (!matched) continue;
 
-        bool isInstance = (kind == PARA_KIND_INST);
-        void* rawPtr = isInstance
-            ? osdiDesc->access(instanceData.data(), modelData.data(), i, ACCESS_FLAG_SET | ACCESS_FLAG_INSTANCE)
-            : osdiDesc->access(nullptr, modelData.data(), i, ACCESS_FLAG_SET);
-
-        if (!rawPtr) continue;
-
         uint32_t baseType = p.flags & PARA_TY_MASK;
-        if (baseType == PARA_TY_REAL) {
-            *reinterpret_cast<double*>(rawPtr) = val;
-        } else if (baseType == PARA_TY_INT) {
-            *reinterpret_cast<int32_t*>(rawPtr) = static_cast<int32_t>(std::llround(val));
+        auto writeTypedVal = [&](void* ptr) {
+            if (!ptr) return;
+            if (baseType == PARA_TY_REAL) {
+                *reinterpret_cast<double*>(ptr) = val;
+            } else if (baseType == PARA_TY_INT) {
+                *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(std::llround(val));
+            }
+        };
+
+        if (kind == PARA_KIND_MODEL) {
+            writeTypedVal(osdiDesc->access(nullptr, modelData.data(), i, ACCESS_FLAG_SET));
+        } else if (kind == PARA_KIND_INST) {
+            writeTypedVal(osdiDesc->access(instanceData.data(), modelData.data(), i, ACCESS_FLAG_SET | ACCESS_FLAG_INSTANCE));
         }
+
     }
 }
 
@@ -236,13 +239,13 @@ void BsimCmgFet::setupOsdiBuffers() {
     instanceData.assign(osdiDesc->instance_size, 0);
 
     // 1. Apply default & geometry parameters before setup_model / setup_instance
-    // BSIM-CMG 112.1.0 uses DEVTYPE (1 = NMOS, -1 = PMOS); keep TYPE as fallback alias
-    const double devPol = params.isNChannel ? 1.0 : -1.0;
-    setOsdiParamByName("DEVTYPE", devPol);
-    setOsdiParamByName("TYPE",    devPol);
+    // BSIM-CMG 112.1.0 uses DEVTYPE (1 = NMOS, 0 = PMOS); legacy BSIM uses TYPE (1 = NMOS, -1 = PMOS)
+    setOsdiParamByName("DEVTYPE", params.isNChannel ? 1.0 : 0.0);
+    setOsdiParamByName("TYPE",    params.isNChannel ? 1.0 : -1.0);
     setOsdiParamByName("GEOMOD",  static_cast<double>(static_cast<int>(params.geomod)));
     setOsdiParamByName("L",       params.L);
     setOsdiParamByName("TFIN",    params.TFIN);
+    setOsdiParamByName("TSHEET",  params.TFIN);   // BSIM-CMG GEOMOD=2 nanosheet thickness parameter
     setOsdiParamByName("HFIN",    params.HFIN);
     setOsdiParamByName("WSHEET",  params.WSHEET);
     setOsdiParamByName("NFIN",    static_cast<double>(params.NFIN));
@@ -252,10 +255,18 @@ void BsimCmgFet::setupOsdiBuffers() {
     setOsdiParamByName("U0",      params.U0);
     setOsdiParamByName("VSAT",    params.VSAT);
     setOsdiParamByName("PCLM",    params.PCLM);
-    // Only override VTH0 if explicitly requested (otherwise use BSIM-CMG's calibrated PHIG workfunction)
-    if (params.rawOverrides.count("VTH0")) {
-        setOsdiParamByName("VTH0", params.VTH0);
+
+    // BSIM-CMG 112.1.0 controls threshold voltage via gate workfunction PHIG (in eV), not VTH0.
+    // Convert VTH0 -> PHIG when PHIG is not explicitly specified in the .MODEL card:
+    // Silicon conduction band edge ~ 4.05 eV (NMOS), valence band edge ~ 5.21 eV (PMOS).
+    if (!params.rawOverrides.count("PHIG")) {
+        double vthTarget = std::abs(params.VTH0);
+        double mappedPhig = params.isNChannel
+            ? (4.05 + vthTarget)   // e.g., VTH0 = +0.28 V -> PHIG = 4.33 eV
+            : (5.21 - vthTarget);  // e.g., VTH0 = -0.28 V -> PHIG = 4.93 eV
+        setOsdiParamByName("PHIG", mappedPhig);
     }
+
     // Default intrinsic channel contacts (eliminates floating internal series nodes unless overridden)
     setOsdiParamByName("RDSW",     0.0);
     setOsdiParamByName("RSW",      0.0);
@@ -265,10 +276,20 @@ void BsimCmgFet::setupOsdiBuffers() {
 
     for (const auto& kv : params.rawOverrides) {
         setOsdiParamByName(kv.first, kv.second);
+        if (kv.first == "TFIN" && !params.rawOverrides.count("TSHEET")) {
+            setOsdiParamByName("TSHEET", kv.second);
+        }
     }
 
+    // Ensure polarity and geometry mode remain consistent with resolved model type
+    setOsdiParamByName("DEVTYPE", params.isNChannel ? 1.0 : 0.0);
+    setOsdiParamByName("TYPE",    params.isNChannel ? 1.0 : -1.0);
+    if (!params.rawOverrides.count("GEOMOD")) {
+        setOsdiParamByName("GEOMOD", static_cast<double>(static_cast<int>(params.geomod)));
+    }
 
     double tempKelvin = params.ambientTempCelsius + 273.15;
+
     DefaultOsdiSimParas simEnv(params.ambientTempCelsius);
 
     // 2. Initialize OSDI v0.4 Model
@@ -316,6 +337,8 @@ void BsimCmgFet::setupOsdiBuffers() {
     iCapHistN.assign(osdiDesc->num_nodes, 0.0);
     qHistNCheckpoint.assign(osdiDesc->num_nodes, 0.0);
     iCapHistNCheckpoint.assign(osdiDesc->num_nodes, 0.0);
+
+    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
 
     osdiReady = true;
 }
@@ -429,11 +452,11 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     const std::vector<double>& prevState = (ctx.orderStep == 2) ? stateHistNc : stateHistN;
 
     double alpha = 0.0;
-    uint32_t simFlags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN | CALC_RESIST_LIM_RHS;
+    uint32_t simFlags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN;
     if (ctx.orderStep == 0) {
         simFlags |= ANALYSIS_DC;
     } else {
-        simFlags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | CALC_REACT_LIM_RHS;
+        simFlags |= ANALYSIS_TRAN | CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN;
         if (ctx.orderStep == 1) {
             alpha = 2.0 / std::max(TR_GAMMA * ctx.dt, 1e-18);
         } else {
@@ -456,12 +479,11 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     simInfo.next_state = currentState.data();
     simInfo.flags      = simFlags;
 
-    // Bind Jacobian slots inside instanceData BEFORE calling eval()
-    std::vector<double> resistJac;
-    std::vector<double> reactJac;
-    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
+    std::fill(resistJac.begin(), resistJac.end(), 0.0);
+    std::fill(reactJac.begin(), reactJac.end(), 0.0);
 
     uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
+
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         stampPhase1(ctx);
         return;
@@ -645,11 +667,13 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
     simInfo.next_state = dummyState.data();
     simInfo.flags      = ANALYSIS_AC | CALC_RESIST_JACOBIAN | CALC_REACT_JACOBIAN;
 
-    std::vector<double> resistJac;
-    std::vector<double> reactJac;
-    bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
+    // Reuse member buffers (this->resistJac / this->reactJac) already bound to instanceData
+    // Avoids leaving dangling Jacobian pointers inside instanceData after stampAC returns
+    std::fill(resistJac.begin(), resistJac.end(), 0.0);
+    std::fill(reactJac.begin(), reactJac.end(), 0.0);
 
     uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
+
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         stampACPhase1(A_c, omega, dcState, ambientTempCelsius);
         return;

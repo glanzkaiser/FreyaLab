@@ -1,23 +1,18 @@
+#include "freyalab/CircuitComponents.h"
 #include "freyalab/Netlist.h"
 #include "freyalab/DCCircuit.h"
-#include "freyalab/ACCircuit.h"
-#include "freyalab/PulseCircuit.h"
-#include "freyalab/FileParser.h"
-#include "freyalab/CircuitComponents.h"
-
-#include <algorithm>
 #include <iomanip>
 #include <iostream>
 #include <memory>
-#include <string>
-#include <utility>
 #include <vector>
 
+// Helper implementation to inspect the assembled CSR matrix during debug views
 void printFullLinearSystem(Netlist& netlist) {
     int size = netlist.getTotalSystemSize();
     const CsrMatrix& G = netlist.getGMatrix();
     const std::vector<double>& B = netlist.getBVector();
 
+    // Reconstruct dense layout from CSR representation vectors for debugging visualization
     std::vector<std::vector<double>> denseG(size, std::vector<double>(size, 0.0));
     for (int r = 0; r < size; ++r) {
         int start = G.rowPointers[r];
@@ -53,172 +48,101 @@ void printFullLinearSystem(Netlist& netlist) {
     std::cout << "========================================================================================\n";
 }
 
-void printUsage() {
-    std::cout << "========================================================================\n"
-              << "              SPICE Engine (TR-BDF2 + VBIC Left-Looking LU)             \n"
-              << "========================================================================\n"
-              << "Usage: ./spice_solver <netlist.txt> <mode> [options]\n\n"
-              << "Available Execution Modes:\n"
-              << "  --dc-op        : Run static DC Operating Point analysis\n"
-              << "  --dc-sweep     : Run DC Parametric Source Sweep analysis\n"
-              << "                   Requires: <src_name> <start> <stop> <step>\n"
-              << "  --ac-trans     : Run AC Time-Domain Transient Waveform simulation\n"
-              << "                   Requires: <input_node> <output_node>\n"
-              << "  --ac-sweep     : Run phasor small-signal Frequency AC Sweep (Bode Data)\n"
-              << "                   Requires: <start_freq> <stop_freq> <points>\n"
-              << "  --pulse-trans  : Run high-speed Pulse Transient switching analysis\n"
-              << "                   Optional: <input_node> <output_node>\n"
-              << "========================================================================\n";
-}
-
-int main(int argc, char* argv[]) {
-    if (argc < 3) {
-        printUsage();
-        return 1;
-    }
-
-    // KUNCI PERBAIKAN: Menggunakan indeks eksplisit [1] dan [2] untuk argumen dasar
-    std::string netlistFile = argv[1];
-    std::string runMode = argv[2];
-    std::transform(runMode.begin(), runMode.end(), runMode.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    Netlist netlist;
-    FileParser parser;
+int main() {
     try {
-        std::cout << "Parsing netlist schema target file: " << netlistFile << "..." << std::endl;
-        parser.parseNetlistFile(netlistFile, netlist);
+        std::cout << "[INFO]: Initializing MNA Simulation Engine Framework Components Layer...\n";
+        Netlist circuitNetlist;
 
-        std::cout << "Locking circuit network graph matrix coordinates..." << std::endl;
-        netlist.buildSparsityPattern();
+        // ==========================================
+        // 1. INDEPENDENT ACTIVE SOURCE EMITTERS
+        // ==========================================
+        // V1 1 0 DC 5.0
+        circuitNetlist.addComponent(std::make_shared<VoltageSource>("V1", std::vector<NetNode>{{1}, {0}}, 5.0));
+        // V2 2 0 DC 2.5
+        circuitNetlist.addComponent(std::make_shared<VoltageSource>("V2", std::vector<NetNode>{{2}, {0}}, 2.5));
 
-        std::cout << "Matrix Equation Allocation complete. Total system size: "
-                  << netlist.getTotalSystemSize() << "x" << netlist.getTotalSystemSize() << std::endl;
+        // ==========================================
+        // 2. SIGNAL ROUTING & CURRENT BIAS CORRIDORS
+        // ==========================================
+        // R1 1 3 10k
+        circuitNetlist.addComponent(std::make_shared<Resistor>("R1", std::vector<NetNode>{{1}, {3}}, 10000.0));
+        // R2 1 4 1.2k
+        circuitNetlist.addComponent(std::make_shared<Resistor>("R2", std::vector<NetNode>{{1}, {4}}, 1200.0));
+        // R3 2 3 1k
+        circuitNetlist.addComponent(std::make_shared<Resistor>("R3", std::vector<NetNode>{{2}, {3}}, 1000.0));
 
-    } catch (const std::exception& e) {
-        std::cerr << "Fatal Initialization Error: " << e.what() << std::endl;
-        return 1;
-    }
+        // ==========================================
+        // 3. ADVANCED ACTIVE VERTICAL BIPOLAR TRANSISTOR
+        // ==========================================
+        // Q1 4 3 0 npn -> Collector=4, Base=3, Emitter=0
+        circuitNetlist.addComponent(std::make_shared<VbicBjtAdvanced>("Q1", std::vector<NetNode>{{4}, {3}, {0}}, true));
 
-    try {
-        // ---------------------------------------------------------------------
-        // MODE A: DC OPERATING POINT ANALYSIS
-        // ---------------------------------------------------------------------
-        if (runMode == "--dc-op") {
-            std::vector<double> dummyState(netlist.getTotalSystemSize(), 0.0);
+        // ==========================================
+        // 4. HIGH-FREQUENCY FILTER CIRCUITS
+        // ==========================================
+        // C1 4 5 4.7u -> (Open-circuit during pure static DC OP operating sweeps)
+        circuitNetlist.addComponent(std::make_shared<Capacitor>("C1", std::vector<NetNode>{{4}, {5}}, 4.7e-6));
+        // L1 5 0 10m -> (Short-circuit structural row request in DC solver mode)
+        circuitNetlist.addComponent(std::make_shared<Inductor>("L1", std::vector<NetNode>{{5}, {0}}, 10e-3));
+        // R4 5 0 50
+        circuitNetlist.addComponent(std::make_shared<Resistor>("R4", std::vector<NetNode>{{5}, {0}}, 50.0));
 
-            MnaMatrixContext peekCtx{
-                netlist.getGMatrix(),
-                netlist.getBVector(),
-                &dummyState,
-                &netlist.getHistoricV(),
-                &netlist.getMidpointV(),
-                0.0,        // time
-                1e-6,       // dt
-                0,          // orderStep: DC operating point
-                MnaIndex{}
-            };
+        // ==========================================
+        // 5. SOLID-STATE CLAMPING PROTECTION RING & MOSFET
+        // ==========================================
+        // D1 4 1 -> Anode=4, Cathode=1
+        circuitNetlist.addComponent(std::make_shared<Diode>("D1", std::vector<NetNode>{{4}, {1}}));
+        // M1 5 4 0 nmos -> Drain=5, Gate=4, Source=0
+        circuitNetlist.addComponent(std::make_shared<Mosfet>("M1", std::vector<NetNode>{{5}, {4}, {0}}, true));
 
-            netlist.inspectComponents([&peekCtx](Component& comp, MnaIndex extraIdx) {
-                peekCtx.assignedExtraIdx = extraIdx;
-                comp.stamp(peekCtx);
-            });
+        // --- STEP 1: Topological Matrix Grid Alignment & Pattern Compilation ---
+        circuitNetlist.buildSparsityPattern();
 
-            printFullLinearSystem(netlist);
+        // --- STEP 2: Execute Prototype Baseline Stamping Pass for Structural Peeking ---
+        CsrMatrix& G = circuitNetlist.getGMatrix();
+        std::vector<double>& B = circuitNetlist.getBVector();
+        std::vector<double>& stateV = circuitNetlist.getStateV();
 
-            DCCircuit dcAnalyzer(netlist);
-            dcAnalyzer.runOperatingPointAnalysis();
+        G.zero();
+        std::fill(B.begin(), B.end(), 0.0);
+        std::fill(stateV.begin(), stateV.end(), 0.0);
+
+        MnaMatrixContext initialPeekCtx{
+            G,
+            B,
+            &stateV,
+            &circuitNetlist.getHistoricV(),
+            &circuitNetlist.getMidpointV(),
+            0.0,
+            1e-6,
+            0,
+            MnaIndex{}
+        };
+
+        circuitNetlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            initialPeekCtx.assignedExtraIdx = extraIdx;
+            comp.stamp(initialPeekCtx);
+        });
+
+        // Output structural layout allocations snapshot
+        printFullLinearSystem(circuitNetlist);
+
+        // --- STEP 3: Instantiate Core DC Solver Domain Block & Run Convergence Analysis ---
+        DCCircuit dcSolver(circuitNetlist);
+        dcSolver.runOperatingPointAnalysis();
+
+        // --- STEP 4: Safe Node Voltage Summary via Type-Safe NetNode Helper ---
+        const std::vector<double>& finalState = circuitNetlist.getCurrentState();
+        std::cout << "Converged Node Voltages:\n";
+        for (int n = 1; n <= circuitNetlist.getNumNodes(); ++n) {
+            NetNode node{n};
+            std::cout << "  V(Node_" << node.id << ") = "
+                      << std::fixed << std::setprecision(6)
+                      << getSafeVoltage(finalState, node) << " V\n";
         }
-        // ---------------------------------------------------------------------
-        // MODE B: DC PARAMETRIC SOURCE SWEEP ANALYSIS
-        // ---------------------------------------------------------------------
-        else if (runMode == "--dc-sweep") {
-            if (argc < 7) {
-                std::cerr << "Error: --dc-sweep requires: <source_name> <start> <stop> <step>\n";
-                return 1;
-            }
-            // KUNCI PERBAIKAN: Mengindeks array posisi 3, 4, 5, dan 6 secara berurutan
-            std::string srcName = argv[3];
-            double startVal = std::stod(argv[4]);
-            double stopVal  = std::stod(argv[5]);
-            double stepVal  = std::stod(argv[6]);
 
-            DCCircuit dcAnalyzer(netlist);
-            dcAnalyzer.runDcSweepAnalysis(srcName, startVal, stopVal, stepVal);
-        }
-        // ---------------------------------------------------------------------
-        // MODE C: AC TIME-DOMAIN TRANSIENT SIMULATION
-        // ---------------------------------------------------------------------
-        else if (runMode == "--ac-trans") {
-            if (argc < 5) {
-                std::cerr << "Error: --ac-trans requires: <input_node_idx> <output_node_idx>\n";
-                return 1;
-            }
-            // KUNCI PERBAIKAN: Mengindeks array posisi 3 dan 4 untuk nomor node
-            NetNode inNode{ std::stoi(argv[3]) };
-            NetNode outNode{ std::stoi(argv[4]) };
-
-            ACCircuit acAnalyzer(netlist);
-            if (!acAnalyzer.isAcCircuit()) {
-                std::cout << "Warning: Engine detected no dynamic states or AC sources.\n";
-            }
-
-            AcSimulationOptions transOptions;
-            transOptions.startTime = 0.0;
-            transOptions.stopTime  = 5e-3;  // 5 ms
-            transOptions.initialDt = 1e-6;  // 1 us
-            transOptions.minDt     = 1e-12; // 1 ps
-            transOptions.maxDt     = 1e-4;  // 100 us
-
-            acAnalyzer.runTransientWaveformAnalysis(transOptions, inNode, outNode);
-        }
-        // ---------------------------------------------------------------------
-        // MODE D: SMALL-SIGNAL AC FREQUENCY SWEEP (BODE PLOT)
-        // ---------------------------------------------------------------------
-        else if (runMode == "--ac-sweep") {
-            if (argc < 6) {
-                std::cerr << "Error: --ac-sweep requires: <start_freq> <stop_freq> <points>\n";
-                return 1;
-            }
-            // KUNCI PERBAIKAN: Mengindeks array posisi 3, 4, dan 5 untuk variabel reaktif
-            double startFreq = std::stod(argv[3]);
-            double stopFreq  = std::stod(argv[4]);
-            int pointsCount  = std::stoi(argv[5]);
-
-            ACCircuit acAnalyzer(netlist);
-            acAnalyzer.runFrequencySweepAnalysis(startFreq, stopFreq, pointsCount);
-        }
-        // ---------------------------------------------------------------------
-        // MODE E: PULSE TRANSIENT SWITCHING ANALYSIS
-        // ---------------------------------------------------------------------
-        else if (runMode == "--pulse-trans") {
-            PulseCircuit pulseAnalyzer(netlist);
-            if (!pulseAnalyzer.isPulseCircuit()) {
-                std::cout << "Warning: Engine detected no active nonlinear switching devices.\n";
-            }
-
-            PulseSimulationOptions pulseOpts;
-            std::vector<std::pair<NetNode, NetNode>> monitorPairs;
-
-            if (argc >= 5) {
-                // KUNCI PERBAIKAN: Mengindeks array posisi 3 dan 4 untuk pemantau pulsa transien
-                NetNode inNode{ std::stoi(argv[3]) };
-                NetNode outNode{ std::stoi(argv[4]) };
-                monitorPairs.push_back({inNode, NetNode{0}});
-                monitorPairs.push_back({outNode, NetNode{0}});
-            } else {
-                pulseAnalyzer.autoGenerateMonitorPairs(monitorPairs);
-            }
-
-            pulseAnalyzer.runPulseTransientAnalysis(pulseOpts, monitorPairs);
-        }
-        else {
-            std::cerr << "Error: Unknown execution mode '" << runMode << "'\n";
-            printUsage();
-            return 1;
-        }
-    } catch (const std::exception& e) {
-        std::cerr << "Simulation Execution Error: " << e.what() << std::endl;
+    } catch (const std::exception& error) {
+        std::cerr << "\n[FATAL SYSTEM RUNTIME CORRUPTION]: " << error.what() << "\n";
         return 1;
     }
 

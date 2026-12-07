@@ -103,6 +103,8 @@ private:
     std::vector<double> iCapHistN;        // I_{cap, n} at t_n
     std::vector<double> qHistNCheckpoint;
     std::vector<double> iCapHistNCheckpoint;
+    std::vector<double> resistJac;        // Persistent OSDI resistive Jacobian slots
+    std::vector<double> reactJac;         // Persistent OSDI reactive Jacobian slots
     bool osdiReady = false;
 
     void setupOsdiBuffers();

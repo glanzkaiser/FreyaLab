@@ -94,15 +94,25 @@ int main() {
     // 3. RUN PULSE HIGH-SPEED TRANSIENT ANALYSIS (TR-BDF2)
     // =================================================================
     std::cout << "\n[PULSE TRANSIENT] Initializing two-stage composite integration engine...\n";
-    PulseCircuit pulseEngine(circuitWorkspace);
+
+    // Build a clean Netlist instance so the 10.0V end-of-sweep state from Stage 1 does not corrupt t=0
+    Netlist pulseWorkspace;
+    FileParser pulseParser;
+    pulseParser.parseNetlistFile(netlistFilename, pulseWorkspace);
+    pulseWorkspace.buildSparsityPattern();
+
+    PulseCircuit pulseEngine(pulseWorkspace);
 
     if (pulseEngine.isPulseCircuit()) {
         PulseSimulationOptions pulseOptions;
-        pulseOptions.startTime = 0.0;
-        pulseOptions.stopTime  = 100e-6;   // 100 microseconds total simulation horizon
-        pulseOptions.initialDt = 10e-9;    // 10 nanoseconds starting step size
-        pulseOptions.minDt     = 1e-12;    // 1 picosecond adaptive timestep floor boundary
-        pulseOptions.maxDt     = 1e-6;     // 1 microsecond timestep ceiling capping
+        pulseOptions.startTime     = 0.0;
+        pulseOptions.stopTime      = 100e-6;   // 100 microseconds total simulation horizon
+        pulseOptions.initialDt     = 10e-9;    // 10 nanoseconds starting step size
+        pulseOptions.minDt         = 1e-12;    // 1 picosecond adaptive timestep floor boundary
+        pulseOptions.maxDt         = 1e-6;     // 1 microsecond timestep ceiling capping
+        pulseOptions.relTol        = 1e-3;
+        pulseOptions.absTol        = 1e-6;
+        pulseOptions.maxIterations = 50;
 
         // Automated scanning gathers Cause/Effect NetNodes and binds measurements relative to Ground (NetNode{0})
         std::vector<std::pair<NetNode, NetNode>> monitorPairs;
@@ -112,6 +122,7 @@ int main() {
     } else {
         std::cout << "[Pulse Engine] Skip: No active non-linear switching devices discovered.\n";
     }
+
 
     std::cout << "====================================================================\n";
     std::cout << "SIMULATION SUCCESSFUL: All waveform output CSV streams locked onto disk.\n";

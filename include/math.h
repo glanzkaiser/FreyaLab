@@ -7,7 +7,7 @@
 
 // High-performance Real Compressed Sparse Row (CSR) Storage
 struct CsrMatrix {
-    int numRows;
+    int numRows = 0;
     std::vector<double> values;
     std::vector<int> colIndices;
     std::vector<int> rowPointers; // Size: numRows + 1
@@ -16,11 +16,12 @@ struct CsrMatrix {
     void initialize(int rows, const std::vector<std::pair<int, int>>& sparsityPattern);
     void zero();
     void addValue(int row, int col, double val);
+    std::vector<double> multiply(const std::vector<double>& x) const;
 };
 
 // High-performance Complex Compressed Sparse Row (CSR) Storage
 struct CsrMatrixComplex {
-    int numRows;
+    int numRows = 0;
     std::vector<std::complex<double>> values;
     std::vector<int> colIndices;
     std::vector<int> rowPointers; // Size: numRows + 1
@@ -28,6 +29,7 @@ struct CsrMatrixComplex {
     void initializeFromPattern(const CsrMatrix& referenceMatrix);
     void zero();
     void addValue(int row, int col, const std::complex<double>& val);
+    std::vector<std::complex<double>> multiply(const std::vector<std::complex<double>>& x) const;
 };
 
 // Advanced Numerical Linear Algebra & SPICE Limiting Solvers
@@ -43,8 +45,7 @@ public:
     static bool luFactorizeComplex(const CsrMatrixComplex& A, CsrMatrixComplex& L, CsrMatrixComplex& U, std::vector<int>& P);
     static std::vector<std::complex<double>> luSolveComplex(const CsrMatrixComplex& L, const CsrMatrixComplex& U, const std::vector<int>& P, const std::vector<std::complex<double>>& B);
     static void gpDfsComplex(int j, const std::vector<std::vector<int>>& u_rows_cols, 
-                         std::vector<bool>& visited, std::vector<int>& xi, int& top, int i);
-
+                             std::vector<bool>& visited, std::vector<int>& xi, int& top, int i);
 
     // --- SPICE Non-linear Voltage Limiting (Modified PN Junction Limiting) ---
     static double pnjlim(double vnew, double vold, double vt, double vcrit);

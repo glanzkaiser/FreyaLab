@@ -8,14 +8,16 @@
 
 struct PulseSimulationOptions {
     double startTime = 0.0;
-    double stopTime = 200e-6;   // 200 us default time window
-    double initialDt = 10e-9;   // 10 ns initial time step size
-    double minDt = 1e-12;       // 1 ps timestep floor limit
-    double maxDt = 1e-6;        // 1 us timestep ceiling capping
+    double stopTime = 200e-6;          // 200 us default time window
+    double initialDt = 10e-9;          // 10 ns initial time step size
+    double minDt = 1e-12;              // 1 ps timestep floor limit
+    double maxDt = 1e-6;               // 1 us timestep ceiling capping
     double relTol = 1e-3;
     double absTol = 1e-6;
     int maxIterations = 20;
+    bool useInitialConditions = false; // Bypass static DC OP when .TRAN specifies UIC
 };
+
 
 class PulseCircuit {
 private:

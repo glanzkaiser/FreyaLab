@@ -13,6 +13,10 @@ constexpr double Q_ELECTRON     = 1.602176634e-19; // C (exact SI)
 constexpr double T_NOMINAL_K    = 300.15; // 27.0 °C
 constexpr double V_THERMAL_300K = (K_BOLTZMANN * T_NOMINAL_K) / Q_ELECTRON; // ~0.02586492 V
 
+namespace {
+constexpr double PI = 3.14159265358979323846;
+}
+
 // ============================================================================
 // 1. RESISTOR PRIMITIVE
 // ============================================================================
@@ -171,10 +175,12 @@ void Diode::stamp(MnaMatrixContext& ctx) {
     double vt = N * vtBase;
     double vcrit = vt * std::log(vt / (std::sqrt(2.0) * safeIs));
 
-    // 3. Compute limited voltage drop for exponential overflow safety and save NR history
+    // 3. Compute limited voltage drop for exponential overflow safety and save NR history (committed steps only)
     double vd_lim = CircuitMath::pnjlim(vd_true, vold, vt, vcrit);
-    lastVd = vd_lim;
-    hasNrHistory = true;
+    if (!ctx.isTrialEvaluation) {
+        lastVd = vd_lim;
+        hasNrHistory = true;
+    }
 
     // 4. Compute Shockley static conduction equations + gmin shunt consistently at vd_lim
     constexpr double gmin = 1e-12;
@@ -498,7 +504,6 @@ void Diode::updateHistory(const MnaMatrixContext& ctx) {
         icap_hist_n = icap;
     }
 }
-
 
 void Diode::resetState() {
     lastVd = 0.0;
@@ -1135,103 +1140,7 @@ void Mosfet::stamp(MnaMatrixContext& ctx) {
         }
     }
 }
-/*
-void Mosfet::stamp(MnaMatrixContext& ctx) {
-    // 1. Structural Layer Guard: Ensure all 3 multi-terminal pins are present
-    if (nodes.size() < 3) return;
 
-    NetNode nD_working = nodes[0]; // Physical Drain NetNode
-    NetNode nG_working = nodes[1]; // Physical Gate NetNode
-    NetNode nS_working = nodes[2]; // Physical Source NetNode
-
-    // 2. Safely sample contemporary absolute node voltages via bounds-checked NetNode helper
-    double vD = 0.0;
-    double vG = 0.0;
-    double vS = 0.0;
-
-    if (ctx.currentIterV) {
-        vD = getSafeVoltage(ctx.currentIterV, nD_working);
-        vG = getSafeVoltage(ctx.currentIterV, nG_working);
-        vS = getSafeVoltage(ctx.currentIterV, nS_working);
-    }
-
-    // 3. Polarity Normalization (+1 for NMOS, -1 for PMOS)
-    const double pol = isNChannel ? 1.0 : -1.0;
-    vD *= pol;
-    vG *= pol;
-    vS *= pol;
-
-    // 4. Temperature scaling for mobility beta(T) and threshold voltage vt0(T)
-    constexpr double T0  = 300.15;      // Nominal 27°C in Kelvin
-    constexpr double TCV = -1.5e-3;     // Threshold temperature coefficient (-1.5 mV/K)
-    constexpr double BEX = -1.5;        // Mobility temperature exponent
-
-    double T = getEffectiveTempC(ctx.ambientTempCelsius) + 273.15;
-    double tempRatio = std::max(T / T0, 0.1);
-    double betaTemp  = beta * std::pow(tempRatio, BEX);
-    double vt0Temp   = std::max(0.05, vt0 + TCV * (T - T0));
-
-    // 5. Handle Bidirectional Operating Modes (Symmetric Drain-Source Swapping)
-    double vds = vD - vS;
-    if (vds < 0.0) {
-        std::swap(nD_working, nS_working);
-        std::swap(vD, vS);
-        vds = -vds;
-    }
-
-    // Compute gate overdrive voltage in the normalized working frame
-    double vgs = vG - vS;
-    double vov = vgs - vt0Temp;
-
-    constexpr double gmin = 1e-12; // Minimum floor conductance for matrix conditioning
-    double ids = 0.0;
-    double gm  = 0.0;
-    double gds = 0.0;
-
-    // 6. Piecewise Evaluation of the Shichman-Hodges Square-Law Model
-    if (vov > 0.0) {
-        double lambdaTerm = 1.0 + lambda * vds;
-        if (vds < vov) {
-            // Linear / Triode Operating Region
-            ids = betaTemp * (vov * vds - 0.5 * vds * vds) * lambdaTerm;
-            gm  = betaTemp * vds * lambdaTerm;
-            gds = betaTemp * (vov - vds) * lambdaTerm + betaTemp * (vov * vds - 0.5 * vds * vds) * lambda;
-        } else {
-            // Saturation / Active Pinch-Off Operating Region
-            ids = 0.5 * betaTemp * vov * vov * lambdaTerm;
-            gm  = betaTemp * vov * lambdaTerm;
-            gds = 0.5 * betaTemp * vov * vov * lambda;
-        }
-    }
-
-    // Add physical gmin drain-source leakage shunt consistently so gds == d(ids)/d(vds)
-    ids += gmin * vds;
-    gds += gmin;
-
-    // Norton equivalent compensation current converted back to physical terminal polarity
-    double ieq = pol * (ids - gm * vgs - gds * vds);
-
-    // 7. Translate 1-based NetNodes into 0-based MnaIndices (trapping Ground automatically)
-    MnaIndex mD = MnaIndex::fromNetNode(nD_working);
-    MnaIndex mG = MnaIndex::fromNetNode(nG_working);
-    MnaIndex mS = MnaIndex::fromNetNode(nS_working);
-
-    // 8. Multi-Terminal Jacobian Conductance & Bounds-Checked RHS Injection
-    if (mD.isValid()) {
-        ctx.G.addValue(mD.idx, mD.idx,  gds);
-        if (mG.isValid()) ctx.G.addValue(mD.idx, mG.idx,  gm);
-        if (mS.isValid()) ctx.G.addValue(mD.idx, mS.idx, -(gm + gds));
-        addSafeRhs(ctx.B, mD, -ieq); // Current leaving working Drain
-    }
-
-    if (mS.isValid()) {
-        ctx.G.addValue(mS.idx, mS.idx,  (gm + gds));
-        if (mD.isValid()) ctx.G.addValue(mS.idx, mD.idx, -gds);
-        if (mG.isValid()) ctx.G.addValue(mS.idx, mG.idx, -gm);
-        addSafeRhs(ctx.B, mS, ieq);   // Current entering working Source
-    }
-}
-*/
 void Mosfet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
                      double omega, const std::vector<double>& dcState,
                      double ambientTempCelsius) {
@@ -1546,10 +1455,12 @@ void VbicBjtAdvanced::stamp(MnaMatrixContext& ctx) {
     double vbe_lim = CircuitMath::pnjlim(vbe, vold_be, vt, vcrit_f);
     double vbc_lim = CircuitMath::pnjlim(vbc, vold_bc, vtr, vcrit_r);
 
-    // Update NR history for the next Newton iteration
-    lastVbe = vbe_lim;
-    lastVbc = vbc_lim;
-    hasNrHistory = true;
+    // Update NR history for the next Newton iteration (committed steps only)
+    if (!ctx.isTrialEvaluation) {
+        lastVbe = vbe_lim;
+        lastVbc = vbc_lim;
+        hasNrHistory = true;
+    }
 
     // 5. Physical Carrier Transport Calculations with safe exponent bounding
     double exp_vbe = std::exp(std::min(vbe_lim / vt, 40.0));
@@ -2172,24 +2083,10 @@ void VoltageSource::stamp(MnaMatrixContext& ctx) {
     // Hard allocation for the branch diagonal grid point to secure solver structural integrity
     ctx.G.addValue(idx.idx, idx.idx, 0.0);
 
-    // 3. Evaluate instantaneous waveform voltage (DC operating point vs. transient PULSE)
+    // 3. Evaluate instantaneous waveform voltage (DC operating point vs. transient waveforms)
     double instantV = value;
-    if (isPulse && ctx.orderStep > 0) {
-        if (ctx.time <= pulseTd) {
-            instantV = pulseV1;
-        } else {
-            double tCycle = std::fmod(ctx.time - pulseTd, pulsePer);
-            if (tCycle < pulseTr) {
-                instantV = pulseV1 + (pulseV2 - pulseV1) * (tCycle / pulseTr);
-            } else if (tCycle < pulseTr + pulsePw) {
-                instantV = pulseV2;
-            } else if (tCycle < pulseTr + pulsePw + pulseTf) {
-                double tFall = tCycle - (pulseTr + pulsePw);
-                instantV = pulseV2 + (pulseV1 - pulseV2) * (tFall / pulseTf);
-            } else {
-                instantV = pulseV1;
-            }
-        }
+    if (ctx.orderStep > 0) {
+        instantV = evaluateVoltageAtTime(ctx.time, false);
     }
 
     // Bounds-checked absolute assignment to the branch constitutive RHS row:
@@ -2268,54 +2165,78 @@ void VoltageSource::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<doub
 }
 
 double VoltageSource::getNextBreakpoint(double t) const {
-    if (!isPulse) {
-        return std::numeric_limits<double>::infinity();
-    }
+    const SourceType activeType = getSourceType();
 
-    // Small tolerance to avoid getting stuck on a breakpoint we already reached
+    // Small relative tolerance to avoid getting stuck on a breakpoint we already reached
     // due to floating-point rounding in the solver's time accumulator.
-    const double eps = std::max(1e-15, 1e-12 * std::abs(t));
+    const double eps = std::max(2e-15, 1e-12 * std::abs(t));
 
-    // 1. Before initial delay (TD): the very first corner is t = TD
-    if (t < pulseTd - eps) {
-        return pulseTd;
-    }
-
-    // 2. Determine which period cycle we are currently in
-    double timeSinceTd = t - pulseTd;
-    double cycleIdx = 0.0;
-    int maxOffset = 0;
-    if (pulsePer > 0.0) {
-        maxOffset = 1;
-        if (timeSinceTd > 0.0) {
-            cycleIdx = std::floor(timeSinceTd / pulsePer);
-        }
-    }
-
-    // Check current cycle (and the following cycle if periodic)
-    for (int offset = 0; offset <= maxOffset; ++offset) {
-        double cycleStart = pulseTd + (cycleIdx + offset) * pulsePer;
-
-        // The 4 transition corners within a single SPICE PULSE period:
-        // t0: Start of rising edge  (V1 -> V2)
-        // t1: End of rising edge    (reaches V2)
-        // t2: Start of falling edge (V2 -> V1)
-        // t3: End of falling edge   (reaches V1)
-        const double edges[4] = {
-            cycleStart,
-            cycleStart + pulseTr,
-            cycleStart + pulseTr + pulsePw,
-            cycleStart + pulseTr + pulsePw + pulseTf
-        };
-
-        for (double edgeTime : edges) {
-            if (edgeTime > t + eps) {
-                return edgeTime;
+    switch (activeType) {
+        case SourceType::PULSE: {
+            // 1. Before initial delay (TD): the very first corner is t = TD
+            if (t < pulseTd - eps) {
+                return pulseTd;
             }
-        }
-    }
 
-    return std::numeric_limits<double>::infinity();
+            // 2. Determine which period cycle we are currently in
+            double timeSinceTd = t - pulseTd;
+            double cycleIdx = 0.0;
+            int maxOffset = 0;
+            if (pulsePer > 0.0) {
+                maxOffset = 1;
+                if (timeSinceTd > 0.0) {
+                    cycleIdx = std::floor(timeSinceTd / pulsePer);
+                }
+            }
+
+            // Check current cycle (and the following cycle if periodic)
+            for (int offset = 0; offset <= maxOffset; ++offset) {
+                double cycleStart = pulseTd + (cycleIdx + offset) * pulsePer;
+
+                // The 4 transition corners within a single SPICE PULSE period:
+                // t0: Start of rising edge  (V1 -> V2)
+                // t1: End of rising edge    (reaches V2)
+                // t2: Start of falling edge (V2 -> V1)
+                // t3: End of falling edge   (reaches V1)
+                const double edges[4] = {
+                    cycleStart,
+                    cycleStart + pulseTr,
+                    cycleStart + pulseTr + pulsePw,
+                    cycleStart + pulseTr + pulsePw + pulseTf
+                };
+
+                for (double edgeTime : edges) {
+                    if (edgeTime > t + eps) {
+                        return edgeTime;
+                    }
+                }
+            }
+            return std::numeric_limits<double>::infinity();
+        }
+
+        case SourceType::SIN:
+            return (sin.td > t + eps) ? sin.td : std::numeric_limits<double>::infinity();
+
+        case SourceType::EXP:
+            if (exp.td1 > t + eps) return exp.td1;
+            if (exp.td2 > t + eps) return exp.td2;
+            return std::numeric_limits<double>::infinity();
+
+        case SourceType::AM:
+            return (am.td > t + eps) ? am.td : std::numeric_limits<double>::infinity();
+
+        case SourceType::PWL:
+            for (const auto& pt : pwlPoints) {
+                if (pt.first > t + eps) return pt.first;
+            }
+            return std::numeric_limits<double>::infinity();
+
+        case SourceType::DC:
+        case SourceType::AC:
+        case SourceType::SFFM:
+        default:
+            return std::numeric_limits<double>::infinity();
+    }
 }
 
 void VoltageSource::setAcParameters(double mag, double phase) {
@@ -2325,6 +2246,86 @@ void VoltageSource::setAcParameters(double mag, double phase) {
 
 void VoltageSource::allocateRows(int& globalExtraRowCounter) {
     Component::allocateRows(globalExtraRowCounter);
+}
+
+void VoltageSource::setPwlPoints(std::vector<std::pair<double, double>> points) {
+    sourceType = SourceType::PWL;
+    isPulse = false;
+    std::sort(points.begin(), points.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    pwlPoints = std::move(points);
+}
+
+double VoltageSource::evaluateVoltageAtTime(double t, bool isDcOperatingPoint) const {
+    switch (getSourceType()) {
+        case SourceType::PULSE: {
+            if (isDcOperatingPoint || t <= pulseTd) return pulseV1;
+            const double tRel = std::fmod(t - pulseTd, pulsePer);
+            if (tRel < pulseTr) {
+                return pulseV1 + (pulseV2 - pulseV1) * (tRel / pulseTr);
+            } else if (tRel < pulseTr + pulsePw) {
+                return pulseV2;
+            } else if (tRel < pulseTr + pulsePw + pulseTf) {
+                return pulseV2 + (pulseV1 - pulseV2) * ((tRel - (pulseTr + pulsePw)) / pulseTf);
+            }
+            return pulseV1;
+        }
+
+        case SourceType::SIN: {
+            const double phaseRad = sin.phaseDeg * (PI / 180.0);
+            if (isDcOperatingPoint || t <= sin.td) {
+                return sin.vo + sin.va * std::sin(phaseRad);
+            }
+            const double dt = t - sin.td;
+            const double env = (sin.theta != 0.0) ? std::exp(-sin.theta * dt) : 1.0;
+            return sin.vo + sin.va * env * std::sin(2.0 * PI * sin.freq * dt + phaseRad);
+        }
+
+        case SourceType::EXP: {
+            if (isDcOperatingPoint || t <= exp.td1) return exp.v1;
+            if (t <= exp.td2) {
+                return exp.v1 + (exp.v2 - exp.v1) * (1.0 - std::exp(-(t - exp.td1) / exp.tau1));
+            }
+            const double riseTerm = (exp.v2 - exp.v1) * (1.0 - std::exp(-(t - exp.td1) / exp.tau1));
+            const double fallTerm = (exp.v1 - exp.v2) * (1.0 - std::exp(-(t - exp.td2) / exp.tau2));
+            return exp.v1 + riseTerm + fallTerm;
+        }
+
+        case SourceType::SFFM: {
+            if (isDcOperatingPoint || t <= 0.0) return sffm.vo;
+            const double arg = 2.0 * PI * sffm.fc * t + sffm.mdi * std::sin(2.0 * PI * sffm.fs * t);
+            return sffm.vo + sffm.va * std::sin(arg);
+        }
+
+        case SourceType::AM: {
+            if (isDcOperatingPoint || t <= am.td) return 0.0;
+            const double dt = t - am.td;
+            const double envelope = am.sa * (am.oc + std::sin(2.0 * PI * am.fm * dt));
+            return envelope * std::sin(2.0 * PI * am.fc * dt);
+        }
+
+        case SourceType::PWL: {
+            if (pwlPoints.empty()) return value;
+            if (isDcOperatingPoint || t <= pwlPoints.front().first) return pwlPoints.front().second;
+            if (t >= pwlPoints.back().first) return pwlPoints.back().second;
+
+            for (size_t i = 0; i + 1 < pwlPoints.size(); ++i) {
+                const double t0 = pwlPoints[i].first;
+                const double t1 = pwlPoints[i + 1].first;
+                if (t >= t0 && t <= t1) {
+                    if (t1 <= t0) return pwlPoints[i + 1].second;
+                    const double alpha = (t - t0) / (t1 - t0);
+                    return pwlPoints[i].second + alpha * (pwlPoints[i + 1].second - pwlPoints[i].second);
+                }
+            }
+            return pwlPoints.back().second;
+        }
+
+        case SourceType::DC:
+        case SourceType::AC:
+        default:
+            return value;
+    }
 }
 
 // ============================================================================
@@ -2344,132 +2345,141 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
     MnaIndex idx = ctx.assignedExtraIdx.isValid() ? ctx.assignedExtraIdx : this->assignedExtraRowIdx;
     if (!idx.isValid() || static_cast<size_t>(idx.idx) >= ctx.B.size()) return;
 
-    // A NOT gate requires at least 2 terminals (1 In, 1 Out). Multi-input gates require at least 3 (2 In, 1 Out).
+    // A NOT/BUF gate requires at least 2 terminals (1 In, 1 Out). Multi-input gates require at least 3.
     size_t minTerminals = (gate == GateType::NOT) ? 2 : 3;
     if (nodes.size() < minTerminals) {
         throw std::runtime_error("Digital IC error: [" + name + "] lacks mandatory terminal connection pairs.");
     }
 
-    NetNode nOut = nodes.back(); // Output pin is mapped to the final index element
-    double continuousLogicState = 0.0;
-    constexpr double kTransitionSharpness = 350.0; // Saturates within ±10 mV of threshold while staying Newton-friendly
-    constexpr double kMaxTanhArg = 20.0;           // Prevents floating-point saturation loss in 1 - tanh^2
+    const size_t numInputs = nodes.size() - 1;
+    NetNode nOut = nodes.back();
 
-    // Analytical derivative trackers mapping: d(continuousLogicState) / dV_node
-    double dLogic_dvA = 0.0;
-    double dLogic_dvB = 0.0;
+    // Sharpness = 350.0 gives >99.8% rail saturation at +/-10 mV from threshold (2.49V / 2.51V)
+    constexpr double kTransitionSharpness = 350.0;
+    constexpr double kMaxTanhArg          = 20.0;
 
-    // 2. Safely resolve local voltages via bounds-checked NetNode helper
-    if (gate == GateType::NOT) {
-        NetNode nIn = nodes[0];
-        double vIn = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nIn) : 0.0;
+    std::vector<double> vInputs(numInputs, 0.0);
+    std::vector<double> smoothIn(numInputs, 0.0);
+    std::vector<double> dsmoothDv(numInputs, 0.0);
 
-        double tanhArg = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vIn - thresholdVoltage)));
+    for (size_t k = 0; k < numInputs; ++k) {
+        double vk = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nodes[k]) : 0.0;
+        vInputs[k] = vk;
+
+        double rawArg  = kTransitionSharpness * (vk - thresholdVoltage);
+        double tanhArg = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, rawArg));
         double tanhVal = std::tanh(tanhArg);
-        double sech2 = 1.0 - tanhVal * tanhVal;
+        double sech2   = (std::abs(rawArg) <= kMaxTanhArg) ? (1.0 - tanhVal * tanhVal) : 0.0;
 
-        continuousLogicState = 0.5 * (1.0 - tanhVal);
-        dLogic_dvA = -0.5 * kTransitionSharpness * sech2;
+        smoothIn[k]  = 0.5 * (1.0 + tanhVal);
+        dsmoothDv[k] = 0.5 * kTransitionSharpness * sech2;
     }
-    else {
-        NetNode nA = nodes[0];
-        NetNode nB = nodes[1];
-        double vA = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nA) : 0.0;
-        double vB = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nB) : 0.0;
 
-        double tanhArgA = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vA - thresholdVoltage)));
-        double tanhArgB = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, kTransitionSharpness * (vB - thresholdVoltage)));
+    double continuousLogicState = 0.0;
+    std::vector<double> dLogicDv(numInputs, 0.0);
 
-        double tanhValA = std::tanh(tanhArgA);
-        double tanhValB = std::tanh(tanhArgB);
-
-        double smoothA = 0.5 * (1.0 + tanhValA);
-        double smoothB = 0.5 * (1.0 + tanhValB);
-
-        double sech2A = 1.0 - tanhValA * tanhValA;
-        double sech2B = 1.0 - tanhValB * tanhValB;
-
-        double dsmoothA_dvA = 0.5 * kTransitionSharpness * sech2A;
-        double dsmoothB_dvB = 0.5 * kTransitionSharpness * sech2B;
-
-        switch (gate) {
-            case GateType::AND:
-                continuousLogicState = smoothA * smoothB;
-                dLogic_dvA = dsmoothA_dvA * smoothB;
-                dLogic_dvB = smoothA * dsmoothB_dvB;
-                break;
-            case GateType::OR:
-                continuousLogicState = smoothA + smoothB - (smoothA * smoothB);
-                dLogic_dvA = dsmoothA_dvA * (1.0 - smoothB);
-                dLogic_dvB = dsmoothB_dvB * (1.0 - smoothA);
-                break;
-            case GateType::NAND:
-                continuousLogicState = 1.0 - (smoothA * smoothB);
-                dLogic_dvA = -dsmoothA_dvA * smoothB;
-                dLogic_dvB = -smoothA * dsmoothB_dvB;
-                break;
-            case GateType::NOR:
-                continuousLogicState = 1.0 - (smoothA + smoothB - (smoothA * smoothB));
-                dLogic_dvA = -dsmoothA_dvA * (1.0 - smoothB);
-                dLogic_dvB = -dsmoothB_dvB * (1.0 - smoothA);
-                break;
-            case GateType::XOR:
-                continuousLogicState = smoothA + smoothB - 2.0 * (smoothA * smoothB);
-                dLogic_dvA = dsmoothA_dvA * (1.0 - 2.0 * smoothB);
-                dLogic_dvB = dsmoothB_dvB * (1.0 - 2.0 * smoothA);
-                break;
-            case GateType::XNOR:
-                continuousLogicState = 1.0 - (smoothA + smoothB - 2.0 * (smoothA * smoothB));
-                dLogic_dvA = -dsmoothA_dvA * (1.0 - 2.0 * smoothB);
-                dLogic_dvB = -dsmoothB_dvB * (1.0 - 2.0 * smoothA);
-                break;
-            default:
-                continuousLogicState = smoothA;
-                dLogic_dvA = dsmoothA_dvA;
-                break;
+    switch (gate) {
+        case GateType::NOT: {
+            continuousLogicState = 1.0 - smoothIn[0];
+            dLogicDv[0] = -dsmoothDv[0];
+            break;
+        }
+        case GateType::AND:
+        case GateType::NAND: {
+            double prod = 1.0;
+            for (size_t k = 0; k < numInputs; ++k) prod *= smoothIn[k];
+            for (size_t k = 0; k < numInputs; ++k) {
+                double otherProd = 1.0;
+                for (size_t j = 0; j < numInputs; ++j) {
+                    if (j != k) otherProd *= smoothIn[j];
+                }
+                dLogicDv[k] = dsmoothDv[k] * otherProd;
+            }
+            if (gate == GateType::NAND) {
+                continuousLogicState = 1.0 - prod;
+                for (size_t k = 0; k < numInputs; ++k) dLogicDv[k] = -dLogicDv[k];
+            } else {
+                continuousLogicState = prod;
+            }
+            break;
+        }
+        case GateType::OR:
+        case GateType::NOR: {
+            double compProd = 1.0;
+            for (size_t k = 0; k < numInputs; ++k) compProd *= (1.0 - smoothIn[k]);
+            for (size_t k = 0; k < numInputs; ++k) {
+                double otherComp = 1.0;
+                for (size_t j = 0; j < numInputs; ++j) {
+                    if (j != k) otherComp *= (1.0 - smoothIn[j]);
+                }
+                dLogicDv[k] = dsmoothDv[k] * otherComp;
+            }
+            if (gate == GateType::NOR) {
+                continuousLogicState = compProd;
+                for (size_t k = 0; k < numInputs; ++k) dLogicDv[k] = -dLogicDv[k];
+            } else {
+                continuousLogicState = 1.0 - compProd;
+            }
+            break;
+        }
+        case GateType::XOR:
+        case GateType::XNOR: {
+            // Multi-input parity polynomial: 0.5 * (1 - prod_k (1 - 2 * smoothIn[k]))
+            double parityProd = 1.0;
+            for (size_t k = 0; k < numInputs; ++k) parityProd *= (1.0 - 2.0 * smoothIn[k]);
+            for (size_t k = 0; k < numInputs; ++k) {
+                double otherParity = 1.0;
+                for (size_t j = 0; j < numInputs; ++j) {
+                    if (j != k) otherParity *= (1.0 - 2.0 * smoothIn[j]);
+                }
+                dLogicDv[k] = dsmoothDv[k] * otherParity;
+            }
+            if (gate == GateType::XNOR) {
+                continuousLogicState = 0.5 * (1.0 + parityProd);
+                for (size_t k = 0; k < numInputs; ++k) dLogicDv[k] = -dLogicDv[k];
+            } else {
+                continuousLogicState = 0.5 * (1.0 - parityProd);
+            }
+            break;
+        }
+        default: {
+            continuousLogicState = smoothIn[0];
+            dLogicDv[0] = dsmoothDv[0];
+            break;
         }
     }
 
-    // 3. Linearly map internal states onto analog hardware voltage scaling bounds
-    double vScale = outputHighV - outputLowV;
-    double dVtarget_dvA = dLogic_dvA * vScale;
-    double dVtarget_dvB = dLogic_dvB * vScale;
-
+    // 3. Map internal state onto hardware voltage rails using exact analytical Jacobian derivatives
+    const double vScale = outputHighV - outputLowV;
     continuousLogicState = std::max(0.0, std::min(1.0, continuousLogicState));
-    double targetV = outputLowV + continuousLogicState * vScale;
+    const double targetV = outputLowV + continuousLogicState * vScale;
 
-    // 4. Taylor Series Newton RHS Expansion Adjustment Calculation
-    double vA_curr = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nodes[0]) : 0.0;
-    double vB_curr = (gate != GateType::NOT && ctx.currentIterV) ? getSafeVoltage(ctx.currentIterV, nodes[1]) : 0.0;
+    double linearOffset = 0.0;
+    for (size_t k = 0; k < numInputs; ++k) {
+        // Use exact analytical derivative so the Newton step remains a true descent direction
+        double dVtarget_dvk = dLogicDv[k] * vScale;
+        linearOffset += dVtarget_dvk * vInputs[k];
 
-    double ieq = targetV - (dVtarget_dvA * vA_curr + dVtarget_dvB * vB_curr);
+        MnaIndex mInK = MnaIndex::fromNetNode(nodes[k]);
+        if (mInK.isValid() && dVtarget_dvk != 0.0) {
+            ctx.G.addValue(idx.idx, mInK.idx, -dVtarget_dvk);
+        }
+    }
 
-    // 5. Translate 1-based NetNodes into 0-based MnaIndices (trapping Ground automatically)
+    // Consistent Taylor/Chord RHS ensures exact equilibrium Vout = targetV at convergence
+    const double ieq = targetV - linearOffset;
+
+    // 4. Stamp output branch current & series output impedance
     MnaIndex mOut = MnaIndex::fromNetNode(nOut);
-    MnaIndex mInA = MnaIndex::fromNetNode(nodes[0]);
-
     if (mOut.isValid()) {
         ctx.G.addValue(mOut.idx, idx.idx,  1.0);
         ctx.G.addValue(idx.idx,  mOut.idx, 1.0);
     }
 
-    // Inject cross-coupling transconductance derivative column elements into the MNA grid
-    if (mInA.isValid()) {
-        ctx.G.addValue(idx.idx, mInA.idx, -dVtarget_dvA);
-    }
-    if (gate != GateType::NOT) {
-        MnaIndex mInB = MnaIndex::fromNetNode(nodes[1]);
-        if (mInB.isValid()) {
-            ctx.G.addValue(idx.idx, mInB.idx, -dVtarget_dvB);
-        }
-    }
-
-    // Physical behavioral driving output series resistance mapping coordinate
     ctx.G.addValue(idx.idx, idx.idx, -outputResistance);
-
-    // Bounds-checked absolute assignment to the branch constitutive RHS row
     setSafeRhs(ctx.B, idx, ieq);
 }
+
 
 double BehaviorLogicGateComponent::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
     // Determine the active 0-based branch matrix coordinate tracking MnaIndex
@@ -2629,18 +2639,16 @@ void BehaviorLogicGateComponent::getSparsityPattern(std::vector<std::pair<MnaInd
         patterns.push_back({brRow, mOut});
     }
 
-    MnaIndex mInA = MnaIndex::fromNetNode(nodes[0]);
-    if (mInA.isValid()) {
-        patterns.push_back({brRow, mInA});
-    }
-
-    if (gate != GateType::NOT) {
-        MnaIndex mInB = MnaIndex::fromNetNode(nodes[1]);
-        if (mInB.isValid()) {
-            patterns.push_back({brRow, mInB});
+    // Register all input pins (k = 0 .. numInputs - 1) without duplicates
+    const size_t numInputs = nodes.size() - 1;
+    for (size_t k = 0; k < numInputs; ++k) {
+        MnaIndex mInK = MnaIndex::fromNetNode(nodes[k]);
+        if (mInK.isValid()) {
+            patterns.push_back({brRow, mInK});
         }
     }
 }
+
 
 // ============================================================================
 // 9. MUTUAL INDUCTANCE (SPICE K-CARD)

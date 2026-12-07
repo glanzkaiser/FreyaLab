@@ -119,11 +119,12 @@ struct AnalysisDirective {
     double acStartFreq = 10.0;
     double acStopFreq  = 100e6;
 
-    // .TRAN tstep tstop [tstart] [tmax]
+    // .TRAN tstep tstop [tstart] [tmax] [UIC]
     double tranStep  = 1e-6;
     double tranStop  = 10e-3;
     double tranStart = 0.0;
     double tranMaxDt = 0.0;
+    bool useInitialConditions = false; // True when .TRAN specifies UIC
 
     // .NOISE V(outPos [, outNeg]) inputSource DEC|OCT|LIN points fstart fstop
     NetNode noiseOutPos{0};

@@ -202,12 +202,40 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
         std::cout << "\n";
         if (acTransCsv.is_open()) acTransCsv << "\n";
 
+        // Cap maxDt to at least 20 samples per period for active SIN/SFFM/AM carriers
+        double effectiveMaxDt = options.maxDt;
+        netlist.inspectComponents([&](const Component& comp, MnaIndex) {
+            if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                const SourceType sType = vSrc->getSourceType();
+                double carrierFreq = 0.0;
+                if (sType == SourceType::SIN)       carrierFreq = vSrc->getSinParameters().freq;
+                else if (sType == SourceType::SFFM) carrierFreq = vSrc->getSffmParameters().fc;
+                else if (sType == SourceType::AM)   carrierFreq = vSrc->getAmParameters().fc;
+
+                if (carrierFreq > 0.0) {
+                    effectiveMaxDt = std::min(effectiveMaxDt, 1.0 / (20.0 * carrierFreq));
+                }
+            }
+        });
+        effectiveMaxDt = std::max(effectiveMaxDt, options.minDt);
+        dt = std::min(dt, effectiveMaxDt);
+
         // STEP 2: TR-BDF2 TIME STEPPING LOOP
         while (t + options.minDt * 0.5 < stopT) {
-            if (t + dt > stopT) {
-                dt = stopT - t;
+            double nextTarget = stopT;
+            netlist.inspectComponents([&](const Component& comp, MnaIndex) {
+                double bp = comp.getNextBreakpoint(t);
+                if (bp > t + 1e-15 && bp < nextTarget) {
+                    nextTarget = bp;
+                }
+            });
+            if (t + dt > nextTarget) {
+                dt = nextTarget - t;
             }
-            if (dt < options.minDt) {
+            if (dt < options.minDt && nextTarget >= stopT) {
+                // Final tiny sliver to reach stopT cleanly without throwing
+                dt = stopT - t;
+            } else if (dt < options.minDt) {
                 throw std::runtime_error("Timestep crashed below minimum safety limit.");
             }
 
@@ -292,8 +320,9 @@ void ACCircuit::runTransientWaveformAnalysis(const AcSimulationOptions& options,
             if (acTransCsv.is_open()) acTransCsv << "\n";
 
             if (error < 0.5) {
-                dt = std::min(dt * 1.5, options.maxDt);
+                dt = std::min(dt * 1.5, effectiveMaxDt);
             }
+
         }
     } catch (const std::exception& e) {
         std::cerr << "Transient Waveform Generation Aborted: " << e.what() << std::endl;

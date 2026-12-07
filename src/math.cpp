@@ -57,6 +57,22 @@ void CsrMatrix::addValue(int row, int col, double val) {
     }
 }
 
+std::vector<double> CsrMatrix::multiply(const std::vector<double>& x) const {
+    std::vector<double> result(numRows, 0.0);
+    if (static_cast<int>(x.size()) < numRows) return result;
+
+    for (int i = 0; i < numRows; ++i) {
+        double sum = 0.0;
+        int start = rowPointers[i];
+        int end = rowPointers[i + 1];
+        for (int idx = start; idx < end; ++idx) {
+            sum += values[idx] * x[colIndices[idx]];
+        }
+        result[i] = sum;
+    }
+    return result;
+}
+
 // ============================================================================
 // COMPLEX CSR MATRIX STORAGE ENGINE
 // ============================================================================
@@ -82,6 +98,22 @@ void CsrMatrixComplex::addValue(int row, int col, const std::complex<double>& va
             return;
         }
     }
+}
+
+std::vector<std::complex<double>> CsrMatrixComplex::multiply(const std::vector<std::complex<double>>& x) const {
+    std::vector<std::complex<double>> result(numRows, std::complex<double>(0.0, 0.0));
+    if (static_cast<int>(x.size()) < numRows) return result;
+
+    for (int i = 0; i < numRows; ++i) {
+        std::complex<double> sum(0.0, 0.0);
+        int start = rowPointers[i];
+        int end = rowPointers[i + 1];
+        for (int idx = start; idx < end; ++idx) {
+            sum += values[idx] * x[colIndices[idx]];
+        }
+        result[i] = sum;
+    }
+    return result;
 }
 
 // ============================================================================
@@ -422,16 +454,17 @@ std::vector<std::complex<double>> CircuitMath::luSolveComplex(const CsrMatrixCom
 double CircuitMath::pnjlim(double vnew, double vold, double vt, double vcrit) {
     if (vnew > vcrit && std::abs(vnew - vold) > (2.0 * vt)) {
         if (vold > vcrit) {
-            double arg = 1.0 + (vnew - vold) / vt;
-            // Fix: Add explicit safety guard against zero/negative logs during extreme updates
-            if (arg > 1e-3 && vnew > vold) {
-                vnew = vold + vt * std::log(arg);
+            double arg = (vnew - vold) / vt;
+            if (arg > 0.0) {
+                // Smooth logarithmic damping for increasing forward bias
+                vnew = vold + vt * std::log(1.0 + arg);
             } else {
-                vnew = vcrit;
+                // Symmetric logarithmic damping for decreasing forward bias (avoids abrupt jump to vcrit)
+                vnew = std::max(vcrit, vold - vt * std::log(1.0 - arg));
             }
         } else {
             double arg = (vnew - vcrit) / vt;
-            if (arg > -0.99) {
+            if (arg > 0.0) {
                 vnew = vcrit + vt * std::log(1.0 + arg);
             } else {
                 vnew = vcrit;
@@ -440,3 +473,4 @@ double CircuitMath::pnjlim(double vnew, double vold, double vt, double vcrit) {
     }
     return vnew;
 }
+

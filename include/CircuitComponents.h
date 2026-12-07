@@ -7,6 +7,7 @@
 #include <utility>
 #include <complex>
 #include <limits>
+#include <algorithm>
 
 struct CsrMatrix; 
 struct CsrMatrixComplex;
@@ -81,7 +82,8 @@ inline double getSafeExtraValue(const std::vector<double>* state, MnaIndex row) 
     return getSafeExtraValue(*state, row);
 }
 
-enum class SourceType { DC, AC, PULSE };
+enum class SourceType { DC, AC, PULSE, SIN, PWL, EXP, SFFM, AM };
+
 
 // High-level MNA Primitive Categories
 enum class ComponentType { 
@@ -109,7 +111,6 @@ enum class GateType { AND, OR, NAND, NOR, XOR, XNOR, NOT };
 enum class BatteryChemistry { LEAD_ACID, LITHIUM_ION, NIMH };
 enum class SignalShape { SINE, SQUARE, TRIANGLE, SAWTOOTH, HARMONIC_PULSE };
 
-
 // TR-BDF2 Integrated State Matrix Context (Type-Safe MnaIndex Layer)
 struct MnaMatrixContext {
     CsrMatrix& G;
@@ -125,6 +126,9 @@ struct MnaMatrixContext {
     // Global SPICE .TEMP registers (Default: 27.0 C = 300.15 K, VT ~ 25.85 mV)
     double ambientTempCelsius = 27.0;
     double thermalVoltage = 0.02586492;
+
+    // True during Armijo line-search trial residual evaluations (suppresses NR history mutation)
+    bool isTrialEvaluation = false;
 };
 
 struct SimulationContext {
@@ -422,13 +426,19 @@ public:
     double calculateBaseCurrent(const SimulationContext& simCtx) const;
 };
 
-
 class VoltageSource : public Component {
+public:
+    struct SinParams  { double vo = 0.0, va = 0.0, freq = 1e3, td = 0.0, theta = 0.0, phaseDeg = 0.0; };
+    struct ExpParams  { double v1 = 0.0, v2 = 0.0, td1 = 0.0, tau1 = 1e-6, td2 = 1e-6, tau2 = 1e-6; };
+    struct SffmParams { double vo = 0.0, va = 0.0, fc = 1e6, mdi = 0.0, fs = 1e3; };
+    struct AmParams   { double sa = 0.0, oc = 0.0, fm = 1e3, fc = 1e6, td = 0.0; };
+
+private:
     double value;
     double acMagnitude = 1.0;
     double acPhase = 0.0;
 
-    // Transient PULSE(V1 V2 TD TR TF PW PER) waveform registers  
+    // Transient PULSE(V1 V2 TD TR TF PW PER) waveform registers
     double pulseV1 = 0.0;
     double pulseV2 = 0.0;
     double pulseTd = 0.0;
@@ -437,8 +447,16 @@ class VoltageSource : public Component {
     double pulsePw = 10e-6;
     double pulsePer = 20e-6;
 
+    // Transient SIN, EXP, SFFM, AM, and PWL registers
+    SinParams sin{};
+    ExpParams exp{};
+    SffmParams sffm{};
+    AmParams am{};
+    std::vector<std::pair<double, double>> pwlPoints; // sorted (time, voltage) pairs
+
 public:
-    bool isPulse = false;
+    SourceType sourceType = SourceType::DC;
+    bool isPulse = false; // Kept for backward compatibility
 
     VoltageSource(const std::string& name, const std::vector<NetNode>& nodes, double v);
 
@@ -450,12 +468,16 @@ public:
     double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
     void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c, double omega, const std::vector<double>& dcState, double ambientTempCelsius = 27.0) override;
 
+    double evaluateVoltageAtTime(double t, bool isDcOperatingPoint = false) const;
     double getNextBreakpoint(double t) const override;
     double getValue() const override { return value; }
-    void setAcParameters(double mag, double phase);
+    SourceType getSourceType() const { return isPulse ? SourceType::PULSE : sourceType; }
 
+    void setAcParameters(double mag, double phase);
     double getAcMagnitude() const { return acMagnitude; }
     double getAcPhase() const { return acPhase; }
+
+    // PULSE getters & setter
     double getPulseV1() const { return pulseV1; }
     double getPulseV2() const { return pulseV2; }
     double getPulseTd() const { return pulseTd; }
@@ -465,6 +487,7 @@ public:
     double getPulsePer() const { return pulsePer; }
 
     void setPulseParameters(double v1, double v2, double td, double tr, double tf, double pw, double per) {
+        sourceType = SourceType::PULSE;
         isPulse = true;
         pulseV1 = v1;
         pulseV2 = v2;
@@ -473,8 +496,52 @@ public:
         pulseTf = (tf > 1e-15) ? tf : 1e-15;
         pulsePw = pw;
         pulsePer = (per > 1e-15) ? per : 1e-15;
-        value = v1; // DC operating point at t=0 starts at V1
     }
+
+    // SIN(VO VA FREQ TD THETA PHASE)
+    const SinParams& getSinParameters() const { return sin; }
+    void setSineParameters(double vo, double va, double freq, double td = 0.0, double theta = 0.0, double phaseDeg = 0.0) {
+        sourceType = SourceType::SIN;
+        isPulse = false;
+        sin = SinParams{ vo, va, (freq >= 0.0) ? freq : 0.0, (td >= 0.0) ? td : 0.0, theta, phaseDeg };
+        if (value == 0.0) {
+            value = vo + va * std::sin(phaseDeg * (3.14159265358979323846 / 180.0));
+        }
+    }
+
+    // EXP(V1 V2 TD1 TAU1 TD2 TAU2)
+    const ExpParams& getExpParameters() const { return exp; }
+    void setExpParameters(double v1, double v2, double td1 = 0.0, double tau1 = 1e-6, double td2 = 1e-6, double tau2 = 1e-6) {
+        sourceType = SourceType::EXP;
+        isPulse = false;
+        exp = ExpParams{
+            v1, v2,
+            (td1 >= 0.0) ? td1 : 0.0,
+            (tau1 > 1e-15) ? tau1 : 1e-15,
+            (td2 >= 0.0) ? td2 : 0.0,
+            (tau2 > 1e-15) ? tau2 : 1e-15
+        };
+    }
+
+    // SFFM(VO VA FC MDI FS)
+    const SffmParams& getSffmParameters() const { return sffm; }
+    void setSffmParameters(double vo, double va, double fc, double mdi = 0.0, double fs = 0.0) {
+        sourceType = SourceType::SFFM;
+        isPulse = false;
+        sffm = SffmParams{ vo, va, (fc >= 0.0) ? fc : 0.0, mdi, (fs >= 0.0) ? fs : 0.0 };
+    }
+
+    // AM(SA OC FM FC TD)
+    const AmParams& getAmParameters() const { return am; }
+    void setAmParameters(double sa, double oc, double fm, double fc, double td = 0.0) {
+        sourceType = SourceType::AM;
+        isPulse = false;
+        am = AmParams{ sa, oc, (fm >= 0.0) ? fm : 0.0, (fc >= 0.0) ? fc : 0.0, (td >= 0.0) ? td : 0.0 };
+    }
+
+    // PWL(t1 v1 t2 v2 ...)
+    const std::vector<std::pair<double, double>>& getPwlPoints() const { return pwlPoints; }
+    void setPwlPoints(std::vector<std::pair<double, double>> points);
 
     void setValue(double newValue) override { value = newValue; }
 };
@@ -486,16 +553,29 @@ private:
     double outputHighV;
     double outputLowV;
     double outputResistance;
+    double lastIterVa = std::numeric_limits<double>::quiet_NaN();
+    double lastIterVb = std::numeric_limits<double>::quiet_NaN();
 
 public:
     BehaviorLogicGateComponent(
         const std::string& name,
         const std::vector<NetNode>& nodes,
         GateType gateType,
-        double vThresh = 2.5,
-        double vHigh = 5.0,
+        double vThresh = -1.0,
+        double vHigh = -1.0,
         double vLow = 0.0,
         double rOut = 10.0);
+
+    bool hasAutoLevels() const { return outputHighV < 0.0 || thresholdVoltage < 0.0; }
+    void resolveAutoLevels(double supplyV) {
+        if (outputHighV < 0.0) outputHighV = supplyV;
+        if (thresholdVoltage < 0.0) thresholdVoltage = 0.5 * (outputHighV + outputLowV);
+    }
+
+    void resetState() override {
+        lastIterVa = std::numeric_limits<double>::quiet_NaN();
+        lastIterVb = std::numeric_limits<double>::quiet_NaN();
+    }
 
     int getExtraRowRequirement() const override { return 1; }
     void allocateRows(int& globalExtraRowCounter) override;
@@ -507,6 +587,7 @@ public:
 
     GateType getGateType() const { return gate; }
 };
+
 
 class MutualInductance : public Component {
 private:

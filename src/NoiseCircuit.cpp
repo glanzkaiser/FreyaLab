@@ -137,14 +137,25 @@ std::vector<NoiseResultPoint> NoiseCircuit::runNoiseAnalysis(
     }
     noiseCsv << "Frequency(Hz),Onoise(V/sqrtHz),Inoise(V/sqrtHz),Gain(dB)\n";
 
-    // 1. Solve DC Operating Point at global .TEMP prior to small-signal linearization
+    // 1. Solve/refine DC Operating Point at global .TEMP prior to small-signal linearization
+    // Preserve existing converged DC state if available so Newton-Raphson converges immediately
+    bool hasExistingDc = false;
+    for (double v : netlist.getStateV()) {
+        if (std::abs(v) > 1e-12) { hasExistingDc = true; break; }
+    }
+    if (!hasExistingDc) {
+        std::fill(netlist.getStateV().begin(), netlist.getStateV().end(), 0.0);
+    }
+    std::fill(netlist.getHistoricV().begin(), netlist.getHistoricV().end(), 0.0);
+    std::fill(netlist.getMidpointV().begin(), netlist.getMidpointV().end(), 0.0);
+
     MnaMatrixContext dcCtx{
         netlist.getGMatrix(), netlist.getBVector(),
         &netlist.getStateV(), &netlist.getHistoricV(), &netlist.getMidpointV(),
         0.0, 0.0, 0, MnaIndex{}, netlist.getTemperatureCelsius(), netlist.getThermalVoltage()
     };
 
-    if (!netlist.runNewtonRaphson(dcCtx, 150, 1e-3, 1e-6)) {
+    if (!netlist.runNewtonRaphson(dcCtx, 250, 1e-5, 1e-7)) {
         std::cerr << "Warning: DC Operating Point did not fully converge prior to .NOISE analysis.\n";
     }
     netlist.commitComponentHistories(dcCtx);
@@ -245,22 +256,45 @@ std::vector<NoiseResultPoint> NoiseCircuit::runNoiseAnalysis(
         A_complex.zero();
         std::fill(B_fwd.begin(), B_fwd.end(), std::complex<double>(0.0, 0.0));
 
-        // Stamp small-signal AC conductances/admittances
-        netlist.inspectComponents([&A_complex, &B_fwd, omega, &dcState, activeTempC](Component& comp, MnaIndex extraIdx) {
+        // Stamp small-signal AC conductances/admittances & isolate inputSourceName's unit stimulus
+        std::vector<std::complex<double>> B_tmp(systemSize, std::complex<double>(0.0, 0.0));
+        netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
             (void)extraIdx;
-            comp.stampAC(A_complex, B_fwd, omega, dcState, activeTempC);
-        });
+            std::string cName = comp.getName();
+            std::transform(cName.begin(), cName.end(), cName.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (cName == targetInputUpper) {
+                std::fill(B_tmp.begin(), B_tmp.end(), std::complex<double>(0.0, 0.0));
+                comp.stampAC(A_complex, B_tmp, omega, dcState, activeTempC);
 
-        // Override forward excitation with a clean 1.0 V (or 1.0 A) stimulus on inputSourceName
-        std::fill(B_fwd.begin(), B_fwd.end(), std::complex<double>(0.0, 0.0));
-        if (inputSourceExtraIdx.isValid() && static_cast<size_t>(inputSourceExtraIdx.idx) < B_fwd.size()) {
-            B_fwd[inputSourceExtraIdx.idx] = std::complex<double>(1.0, 0.0);
-        } else if (inputSourceType == ComponentType::CURRENT_SOURCE) {
-            MnaIndex mInP = MnaIndex::fromNetNode(inputPosNode);
-            MnaIndex mInN = MnaIndex::fromNetNode(inputNegNode);
-            if (mInP.isValid() && mInP.idx < numNodes) B_fwd[mInP.idx] -= std::complex<double>(1.0, 0.0);
-            if (mInN.isValid() && mInN.idx < numNodes) B_fwd[mInN.idx] += std::complex<double>(1.0, 0.0);
-        }
+                double maxMag = 0.0;
+                for (const auto& val : B_tmp) maxMag = std::max(maxMag, std::abs(val));
+                if (maxMag > 1e-15) {
+                    for (size_t k = 0; k < B_fwd.size(); ++k) {
+                        if (std::abs(B_tmp[k]) > 1e-15) {
+                            B_fwd[k] = B_tmp[k] / maxMag;
+                        }
+                    }
+                } else if (inputSourceType == ComponentType::VOLTAGE_SOURCE) {
+                    MnaIndex mInP = MnaIndex::fromNetNode(inputPosNode);
+                    for (int r = numNodes; r < systemSize; ++r) {
+                        for (int idx = A_complex.rowPointers[r]; idx < A_complex.rowPointers[r + 1]; ++idx) {
+                            if (mInP.isValid() && A_complex.colIndices[idx] == mInP.idx &&
+                                std::abs(A_complex.values[idx] - 1.0) < 1e-9) {
+                                B_fwd[r] = std::complex<double>(1.0, 0.0);
+                            }
+                        }
+                    }
+                } else if (inputSourceType == ComponentType::CURRENT_SOURCE) {
+                    MnaIndex mInP = MnaIndex::fromNetNode(inputPosNode);
+                    MnaIndex mInN = MnaIndex::fromNetNode(inputNegNode);
+                    if (mInP.isValid() && mInP.idx < numNodes) B_fwd[mInP.idx] -= std::complex<double>(1.0, 0.0);
+                    if (mInN.isValid() && mInN.idx < numNodes) B_fwd[mInN.idx] += std::complex<double>(1.0, 0.0);
+                }
+            } else {
+                comp.stampAC(A_complex, B_tmp, omega, dcState, activeTempC);
+            }
+        });
 
         // Solve forward transfer H(jw) = Vout(jw) / Vin(jw)
         std::vector<std::complex<double>> X_fwd;
@@ -357,7 +391,17 @@ std::vector<NoiseResultPoint> NoiseCircuit::runNoiseAnalysis(
                 double siFlicker = (KF_DEFAULT * id) / std::max(freq, 1.0);
                 std::complex<double> zDS = getSafePhasor(Z_adj, cNodes[0]) - getSafePhasor(Z_adj, cNodes[2]);
                 totalOutputNoisePsd += (siChannelThermal + siFlicker) * std::norm(zDS);
+
+                // High-frequency induced gate thermal noise: S_ig = (16/15) * kT * (omega * Cgs)^2 / gm
+                if (gmApprox > 1e-9 && omega > 0.0) {
+                    constexpr double CGS_EST = 15.0e-15; // ~15 fF effective multi-fin gate capacitance
+                    double wCgs = omega * CGS_EST;
+                    double siInducedGate = (16.0 / 15.0) * K_BOLTZMANN * localTempK * (wCgs * wCgs) / gmApprox;
+                    std::complex<double> zGS = getSafePhasor(Z_adj, cNodes[1]) - getSafePhasor(Z_adj, cNodes[2]);
+                    totalOutputNoisePsd += siInducedGate * std::norm(zGS);
+                }
             }
+
         });
 
         double onoiseDensity = std::sqrt(std::max(totalOutputNoisePsd, 0.0));

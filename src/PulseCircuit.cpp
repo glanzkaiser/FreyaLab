@@ -1,5 +1,6 @@
 // PulseCircuit.cpp
 #include "freyalab/PulseCircuit.h"
+#include "freyalab/DCCircuit.h"
 #include "freyalab/MeasureEvaluator.h"
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/math.h"
@@ -16,7 +17,6 @@
 
 PulseCircuit::PulseCircuit(Netlist& netlistInstance) : netlist(netlistInstance) {}
 
-
 bool PulseCircuit::isPulseCircuit() {
     if (netlist.getTotalSystemSize() == 0) {
         netlist.buildSparsityPattern();
@@ -28,7 +28,8 @@ bool PulseCircuit::isPulseCircuit() {
         ComponentType cType = comp.getType();
         if (cType == ComponentType::VOLTAGE_SOURCE) {
             if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
-                if (vSrc->isPulse) {
+                const SourceType sType = vSrc->getSourceType();
+                if (sType != SourceType::DC && sType != SourceType::AC) {
                     hasPulseFeatures = true;
                 }
             }
@@ -186,7 +187,13 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
               << "                        PULSE TRANSIENT SIMULATION METRIC TABLE (TR-BDF2)                        \n"
               << "=" << std::string(columnsWidth, '=') << "\n";
 
-    std::cout << std::left << std::setw(14) << "Time(us)";
+    const bool isSubNsRun     = (options.stopTime < 1e-6);
+    const double timeDispMult = isSubNsRun ? 1e12 : 1e6;
+    const double slewDispMult = isSubNsRun ? 1e-9 : 1e-6;
+    const std::string timeCol = isSubNsRun ? "Time(ps)" : "Time(us)";
+    const std::string slewCol = isSubNsRun ? "Slew(V/ns)" : "Fill Vel.(V/us)";
+
+    std::cout << std::left << std::setw(14) << timeCol;
     for (const auto& pair : monitorPairs) {
         std::string label = "V(" + std::to_string(pair.first.id) + ")[V]";
         std::cout << std::setw(28) << label;
@@ -194,7 +201,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
     std::cout << std::setw(16) << "I_Base(A)"
               << std::setw(16) << "I_Collector(A)"
               << std::setw(16) << "I_Emitter(A)"
-              << std::setw(20) << "Fill Vel.(V/us)" << "\n"
+              << std::setw(20) << slewCol << "\n"
               << std::string(columnsWidth + 1, '-') << "\n";
 
     std::ofstream pulseCsv("pulse_transient_comprehensive_data.csv");
@@ -245,15 +252,46 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         });
     };
 
+    std::vector<std::pair<VoltageSource*, double>> savedDcValues;
 
     try {
         // --- PHASE 0: INITIAL OPERATING POINT STATE ---
-        ctx.orderStep = 0;
-        ctx.time = t;
-        ctx.dt = 0.0;
-        if (!netlist.runNewtonRaphson(ctx, 100, options.relTol, options.absTol)) {
-            throw std::runtime_error("DC operating point convergence failed.");
+        // Clear any leftover node voltages or BSIM-CMG states from prior .DC / .AC analyses
+        std::fill(state_V.begin(), state_V.end(), 0.0);
+        std::fill(hist_V.begin(), hist_V.end(), 0.0);
+        std::fill(mid_V.begin(), mid_V.end(), 0.0);
+        netlist.inspectComponents([&options, &savedDcValues](Component& comp, MnaIndex) {
+            comp.resetState();
+            if (auto* vSrc = dynamic_cast<VoltageSource*>(&comp)) {
+                const SourceType sType = vSrc->getSourceType();
+                if (sType != SourceType::DC && sType != SourceType::AC) {
+                    savedDcValues.push_back({vSrc, vSrc->getValue()});
+                    vSrc->setValue(vSrc->evaluateVoltageAtTime(options.startTime, true));
+                }
+            }
+        });
+
+        if (!options.useInitialConditions) {
+            ctx.orderStep = 0;
+            ctx.time = t;
+            ctx.dt = 0.0;
+            if (!netlist.runNewtonRaphson(ctx, 250, options.relTol, options.absTol)) {
+                // Fallback: Delegate to DCCircuit's damped source-stepping / GMIN-stepping solver
+                DCCircuit dcInitSolver(netlist);
+                dcInitSolver.runOperatingPointAnalysis();
+
+                ctx.orderStep = 0;
+                ctx.time = t;
+                ctx.dt = 0.0;
+                if (!netlist.runNewtonRaphson(ctx, 250, std::max(options.relTol, 1e-2), std::max(options.absTol, 1e-4))) {
+                    throw std::runtime_error("DC operating point convergence failed.");
+                }
+            }
+        } else {
+            // Skip static DC operating point solve for oscillatory/feedback digital meshes
+            std::cout << "[INFO]: UIC active - bypassing static DC operating point; starting from zero initial state.\n";
         }
+
         hist_V = state_V;
         mid_V = state_V;
         netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
@@ -268,7 +306,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         calculateVbicCurrents(state_V, t, 0.0, 0, i_b, i_c, i_e);
         double initialFillVelocity = 0.0;
 
-        std::cout << std::left << std::setw(14) << (t * 1e6);
+        std::cout << std::left << std::setw(14) << (t * timeDispMult);
         pulseCsv << t;
         for (const auto& pair : monitorPairs) {
             double vDiff = getSafeVoltage(state_V, pair.first) - getSafeVoltage(state_V, pair.second);
@@ -280,6 +318,24 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                   << std::setw(16) << i_e
                   << std::setw(20) << initialFillVelocity << "\n";
         pulseCsv << "," << i_b << "," << i_c << "," << i_e << "," << initialFillVelocity << "\n";
+
+        // Cap maxDt to at least 20 samples per period for active SIN/SFFM/AM carriers
+        double effectiveMaxDt = options.maxDt;
+        netlist.inspectComponents([&](const Component& comp, MnaIndex) {
+            if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
+                const SourceType sType = vSrc->getSourceType();
+                double carrierFreq = 0.0;
+                if (sType == SourceType::SIN)       carrierFreq = vSrc->getSinParameters().freq;
+                else if (sType == SourceType::SFFM) carrierFreq = vSrc->getSffmParameters().fc;
+                else if (sType == SourceType::AM)   carrierFreq = vSrc->getAmParameters().fc;
+
+                if (carrierFreq > 0.0) {
+                    effectiveMaxDt = std::min(effectiveMaxDt, 1.0 / (20.0 * carrierFreq));
+                }
+            }
+        });
+        effectiveMaxDt = std::max(effectiveMaxDt, options.minDt);
+        dt = std::min(dt, effectiveMaxDt);
 
         // --- TIME INTEGRATION TRANSITION TIMELINE LOOP ---
         constexpr double TIME_SLACK = 1e-15;
@@ -386,7 +442,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                 vOutNew = getSafeVoltage(state_V, monitorPairs.back().first) -
                           getSafeVoltage(state_V, monitorPairs.back().second);
             }
-            double fillVelocity = (dt > 0.0) ? (((vOutNew - vOutOld) / dt) * 1e-6) : 0.0;
+            double fillVelocity = (dt > 0.0) ? (((vOutNew - vOutOld) / dt) * slewDispMult) : 0.0;
 
             t += dt;
             ctx.time = t;
@@ -397,7 +453,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
             bool printToConsole = (acceptedSteps % 25 == 0) || (t >= (stopT - TIME_SLACK));
             if (printToConsole) {
-                std::cout << std::left << std::setw(14) << (t * 1e6);
+                std::cout << std::left << std::setw(14) << (t * timeDispMult);
             }
 
             pulseCsv << t;
@@ -442,6 +498,11 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     } catch (const std::exception& e) {
         std::cerr << "\n[FATAL] Pulse Transient Matrix Sweep Loop Aborted: " << e.what() << std::endl;
+    }
+
+    // Restore original DC values so subsequent .OP / .DC / .AC analyses remain intact
+    for (auto& kv : savedDcValues) {
+        kv.first->setValue(kv.second);
     }
 
     // Restore original cout stream formatting flags and precision

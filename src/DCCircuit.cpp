@@ -1,12 +1,15 @@
 // DCCircuit.cpp
 #include "freyalab/DCCircuit.h"
 #include "freyalab/CircuitComponents.h"
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 DCCircuit::DCCircuit(Netlist& netlistInstance) : netlist(netlistInstance) {}
 
@@ -19,14 +22,70 @@ bool DCCircuit::solveMna() {
 
     MnaMatrixContext ctx = netlist.makeMatrixContext(0.0, 0.0, 0);
 
-    bool ok = netlist.runNewtonRaphson(ctx, 150, 1e-9, 1e-12);
+    // 1. Direct Newton-Raphson attempt (fast path for linear & moderately nonlinear circuits)
+    bool ok = netlist.runNewtonRaphson(ctx, 200, 1e-4, 1e-7);
+
+    // 2. SPICE Source-Stepping Homotopy fallback for deep cascaded VLSI meshes & high-gain loops
+    if (!ok) {
+        std::vector<std::pair<Component*, double>> savedSources;
+        netlist.inspectComponents([&savedSources](Component& comp, MnaIndex) {
+            ComponentType cType = comp.getType();
+            if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::CURRENT_SOURCE) {
+                savedSources.push_back({&comp, comp.getValue()});
+            }
+        });
+
+        if (!savedSources.empty()) {
+            // Reset state to trivial 0V solution (exact solution at scale = 0.0)
+            std::fill(netlist.getStateV().begin(), netlist.getStateV().end(), 0.0);
+            netlist.inspectComponents([](Component& comp, MnaIndex) {
+                comp.resetState();
+            });
+
+            double scale = 0.0;
+            double step  = 0.05; // 5% supply ramp increments
+            bool homotopyFailed = false;
+
+            while (scale < 1.0 - 1e-12) {
+                double nextScale = std::min(1.0, scale + step);
+                for (auto& entry : savedSources) {
+                    entry.first->setValue(entry.second * nextScale);
+                }
+
+                std::vector<double> backupState = netlist.getStateV();
+                bool stepOk = netlist.runNewtonRaphson(ctx, 120, 1e-4, 1e-7);
+
+                if (stepOk) {
+                    scale = nextScale;
+                    step = std::min(0.10, step * 1.25);
+                } else {
+                    netlist.getStateV() = backupState;
+                    step *= 0.5;
+                    if (step < 1e-4) {
+                        homotopyFailed = true;
+                        break;
+                    }
+                }
+            }
+
+            // Always restore exact original source values
+            for (auto& entry : savedSources) {
+                entry.first->setValue(entry.second);
+            }
+
+            if (!homotopyFailed) {
+                // Polish at 100% nominal bias from the homotopy-converged operating point
+                ok = netlist.runNewtonRaphson(ctx, 200, 1e-4, 1e-7);
+            }
+        }
+    }
+
     if (ok) {
         netlist.getHistoricV() = netlist.getStateV();
         netlist.getMidpointV() = netlist.getStateV();
         netlist.commitComponentHistories(ctx);
     }
     return ok;
-
 }
 
 void DCCircuit::printOperatingPointTable(const std::vector<double>& state) {
@@ -186,7 +245,19 @@ void DCCircuit::runDcSweepAnalysis(const std::string& sourceName, double startVa
     double eps = stepMag * 0.01;
 
     double currentSweepVal = startVal;
-    std::vector<double> lastValidState = netlist.getCurrentState();
+    std::vector<double> initialStateBackup = netlist.getCurrentState();
+    std::vector<double> lastValidState(netlist.getStateV().size(), 0.0);
+
+    // 1. Save the original parameter/source value before mutating it during the sweep
+    double originalSourceVal = 0.0;
+    bool hasOriginalVal = false;
+    netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+        (void)extraIdx;
+        if (!hasOriginalVal && comp.getName() == sourceName) {
+            originalSourceVal = comp.getValue();
+            hasOriginalVal = true;
+        }
+    });
 
     auto hasMoreSteps = [&]() -> bool {
         if (std::abs(stopVal - startVal) <= 1e-15) {
@@ -257,10 +328,24 @@ void DCCircuit::runDcSweepAnalysis(const std::string& sourceName, double startVa
         currentSweepVal += signedStep;
     }
 
+    // 2. Restore original source value and state vector so subsequent analyses (.AC, .TRAN) start clean
+    if (hasOriginalVal) {
+        netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            (void)extraIdx;
+            if (comp.getName() == sourceName) {
+                comp.setValue(originalSourceVal);
+            }
+        });
+    }
+    if (!initialStateBackup.empty() && initialStateBackup.size() == netlist.getStateV().size()) {
+        netlist.getStateV() = initialStateBackup;
+    }
+
     csvV.close();
     csvI.close();
     csvP.close();
 
     std::cout << "DC Sweep completed successfully. Matrix datasets committed to CSV." << std::endl;
+   
 }
 
