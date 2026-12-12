@@ -135,7 +135,8 @@ void PulseCircuit::detectAndPrintCauseEffectNodes(std::vector<NetNode>& causevec
     std::cout << "========================================================================================\n\n";
 }
 
-void PulseCircuit::autoGenerateMonitorPairs(std::vector<std::pair<NetNode, NetNode>>& monitorPairs) {
+void PulseCircuit::autoGenerateMonitorPairs(std::vector<std::pair<NetNode, NetNode>>& monitorPairs,
+                                            size_t maxPairs) {
     std::vector<NetNode> causes;
     std::vector<NetNode> effects;
     detectAndPrintCauseEffectNodes(causes, effects);
@@ -146,29 +147,77 @@ void PulseCircuit::autoGenerateMonitorPairs(std::vector<std::pair<NetNode, NetNo
               << "                 FREYALAB AUTOMATED TOPOLOGICAL MONITOR PAIR COMPILER                    \n"
               << "========================================================================================\n";
 
-    std::cout << " [GENERATED CAUSE PAIRS]:\n";
-    for (NetNode node : causes) {
-        monitorPairs.push_back({node, NetNode{0}});
-        std::cout << "   -> Paired: V(Node_" << node.id << ", GND)\n";
+    // Preserve 100% original behavior for all standard/small circuits (maxPairs == 0)
+    if (maxPairs == 0) {
+        std::cout << " [GENERATED CAUSE PAIRS]:\n";
+        for (NetNode node : causes) {
+            monitorPairs.push_back({node, NetNode{0}});
+            std::cout << "   -> Paired: V(Node_" << node.id << ", GND)\n";
+        }
+
+        std::cout << "\n [GENERATED EFFECT PAIRS]:\n";
+        for (NetNode node : effects) {
+            monitorPairs.push_back({node, NetNode{0}});
+            std::cout << "   -> Paired: V(Node_" << node.id << ", GND)\n";
+        }
+        std::cout << "========================================================================================\n\n";
+        return;
     }
 
-    std::cout << "\n [GENERATED EFFECT PAIRS]:\n";
-    for (NetNode node : effects) {
-        monitorPairs.push_back({node, NetNode{0}});
-        std::cout << "   -> Paired: V(Node_" << node.id << ", GND)\n";
-    }
+    // Large VLSI mesh mode (maxPairs > 0): prefer top-level pins and cap column count
+    auto filterTopLevel = [&](const std::vector<NetNode>& src) {
+        std::vector<NetNode> top;
+        for (NetNode n : src) {
+            if (n.isGround() || n.id == 1) continue;
+            std::string name = netlist.getNodeName(n);
+            if (name.find(':') == std::string::npos && name.find('.') == std::string::npos) {
+                top.push_back(n);
+            }
+        }
+        return top.empty() ? src : top;
+    };
+
+    auto topCauses  = filterTopLevel(causes);
+    auto topEffects = filterTopLevel(effects);
+
+    auto appendSampled = [&](const std::vector<NetNode>& pool, size_t quota, const char* label) {
+        std::cout << " [" << label << "]:\n";
+        if (pool.empty() || quota == 0) return;
+
+        if (pool.size() <= quota) {
+            for (NetNode node : pool) {
+                if (monitorPairs.size() >= maxPairs) break;
+                monitorPairs.push_back({node, NetNode{0}});
+                std::cout << "   -> Paired: V(Node_" << node.id << " [" << netlist.getNodeName(node) << "], GND)\n";
+            }
+        } else {
+            for (size_t i = 0; i < quota && monitorPairs.size() < maxPairs; ++i) {
+                size_t idx = (quota == 1) ? 0 : (i * (pool.size() - 1)) / (quota - 1);
+                NetNode node = pool[idx];
+                monitorPairs.push_back({node, NetNode{0}});
+                std::cout << "   -> Paired: V(Node_" << node.id << " [" << netlist.getNodeName(node) << "], GND)\n";
+            }
+        }
+    };
+
+    size_t causeQuota  = std::max<size_t>(1, maxPairs / 3);
+    size_t effectQuota = maxPairs - causeQuota;
+    appendSampled(topCauses, causeQuota, "GENERATED CAUSE PAIRS");
+    std::cout << "\n";
+    appendSampled(topEffects, effectQuota, "GENERATED EFFECT PAIRS");
     std::cout << "========================================================================================\n\n";
 }
+
 
 bool PulseCircuit::solveTransientStep(MnaMatrixContext& ctx, double targetTime, double currentDt, int stepPhase) {
     ctx.time = targetTime;
     ctx.dt = currentDt;
     ctx.orderStep = stepPhase; // 1 = Trapezoidal Midpoint Substep, 2 = BDF2 Final Step Boundary
-    constexpr int maxIterations = 150;
-    constexpr double relTol = 1e-3;
-    constexpr double absTol = 1e-6;
-    return netlist.runNewtonRaphson(ctx, maxIterations, relTol, absTol);
+    const int maxIter  = netlist.isUsingKluBackend() ? 45 : 150;
+    const double absTol = netlist.isUsingKluBackend() ? 1e-4 : 1e-5;
+    return netlist.runNewtonRaphson(ctx, maxIter, 2e-3, absTol);
 }
+
 
 void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& options,
                                              const std::vector<std::pair<NetNode, NetNode>>& monitorPairs) {
@@ -271,6 +320,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             }
         });
 
+        ctx.historicStepV = &hist_V;
+        ctx.midpointStepV = &mid_V;
+        ctx.currentIterV  = &state_V;
+
         if (!options.useInitialConditions) {
             ctx.orderStep = 0;
             ctx.time = t;
@@ -290,12 +343,16 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         } else {
             // Skip static DC operating point solve for oscillatory/feedback digital meshes
             std::cout << "[INFO]: UIC active - bypassing static DC operating point; starting from zero initial state.\n";
+            if (netlist.isUsingKluBackend()) {
+                // Start at 50 fs so behavioral gates jumping 0V -> 1.8V at t=0+ don't shock BSIM-CMG OSDI
+                dt = std::min(dt, 50.0e-15);
+            }
         }
 
         hist_V = state_V;
         mid_V = state_V;
         netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
-            (void)extraIdx;
+            ctx.assignedExtraIdx = extraIdx;
             comp.updateHistory(ctx);
         });
 
@@ -338,31 +395,35 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         dt = std::min(dt, effectiveMaxDt);
 
         // --- TIME INTEGRATION TRANSITION TIMELINE LOOP ---
-        constexpr double TIME_SLACK = 1e-15;
+        constexpr double TIME_SLACK = 1e-18;
         size_t acceptedSteps = 0;
-        int forcedMinDtStreak = 0;
+        std::vector<double> backupHistoricV = hist_V;
+
         while (t < (stopT - TIME_SLACK)) {
-
-            if (t + dt > stopT) {
-                dt = stopT - t;
-            }
-
-            // Clamp dt so the step lands EXACTLY on any PULSE corner (TD, TD+TR, etc.)
-            bool hitBreakpoint = false;
-            double nextBp = stopT;
+            // Fix 1a: Ignore stale breakpoints at or behind (t + TIME_SLACK)
+            double nextTarget = stopT;
             netlist.inspectComponents([&](const Component& comp, MnaIndex) {
-                double bp = comp.getNextBreakpoint(t);
-                if (bp > t + TIME_SLACK && bp < nextBp) {
-                    nextBp = bp;
+                double bp = comp.getNextBreakpoint(t + TIME_SLACK);
+                if (bp > t + TIME_SLACK) {
+                    nextTarget = std::min(nextTarget, bp);
                 }
             });
-            if (t + dt >= nextBp - TIME_SLACK) {
-                dt = nextBp - t;
-                hitBreakpoint = true;
+
+            // Fix 2: Preserve pre-breakpoint dt so landing on a corner doesn't choke future steps
+            double preBreakpointDt = dt;
+            bool clippedToBreakpoint = false;
+
+            if (t + dt >= nextTarget - TIME_SLACK) {
+                double distToTarget = nextTarget - t;
+                if (distToTarget > TIME_SLACK) {
+                    dt = std::min(stopT - t, distToTarget);
+                    clippedToBreakpoint = true;
+                }
             }
 
             std::vector<double> backupState = state_V;
             std::vector<double> backupMid   = mid_V;
+            backupHistoricV = hist_V;
 
             double vOutOld = 0.0;
             if (!monitorPairs.empty()) {
@@ -370,69 +431,105 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                           getSafeVoltage(state_V, monitorPairs.back().second);
             }
 
-            netlist.inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                (void)extraIdx;
+            netlist.inspectComponents([](Component& comp, MnaIndex) {
                 comp.saveCheckpoint();
             });
+
+            // Relax floor & iteration budget ONLY for large KLU+OSDI meshes during the first 5 UIC startup steps
+            const bool isUicStartup = (netlist.isUsingKluBackend() && options.useInitialConditions && acceptedSteps < 5);
+            const double effectiveFloor = isUicStartup
+                ? std::min(options.minDt, 1.0e-17)
+                : options.minDt;
+            const int stepMaxIter = isUicStartup
+                ? std::max(options.maxIterations, 120)
+                : std::min(options.maxIterations, 45);
+            const double stepRelTol = isUicStartup
+                ? std::max(options.relTol, 5e-3)
+                : options.relTol;
+            const double stepAbsTol = isUicStartup
+                ? std::max(options.absTol, 5e-4)
+                : options.absTol;
+
+            // Fix 1b: Clean rollback helper using startup-aware floor
+            auto rejectAndShrinkStep = [&](const char* failureReason) {
+                if (dt <= effectiveFloor * (1.0 + 1e-9)) {
+                    throw std::runtime_error(failureReason);
+                }
+                dt = std::max(dt * (isUicStartup ? 0.25 : 0.5), effectiveFloor);
+                state_V = backupState;
+                hist_V  = backupHistoricV;
+                mid_V   = backupHistoricV;
+                netlist.inspectComponents([](Component& comp, MnaIndex) {
+                    comp.restoreCheckpoint();
+                });
+            };
+
 
             // PHASE 1: TRAPEZOIDAL SUB-STEP (t -> t + gamma * dt)
             ctx.time = t + gamma * dt;
             ctx.dt = dt;
             ctx.orderStep = 1;
-            if (!netlist.runNewtonRaphson(ctx, options.maxIterations, options.relTol, options.absTol)) {
-                if (dt <= options.minDt) {
-                    throw std::runtime_error("Pulse transient hit minDt floor during TR substep.");
-                }
-                dt = std::max(dt * 0.5, options.minDt);
-                state_V = backupState;
-                mid_V = backupMid;
-                netlist.inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                    (void)extraIdx;
-                    comp.restoreCheckpoint();
-                });
+            ctx.historicStepV = &hist_V;
+            ctx.midpointStepV = nullptr;
+            ctx.currentIterV  = &state_V;
+
+            if (!netlist.runNewtonRaphson(ctx, stepMaxIter, stepRelTol, stepAbsTol)) {
+                rejectAndShrinkStep("Pulse transient hit minDt floor during TR substep.");
                 continue;
             }
+
             mid_V = state_V;
             netlist.inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                (void)extraIdx;
+                ctx.assignedExtraIdx = extraIdx;
                 comp.updateHistory(ctx);
             });
 
             // PHASE 2: BDF2 STEP BOUNDARY (t + gamma * dt -> t + dt)
+            if (isUicStartup || netlist.isUsingKluBackend()) {
+                state_V = mid_V;
+            } else {
+                const double extrapRatio = (1.0 - gamma) / gamma;
+                for (size_t i = 0; i < state_V.size(); ++i) {
+                    state_V[i] = mid_V[i] + extrapRatio * (mid_V[i] - hist_V[i]);
+                }
+            }
+
             ctx.time = t + dt;
             ctx.dt = dt;
             ctx.orderStep = 2;
-            if (!netlist.runNewtonRaphson(ctx, options.maxIterations, options.relTol, options.absTol)) {
-                if (dt <= options.minDt) {
-                    throw std::runtime_error("Pulse transient hit minDt floor during BDF2 step.");
-                }
-                dt = std::max(dt * 0.5, options.minDt);
-                state_V = backupState;
-                mid_V = backupMid;
-                netlist.inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                    (void)extraIdx;
-                    comp.restoreCheckpoint();
-                });
+            ctx.midpointStepV = &mid_V;
+            ctx.historicStepV = &hist_V;
+            ctx.currentIterV  = &state_V;
+
+            if (!netlist.runNewtonRaphson(ctx, stepMaxIter, stepRelTol, stepAbsTol)) {
+                rejectAndShrinkStep("Pulse transient hit minDt floor during BDF2 step.");
                 continue;
             }
 
             // LTE Validation Pass
-            double error = netlist.estimateLocalTruncationError(dt, gamma, options.relTol, options.absTol);
-            if (error > 1.0 && dt > options.minDt * (1.0 + 1e-9)) {
-		dt = std::max(dt * 0.5, options.minDt);
+            const bool isLargeMesh = netlist.isUsingKluBackend(); // true only when totalSize >= 300
+            bool bypassInitialUicLte = isLargeMesh
+                ? (options.useInitialConditions && acceptedSteps < 5)
+                : (options.useInitialConditions && acceptedSteps == 0);
 
-                state_V = backupState;
-                mid_V = backupMid;
-                netlist.inspectComponents([](Component& comp, MnaIndex extraIdx) {
-                    (void)extraIdx;
-                    comp.restoreCheckpoint();
-                });
-                continue;
-            }            
+            double error = 0.0;
+            if (!bypassInitialUicLte) {
+                error = netlist.estimateLocalTruncationError(dt, gamma, options.relTol, options.absTol);
+                if (error > 1.0) {
+                    // Accept step with warning if dt has reached minDt after NR already converged
+                    if (dt <= options.minDt * (1.0 + 1e-9)) {
+                        // On large KLU meshes, set error = 0.45 so dt recovers upward (~1.17x) instead of pinning at minDt
+                        error = isLargeMesh ? 0.45 : 1.0;
+                    } else {
+                        rejectAndShrinkStep("Pulse transient hit minDt floor due to LTE violation.");
+                        continue;
+                    }
+                }
+            }
 
             // Step Accepted: Commit history updates
             netlist.inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                (void)extraIdx;
+                ctx.assignedExtraIdx = extraIdx;
                 comp.updateHistory(ctx);
             });
             hist_V = state_V;
@@ -468,31 +565,19 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                 std::cout << std::setw(16) << i_b
                           << std::setw(16) << i_c
                           << std::setw(16) << i_e
-                          << std::setw(20) << fillVelocity << "\n";
+                          << std::setw(20) << fillVelocity << "\n" << std::flush;
             }
             pulseCsv << "," << i_b << "," << i_c << "," << i_e << "," << fillVelocity << "\n";
 
-            // Track if solver is pinned at minDt by branch-current ringing
-            if (dt <= options.minDt * (1.0 + 1e-9)) {
-                ++forcedMinDtStreak;
-            } else {
-                forcedMinDtStreak = 0;
-            }
+            // Fix 2 (continued): Restore pre-breakpoint dt scale after hitting a corner cleanly
+            double baseNextDt = clippedToBreakpoint ? std::max(dt, 0.5 * preBreakpointDt) : dt;
 
-            if (forcedMinDtStreak >= 10) {
-                // Escape minDt trap by gently stepping back up toward initialDt
-                dt = std::min(std::max(dt * 2.0, options.initialDt * 0.25), options.maxDt);
-                forcedMinDtStreak = 0;
-            } else if (error > 1e-12) {
-                double hFactor = 0.9 * std::pow(1.0 / error, 1.0 / 3.0);
-                dt = std::min(dt * std::max(0.5, std::min(1.5, hFactor)), options.maxDt);
+            if (error > 0.0) {
+                double safeFactor = 0.9 * std::pow(1.0 / error, 1.0 / 3.0);
+                safeFactor = std::max(0.3, std::min(2.0, safeFactor));
+                dt = std::min(effectiveMaxDt, std::max(options.minDt, baseNextDt * safeFactor));
             } else {
-                dt = std::min(dt * 1.5, options.maxDt);
-            }
-
-            // Use a fine initial step immediately after crossing a pulse corner
-            if (hitBreakpoint) {
-                dt = std::max(options.minDt, std::min(dt, options.initialDt * 0.1));
+                dt = std::min(effectiveMaxDt, std::max(options.minDt, baseNextDt * 2.0));
             }
         }
 

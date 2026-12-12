@@ -2,6 +2,7 @@
 #pragma once
 #include "Netlist.h"
 #include "CircuitComponents.h"
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +32,9 @@ public:
 
     // Automatically scans the circuit topology, extracts Cause and Effect NetNodes,
     // and maps them as differential measurement pairs relative to Ground (NetNode{0}).
-    void autoGenerateMonitorPairs(std::vector<std::pair<NetNode, NetNode>>& monitorPairs);
+    // When maxPairs > 0, prioritizes top-level nodes and caps the sampled pair count.
+    void autoGenerateMonitorPairs(std::vector<std::pair<NetNode, NetNode>>& monitorPairs,
+                                  size_t maxPairs = 0);
 
     // Dynamic inspection to verify if the model space contains valid active elements
     bool isPulseCircuit();

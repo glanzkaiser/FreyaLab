@@ -13,8 +13,15 @@ SOURCES += HarmonicBalance.cpp PeriodicAnalysis.cpp TransmissionLine.cpp
 OBJS = $(addsuffix .o, $(basename $(notdir $(SOURCES))))
 UNAME_S := $(shell uname -s)
 
-CXXFLAGS = -std=c++17 -O2 -fPIC -fopenmp -I$(INC_DIR)
-CXXFLAGS += -g -Wall -Wformat
+CXXFLAGS = -std=c++17 -O3 -fPIC -fopenmp -I$(INC_DIR)
+CXXFLAGS += -Wall -Wformat
+
+LDFLAGS = -shared -fopenmp
+
+ifeq ($(SANITIZE), 1)
+	CXXFLAGS += -g -fsanitize=address -fno-omit-frame-pointer
+	LDFLAGS  += -fsanitize=address
+endif
 
 ##---------------------------------------------------------------------
 ## BUILD FLAGS PER PLATFORM
@@ -36,7 +43,7 @@ all: $(LIB)
 	@echo Build complete for $(ECHO_MESSAGE)
 
 $(LIB): $(OBJS)
-	$(CXX) -shared -fopenmp -o $@ $^ $(CXXFLAGS) 
+	$(CXX) $(LDFLAGS) -o $@ $^ $(CXXFLAGS) 
 
 clean:
 	rm -f $(OBJS) $(LIB)

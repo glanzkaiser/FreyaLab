@@ -7,6 +7,7 @@
 #include <complex>
 #include <iostream>
 #include <limits>
+#include <array>
 
 constexpr double K_BOLTZMANN    = 1.380649e-23; // J/K (exact SI)
 constexpr double Q_ELECTRON     = 1.602176634e-19; // C (exact SI)
@@ -2354,19 +2355,39 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
     const size_t numInputs = nodes.size() - 1;
     NetNode nOut = nodes.back();
 
-    // Sharpness = 350.0 gives >99.8% rail saturation at +/-10 mV from threshold (2.49V / 2.51V)
+    // Track live supply rail voltage if bound to a VDD node (prevents 1.8V jump when VDD=0V)
+    double activeHighV   = outputHighV;
+    double activeThreshV = thresholdVoltage;
+    double vSupply       = outputHighV;
+    bool trackSupply     = false;
+
+    MnaIndex mSupply = MnaIndex::fromNetNode(supplyNode);
+    if (mSupply.isValid() && ctx.currentIterV) {
+        vSupply = getSafeVoltage(ctx.currentIterV, supplyNode);
+        if (vSupply < outputHighV) {
+            trackSupply   = true;
+            activeHighV   = std::max(outputLowV, vSupply);
+            activeThreshV = outputLowV + 0.5 * (activeHighV - outputLowV);
+        }
+    }
+
+    // Sharpness = 350.0 gives >99.8% rail saturation at +/-10 mV from threshold
     constexpr double kTransitionSharpness = 350.0;
     constexpr double kMaxTanhArg          = 20.0;
 
-    std::vector<double> vInputs(numInputs, 0.0);
-    std::vector<double> smoothIn(numInputs, 0.0);
-    std::vector<double> dsmoothDv(numInputs, 0.0);
+    if (numInputs > 16) {
+        throw std::runtime_error("Digital IC error: [" + name + "] exceeds max 16 inputs.");
+    }
+
+    std::array<double, 16> vInputs{};
+    std::array<double, 16> smoothIn{};
+    std::array<double, 16> dsmoothDv{};
 
     for (size_t k = 0; k < numInputs; ++k) {
         double vk = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nodes[k]) : 0.0;
         vInputs[k] = vk;
 
-        double rawArg  = kTransitionSharpness * (vk - thresholdVoltage);
+        double rawArg  = kTransitionSharpness * (vk - activeThreshV);
         double tanhArg = std::max(-kMaxTanhArg, std::min(kMaxTanhArg, rawArg));
         double tanhVal = std::tanh(tanhArg);
         double sech2   = (std::abs(rawArg) <= kMaxTanhArg) ? (1.0 - tanhVal * tanhVal) : 0.0;
@@ -2376,7 +2397,7 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
     }
 
     double continuousLogicState = 0.0;
-    std::vector<double> dLogicDv(numInputs, 0.0);
+    std::array<double, 16> dLogicDv{};
 
     switch (gate) {
         case GateType::NOT: {
@@ -2450,7 +2471,7 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
     }
 
     // 3. Map internal state onto hardware voltage rails using exact analytical Jacobian derivatives
-    const double vScale = outputHighV - outputLowV;
+    const double vScale = activeHighV - outputLowV;
     continuousLogicState = std::max(0.0, std::min(1.0, continuousLogicState));
     const double targetV = outputLowV + continuousLogicState * vScale;
 
@@ -2464,6 +2485,17 @@ void BehaviorLogicGateComponent::stamp(MnaMatrixContext& ctx) {
         if (mInK.isValid() && dVtarget_dvk != 0.0) {
             ctx.G.addValue(idx.idx, mInK.idx, -dVtarget_dvk);
         }
+    }
+
+    // Include supply sensitivity d(targetV)/d(Vdd) when VDD is ramping below nominal VHIGH
+    if (trackSupply && mSupply.isValid() && vSupply > outputLowV) {
+        double dLogic_dVdd = 0.0;
+        for (size_t k = 0; k < numInputs; ++k) {
+            dLogic_dVdd += -0.5 * dLogicDv[k]; // activeThreshV = 0.5 * Vdd -> dThresh/dVdd = 0.5
+        }
+        double dVtarget_dVdd = continuousLogicState + vScale * dLogic_dVdd;
+        linearOffset += dVtarget_dVdd * vSupply;
+        ctx.G.addValue(idx.idx, mSupply.idx, -dVtarget_dVdd);
     }
 
     // Consistent Taylor/Chord RHS ensures exact equilibrium Vout = targetV at convergence
@@ -2646,6 +2678,12 @@ void BehaviorLogicGateComponent::getSparsityPattern(std::vector<std::pair<MnaInd
         if (mInK.isValid()) {
             patterns.push_back({brRow, mInK});
         }
+    }
+
+    // Register optional live VDD supply rail sensitivity entry
+    MnaIndex mSupply = MnaIndex::fromNetNode(supplyNode);
+    if (mSupply.isValid()) {
+        patterns.push_back({brRow, mSupply});
     }
 }
 

@@ -553,8 +553,11 @@ private:
     double outputHighV;
     double outputLowV;
     double outputResistance;
+    NetNode supplyNode{}; // Live VDD supply rail node (invalid/ground = fixed static rails)
     double lastIterVa = std::numeric_limits<double>::quiet_NaN();
     double lastIterVb = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> prevIterInputs;
+    double prevIterSupply = std::numeric_limits<double>::quiet_NaN();
 
 public:
     BehaviorLogicGateComponent(
@@ -566,15 +569,31 @@ public:
         double vLow = 0.0,
         double rOut = 10.0);
 
+    void setSupplyNode(NetNode railNode) { supplyNode = railNode; }
+    NetNode getSupplyNode() const { return supplyNode; }
+
     bool hasAutoLevels() const { return outputHighV < 0.0 || thresholdVoltage < 0.0; }
-    void resolveAutoLevels(double supplyV) {
+    void resolveAutoLevels(double supplyV, NetNode railNode = NetNode{}) {
         if (outputHighV < 0.0) outputHighV = supplyV;
         if (thresholdVoltage < 0.0) thresholdVoltage = 0.5 * (outputHighV + outputLowV);
+        if (!railNode.isGround()) supplyNode = railNode;
     }
 
     void resetState() override {
         lastIterVa = std::numeric_limits<double>::quiet_NaN();
         lastIterVb = std::numeric_limits<double>::quiet_NaN();
+        prevIterInputs.clear();
+        prevIterSupply = std::numeric_limits<double>::quiet_NaN();
+    }
+
+    void saveCheckpoint() override {
+        prevIterInputs.clear();
+        prevIterSupply = std::numeric_limits<double>::quiet_NaN();
+    }
+
+    void restoreCheckpoint() override {
+        prevIterInputs.clear();
+        prevIterSupply = std::numeric_limits<double>::quiet_NaN();
     }
 
     int getExtraRowRequirement() const override { return 1; }
@@ -587,6 +606,7 @@ public:
 
     GateType getGateType() const { return gate; }
 };
+
 
 
 class MutualInductance : public Component {

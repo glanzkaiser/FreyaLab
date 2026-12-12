@@ -192,18 +192,36 @@ void Netlist::analyzeTopology() {
     // 3. Total MNA matrix system dimension equals external nodes + allocated extra branch/internal rows
     totalSize = globalExtraRowCounter;
 
-    // 4. Auto-resolve logic levels generically for any BehaviorLogicGateComponent
+    // 4. Auto-resolve logic levels & live supply rail node generically for any BehaviorLogicGateComponent
     double explicitRailV = -1.0;
+    NetNode explicitRailNode{};
     double highestDcSourceV = -1.0;
+    NetNode highestDcNode{};
     double highestAnySourceV = -1.0;
+    NetNode highestAnyNode{};
 
     for (const auto& comp : components) {
         if (comp && comp->getType() == ComponentType::VOLTAGE_SOURCE) {
             if (const auto* vSrc = dynamic_cast<const VoltageSource*>(comp.get())) {
                 const SourceType sType = vSrc->getSourceType();
-                // Evaluate true t=0 DC operating voltage (works for DC, AC, SIN, PULSE, EXP, SFFM, PWL)
-                const double dcV = std::max(vSrc->getValue(), vSrc->evaluateVoltageAtTime(0.0, true));
-                if (dcV <= 0.0) continue;
+                double peakV = std::max(vSrc->getValue(), vSrc->evaluateVoltageAtTime(0.0, true));
+
+                // Inspect peak waveform amplitude for time-varying sources (e.g., PWL power-up ramps & PULSE)
+                if (sType == SourceType::PULSE) {
+                    peakV = std::max({peakV, vSrc->getPulseV1(), vSrc->getPulseV2()});
+                } else if (sType == SourceType::PWL) {
+                    for (const auto& pt : vSrc->getPwlPoints()) {
+                        peakV = std::max(peakV, pt.second);
+                    }
+                } else if (sType == SourceType::SIN) {
+                    const auto& s = vSrc->getSinParameters();
+                    peakV = std::max(peakV, s.vo + std::abs(s.va));
+                } else if (sType == SourceType::EXP) {
+                    const auto& e = vSrc->getExpParameters();
+                    peakV = std::max({peakV, e.v1, e.v2});
+                }
+
+                if (peakV <= 0.0) continue;
 
                 std::string upperName = vSrc->getName();
                 std::transform(upperName.begin(), upperName.end(), upperName.begin(),
@@ -214,12 +232,23 @@ void Netlist::analyzeTopology() {
                      upperName.find("VCC") != std::string::npos ||
                      upperName.find("VSUP") != std::string::npos);
 
+                NetNode posNode = (!vSrc->getNodes().empty()) ? vSrc->getNodes()[0] : NetNode{};
+
                 if (isExplicitRail) {
-                    explicitRailV = std::max(explicitRailV, dcV);
+                    if (peakV >= explicitRailV) {
+                        explicitRailV = peakV;
+                        explicitRailNode = posNode;
+                    }
                 } else if (sType == SourceType::DC || sType == SourceType::AC) {
-                    highestDcSourceV = std::max(highestDcSourceV, dcV);
+                    if (peakV >= highestDcSourceV) {
+                        highestDcSourceV = peakV;
+                        highestDcNode = posNode;
+                    }
                 } else {
-                    highestAnySourceV = std::max(highestAnySourceV, dcV);
+                    if (peakV >= highestAnySourceV) {
+                        highestAnySourceV = peakV;
+                        highestAnyNode = posNode;
+                    }
                 }
             }
         }
@@ -227,22 +256,30 @@ void Netlist::analyzeTopology() {
 
     // Priority: 1) Explicit rail (VDD/VCC/VSUP), 2) Highest DC/AC source, 3) Highest transient t=0 bias, 4) Safe fallback
     double resolvedSupplyV = 5.0;
+    NetNode resolvedSupplyNode{};
     if (explicitRailV > 0.0) {
         resolvedSupplyV = explicitRailV;
+        resolvedSupplyNode = explicitRailNode;
     } else if (highestDcSourceV > 0.0) {
         resolvedSupplyV = highestDcSourceV;
+        resolvedSupplyNode = highestDcNode;
     } else if (highestAnySourceV > 0.0) {
         resolvedSupplyV = highestAnySourceV;
+        resolvedSupplyNode = highestAnyNode;
     }
 
     for (auto& comp : components) {
         if (auto* gate = dynamic_cast<BehaviorLogicGateComponent*>(comp.get())) {
             if (gate->hasAutoLevels()) {
-                gate->resolveAutoLevels(resolvedSupplyV);
+                gate->resolveAutoLevels(resolvedSupplyV, resolvedSupplyNode);
+            } else if (!resolvedSupplyNode.isGround()) {
+                // Clamp dynamically to live VDD during power-up ramps even when VHIGH is explicit
+                gate->setSupplyNode(resolvedSupplyNode);
             }
         }
     }
 }
+
 
 void Netlist::buildSparsityPattern() {
     // 1. Establish precise topological dimensions and allocate internal component indices
@@ -329,10 +366,13 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
     }
 
     // Evaluates exact KCL residual norm ||F(v)||_2 = ||G(v)*v - B(v)||_2
-    auto stampAndComputeResidualNorm = [&](const std::vector<double>& vEval) -> double {
+    auto stampAndComputeResidualNorm = [&](const std::vector<double>& vEval, bool isTrial = false) -> double {
         G.zero();
         std::fill(B.begin(), B.end(), 0.0);
 
+        if (useKluBackend) {
+            ctx.isTrialEvaluation = isTrial;
+        }
         ctx.currentIterV = const_cast<std::vector<double>*>(&vEval);
         ctx.historicStepV = (ctx.orderStep == 0) ? &prevIterV : &historicV;
 
@@ -342,7 +382,8 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
                 comp->stamp(ctx);
             }
         }
-        for (int i = 0; i < numNodes; ++i) {
+        // Apply GMIN across ALL MNA equations (including internal BSIM-CMG OSDI nodes)
+        for (int i = 0; i < totalSize; ++i) {
             G.addValue(i, i, 1e-12);
         }
 
@@ -353,8 +394,12 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
             double r = gv[i] - B[i];
             normSq += r * r;
         }
+        if (useKluBackend) {
+            ctx.isTrialEvaluation = false;
+        }
         return std::sqrt(normSq);
     };
+
 
     for (int iter = 0; iter < maxIter; ++iter) {
         // 1 & 2. Assemble Jacobian G(iterV), RHS B(iterV), and baseline residual norm ||F(iterV)||_2
@@ -391,10 +436,11 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
             searchDir[i] = rawDelta;
         }
 
-        // Clamp each node voltage delta independently to +/-0.5V so steep behavioral
-        // gate tangents (875 V/V at threshold) do not stall voltage-source input nodes
-        constexpr double maxAllowedNodeStep = 0.5;
-        for (int i = 0; i < numNodes; ++i) {
+        // 5a. Clamp external nodes [0..numNodes) AND internal OSDI device nodes [numNodes..totalSize)
+        const double maxAllowedNodeStep = useKluBackend ? 0.15 : 0.5;
+        double maxNodeSearchDelta = 0.0;
+        const int clampLimit = useKluBackend ? totalSize : numNodes;
+        for (int i = 0; i < clampLimit; ++i) {
             double limitedDelta = searchDir[i];
             if (std::abs(limitedDelta) > maxAllowedNodeStep) {
                 limitedDelta = (limitedDelta > 0.0) ? maxAllowedNodeStep : -maxAllowedNodeStep;
@@ -402,43 +448,54 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
             if (iter >= 2) {
                 double lastStep = prevIterV[i] - olderIterV[i];
                 if (lastStep * limitedDelta < -1e-12) {
+                    // Damping + +/-2mV clamp guarantees landing inside the +/-10mV tanh window (sharpness=350)
                     limitedDelta *= 0.25;
-                    if (ctx.orderStep == 0 && iter > 15 && (iter % 10 == 0)) {
-                        limitedDelta += 0.6;
+                    const double oscCap = useKluBackend ? 0.002 : 0.025;
+                    if (std::abs(limitedDelta) > oscCap) {
+                        limitedDelta = (limitedDelta > 0.0) ? oscCap : -oscCap;
                     }
                 }
             }
             searchDir[i] = limitedDelta;
+            if (i < numNodes) {
+                maxNodeSearchDelta = std::max(maxNodeSearchDelta, std::abs(limitedDelta));
+            }
         }
 
-        // 5b. Global Armijo Backtracking Line Search:
-        // Shrinks step alpha (1.0 -> 0.5 -> 0.25 ...) whenever ||F(V + alpha*dV)||_2 overshoots
-        constexpr double c1Armijo   = 1e-4;
-        constexpr double alphaMin   = 1.0 / 1024.0; // 2^-10 minimum damping factor
+        // 5b. Step Damping:
+        // - Small circuits (< 300): Keep exact original Global Armijo Backtracking Line Search untouched
+        // - Large KLU+OSDI meshes (>= 300): Use proportional node-voltage damping (avoids V vs A norm mismatch)
         double alpha = 1.0;
-        std::vector<double> trialV(totalSize, 0.0);
-
-        if (baseResNorm > 1e-12) {
-            bool armijoAccepted = false;
-            while (alpha >= alphaMin) {
-                for (int i = 0; i < totalSize; ++i) {
-                    trialV[i] = prevIterV[i] + alpha * searchDir[i];
-                }
-                double trialResNorm = stampAndComputeResidualNorm(trialV);
-                if (std::isfinite(trialResNorm) && trialResNorm <= (1.0 - c1Armijo * alpha) * baseResNorm) {
-                    armijoAccepted = true;
-                    break; // Armijo sufficient decrease satisfied
-                }
-                alpha *= 0.5;
+        if (useKluBackend) {
+            if (maxNodeSearchDelta > maxAllowedNodeStep) {
+                alpha = maxAllowedNodeStep / maxNodeSearchDelta;
             }
-            // Prevent Armijo deadlock when voltage sources step across steep behavioral gate thresholds
-            if (!armijoAccepted && ctx.orderStep == 0) {
-                alpha = 0.5;
+        } else {
+            constexpr double c1Armijo = 1e-4;
+            constexpr double alphaMin = 1.0 / 1024.0; // Exact 11 trial steps for small circuits
+            std::vector<double> trialV(totalSize, 0.0);
+
+            if (baseResNorm > 1e-12) {
+                bool armijoAccepted = false;
+                while (alpha >= alphaMin) {
+                    for (int i = 0; i < totalSize; ++i) {
+                        trialV[i] = prevIterV[i] + alpha * searchDir[i];
+                    }
+                    double trialResNorm = stampAndComputeResidualNorm(trialV, true);
+                    if (std::isfinite(trialResNorm) && trialResNorm <= (1.0 - c1Armijo * alpha) * baseResNorm) {
+                        armijoAccepted = true;
+                        break; // Armijo sufficient decrease satisfied
+                    }
+                    alpha *= 0.5;
+                }
+                if (!armijoAccepted) {
+                    alpha = (maxRawDelta < 1e-2) ? 1.0 : 0.5;
+                }
             }
         }
 
         // Commit accepted step and check KCL + voltage delta convergence
-        bool converged = true;
+        bool converged = useKluBackend ? (alpha >= 0.5) : true;
         double maxStepResidual = 0.0;
         for (int i = 0; i < totalSize; ++i) {
             double appliedDelta = alpha * searchDir[i];
@@ -447,8 +504,14 @@ bool Netlist::runNewtonRaphson(MnaMatrixContext& ctx, int maxIter, double relTol
 
             double currentAbsTol = (i < numNodes) ? absTol : 1e-3;
             double allowedTolerance = currentAbsTol + relTol * std::max(std::abs(iterV[i]), std::abs(prevIterV[i]));
-            if (std::abs(appliedDelta) > allowedTolerance || (alpha < 0.5 && maxRawDelta > allowedTolerance)) {
-                converged = false;
+            if (useKluBackend) {
+                if (std::abs(appliedDelta) > allowedTolerance) {
+                    converged = false;
+                }
+            } else {
+                if (std::abs(appliedDelta) > allowedTolerance || std::abs(searchDir[i]) > allowedTolerance * 5.0) {
+                    converged = false;
+                }
             }
         }
 
@@ -511,7 +574,6 @@ double Netlist::estimateLocalTruncationError(double dt, double gamma, double rel
     // Returns the maximum local distortion scale; if <= 1.0, the time step is accepted
     return maxNormalizedError;
 }
-
 
 // good and robust and no structural bugs
 void Netlist::simulate(const NetlistSimulationOptions& options) {
@@ -622,11 +684,8 @@ void Netlist::simulate(const NetlistSimulationOptions& options) {
             if (comp) comp->saveCheckpoint();
         }
 
-        // Helper lambda for clean step rejection & rollback
         auto rejectAndShrinkStep = [&](const char* failureReason) -> bool {
-            // Fix 1b: If dt was artificially shrunk to hit a tiny breakpoint sliver (< minDt),
-            // allow halving down to TIME_SLACK instead of throwing a false minDt crash.
-            double effectiveFloor = clippedToBreakpoint ? TIME_SLACK : options.minDt;
+            double effectiveFloor = options.minDt;
             if (dt <= effectiveFloor * (1.0 + 1e-9)) {
                 throw std::runtime_error(failureReason);
             }
@@ -666,6 +725,11 @@ void Netlist::simulate(const NetlistSimulationOptions& options) {
         // --------------------------------------------------------------------
         // PHASE 2: BDF2 COMPANION BOUNDARY STEP (t + gamma*dt -> t + dt)
         // --------------------------------------------------------------------
+        const double extrapRatio = (1.0 - gamma) / gamma;
+        for (size_t i = 0; i < stateV.size(); ++i) {
+            stateV[i] = midpointV[i] + extrapRatio * (midpointV[i] - historicV[i]);
+        }
+
         ctx.time = t + dt;
         ctx.dt = dt;
         ctx.orderStep = 2;

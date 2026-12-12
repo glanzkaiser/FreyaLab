@@ -345,11 +345,16 @@ void BsimCmgFet::setupOsdiBuffers() {
 
 int BsimCmgFet::getExtraRowRequirement() const {
     if (!osdiReady || !osdiDesc) return 0;
-    if (osdiDesc->num_nodes > osdiDesc->num_terminals) {
-        return static_cast<int>(osdiDesc->num_nodes - osdiDesc->num_terminals);
+    const auto* collapsed = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
+    int activeExtraNodes = 0;
+    for (uint32_t n = osdiDesc->num_terminals; n < osdiDesc->num_nodes; ++n) {
+        if (!*(collapsed + n)) {
+            ++activeExtraNodes;
+        }
     }
-    return 0;
+    return activeExtraNodes;
 }
+
 
 void BsimCmgFet::allocateRows(int& globalExtraRowCounter) {
     int req = getExtraRowRequirement();
@@ -405,11 +410,20 @@ MnaIndex BsimCmgFet::resolveMnaRowIndex(uint32_t osdiNodeIdx, MnaIndex extraIdx)
         return MnaIndex::fromNetNode(netNode);
     }
 
-    // Uncollapsed internal BSIM-CMG nodes (active when RDSW > 0, RGATEMOD > 0, etc.)
+    // Compact offset: count only uncollapsed internal nodes before targetNode
     MnaIndex baseExtra = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
     if (!baseExtra.isValid()) return MnaIndex{};
-    return MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(targetNode - numTerms));
+
+    const auto* collapsed = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
+    int compactOffset = 0;
+    for (uint32_t n = numTerms; n < targetNode; ++n) {
+        if (!*(collapsed + n)) {
+            ++compactOffset;
+        }
+    }
+    return MnaIndex::fromExtraRow(baseExtra.idx + compactOffset);
 }
+
 
 // ============================================================================
 // Nonlinear DC / Transient Stamping (OSDI v0.4 + Built-in Phase-1 Fallback)
@@ -424,8 +438,6 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     }
 
     const uint32_t totalNodes = osdiDesc->num_nodes;
-    const uint32_t numTerms   = osdiDesc->num_terminals;
-    const auto* collapsed     = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
 
     std::vector<double> prevSolve(totalNodes, 0.0);
     if (ctx.currentIterV) {
@@ -436,17 +448,7 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     }
 
     // Prevent singular extra rows for collapsed internal nodes
-    MnaIndex baseExtra = ctx.assignedExtraIdx.isValid() ? ctx.assignedExtraIdx : assignedExtraRowIdx;
-    if (baseExtra.isValid()) {
-        for (uint32_t n = numTerms; n < totalNodes; ++n) {
-            if (*(collapsed + n)) {
-                MnaIndex unusedRow = MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(n - numTerms));
-                if (unusedRow.isValid()) {
-                    ctx.G.addValue(unusedRow.idx, unusedRow.idx, 1.0);
-                }
-            }
-        }
-    }
+
 
     std::vector<double> currentState = (ctx.orderStep == 2) ? stateHistNc : stateHistN;
     const std::vector<double>& prevState = (ctx.orderStep == 2) ? stateHistNc : stateHistN;
@@ -461,7 +463,7 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
             alpha = 2.0 / std::max(TR_GAMMA * ctx.dt, 1e-18);
         } else {
             double dt2 = std::max((1.0 - TR_GAMMA) * ctx.dt, 1e-18);
-            alpha = (2.0 - TR_GAMMA) / ((1.0 - TR_GAMMA) * dt2);
+            alpha = (2.0 - TR_GAMMA) / dt2;
         }
     }
 
@@ -482,16 +484,25 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     std::fill(resistJac.begin(), resistJac.end(), 0.0);
     std::fill(reactJac.begin(), reactJac.end(), 0.0);
 
-    uint32_t retFlags = osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
+    // Lindungi buffer instanceData utama dari penimpaan saat Armijo trial evaluation (sirkuit < 300)
+    std::vector<uint8_t> trialInstBuf;
+    uint8_t* activeInstPtr = instanceData.data();
+    if (ctx.isTrialEvaluation) {
+        trialInstBuf = instanceData;
+        activeInstPtr = trialInstBuf.data();
+        bindOsdiJacobianSlots(osdiDesc, activeInstPtr, resistJac, reactJac);
+    }
+
+    uint32_t retFlags = osdiDesc->eval(nullptr, activeInstPtr, modelData.data(), &simInfo);
 
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         stampPhase1(ctx);
         return;
     }
 
-    osdiDesc->load_jacobian_resist(instanceData.data(), modelData.data());
+    osdiDesc->load_jacobian_resist(activeInstPtr, modelData.data());
     if (ctx.orderStep > 0) {
-        osdiDesc->load_jacobian_react(instanceData.data(), modelData.data(), alpha);
+        osdiDesc->load_jacobian_react(activeInstPtr, modelData.data(), alpha);
     }
 
 
@@ -507,12 +518,23 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
         }
     }
 
+    // Add GMIN_FLOOR between Drain and Source so off-state FinFETs never leave floating output nodes
+    // Note: For a linear conductance GMIN_FLOOR, f_gmin(V) - G_gmin * V = 0, so RHS contribution is strictly 0.
+    MnaIndex dIdx = resolveMnaRowIndex(0, ctx.assignedExtraIdx);
+    MnaIndex sIdx = resolveMnaRowIndex(2, ctx.assignedExtraIdx);
+    if (dIdx.isValid()) ctx.G.addValue(dIdx.idx, dIdx.idx, GMIN_FLOOR);
+    if (sIdx.isValid()) ctx.G.addValue(sIdx.idx, sIdx.idx, GMIN_FLOOR);
+    if (dIdx.isValid() && sIdx.isValid()) {
+        ctx.G.addValue(dIdx.idx, sIdx.idx, -GMIN_FLOOR);
+        ctx.G.addValue(sIdx.idx, dIdx.idx, -GMIN_FLOOR);
+    }
+
     // Load KCL Residuals & Linearized Newton-Raphson RHS Vector into ctx.B
     std::vector<double> resistRhs(totalNodes, 0.0);
     std::vector<double> qCurr(totalNodes, 0.0);
-    osdiDesc->load_residual_resist(instanceData.data(), modelData.data(), resistRhs.data());
+    osdiDesc->load_residual_resist(activeInstPtr, modelData.data(), resistRhs.data());
     if (ctx.orderStep > 0) {
-        osdiDesc->load_residual_react(instanceData.data(), modelData.data(), qCurr.data());
+        osdiDesc->load_residual_react(activeInstPtr, modelData.data(), qCurr.data());
     }
 
     // Step 1 (TR Midpoint): I_cap = alpha * (Q^(k) - Q_n) - I_{cap, n}
@@ -539,15 +561,17 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
         addSafeRhs(ctx.B, row, -fNode);
     }
 
-    // Add J * V_k linearization term to RHS 
+    // Add J * V_k linearization term to RHS (must match valid columns stamped into ctx.G)
     for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
         const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
         MnaIndex row = resolveMnaRowIndex(entry.nodes.node_1, ctx.assignedExtraIdx);
-        if (row.isValid() && entry.nodes.node_2 < totalNodes) {
+        MnaIndex col = resolveMnaRowIndex(entry.nodes.node_2, ctx.assignedExtraIdx);
+        if (row.isValid() && col.isValid() && entry.nodes.node_2 < totalNodes) {
             double gVal = resistJac.at(e) + ((ctx.orderStep > 0) ? reactJac.at(e) : 0.0);
             addSafeRhs(ctx.B, row, gVal * prevSolve.at(entry.nodes.node_2));
         }
     }
+
 }
 
 void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
@@ -598,7 +622,7 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
     } else {
         // Akhir sub-langkah 2 (BDF2 pada t_{n+1}): hitung I_{cap, n+1} sebelum menimpa qHistN
         const double dt2   = std::max((1.0 - TR_GAMMA) * ctx.dt, 1e-18);
-        const double alpha = (2.0 - TR_GAMMA) / ((1.0 - TR_GAMMA) * dt2);
+        const double alpha = (2.0 - TR_GAMMA) / dt2;
         constexpr double W_NC = 1.0 / (TR_GAMMA * (2.0 - TR_GAMMA));
         constexpr double W_N  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
 
@@ -635,26 +659,12 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
     }
 
     const uint32_t totalNodes = osdiDesc->num_nodes;
-    const uint32_t numTerms   = osdiDesc->num_terminals;
-    const auto* collapsed     = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
 
     std::vector<double> dcSolve(totalNodes, 0.0);
     for (uint32_t n = 0; n < totalNodes; ++n) {
         MnaIndex mnaIdx = resolveMnaRowIndex(n, assignedExtraRowIdx);
         dcSolve.at(n) = getSafeExtraValue(dcState, mnaIdx);
     }
-
-    if (assignedExtraRowIdx.isValid()) {
-        for (uint32_t n = numTerms; n < totalNodes; ++n) {
-            if (*(collapsed + n)) {
-                MnaIndex unusedRow = MnaIndex::fromExtraRow(assignedExtraRowIdx.idx + static_cast<int>(n - numTerms));
-                if (unusedRow.isValid()) {
-                    A_c.addValue(unusedRow.idx, unusedRow.idx, std::complex<double>(1.0, 0.0));
-                }
-            }
-        }
-    }
-
 
     std::vector<double> dummyState(osdiDesc->num_states, 0.0);
     DefaultOsdiSimParas simEnv(localTempC);
@@ -693,7 +703,19 @@ void BsimCmgFet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>
             }
         }
     }
+
+    // Add GMIN_FLOOR between Drain and Source to prevent singular AC matrices on off-state FinFETs
+    MnaIndex dIdx = resolveMnaRowIndex(0, assignedExtraRowIdx);
+    MnaIndex sIdx = resolveMnaRowIndex(2, assignedExtraRowIdx);
+    const std::complex<double> yGmin(GMIN_FLOOR, 0.0);
+    if (dIdx.isValid()) A_c.addValue(dIdx.idx, dIdx.idx, yGmin);
+    if (sIdx.isValid()) A_c.addValue(sIdx.idx, sIdx.idx, yGmin);
+    if (dIdx.isValid() && sIdx.isValid()) {
+        A_c.addValue(dIdx.idx, sIdx.idx, -yGmin);
+        A_c.addValue(sIdx.idx, dIdx.idx, -yGmin);
+    }
 }
+
 
 // ============================================================================
 // Sparsity Pattern, Telemetry & Checkpointing
@@ -704,21 +726,6 @@ void BsimCmgFet::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& 
     if (nodes.size() < 3) return;
 
     if (osdiReady && osdiDesc) {
-        const uint32_t totalNodes = osdiDesc->num_nodes;
-        const uint32_t numTerms   = osdiDesc->num_terminals;
-        const auto* collapsed     = reinterpret_cast<const bool*>(instanceData.data() + osdiDesc->collapsed_offset);
-
-        MnaIndex baseExtra = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
-        if (baseExtra.isValid()) {
-            for (uint32_t n = numTerms; n < totalNodes; ++n) {
-                if (*(collapsed + n)) {
-                    MnaIndex unusedRow = MnaIndex::fromExtraRow(baseExtra.idx + static_cast<int>(n - numTerms));
-                    if (unusedRow.isValid()) {
-                        patterns.push_back({unusedRow, unusedRow});
-                    }
-                }
-            }
-        }
 
         for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
             const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
