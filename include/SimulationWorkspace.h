@@ -31,9 +31,11 @@ struct ComponentLayoutHint {
 
 struct ElectroThermalUiSettings {
     int gridPresetIdx = 1;          // 0 = 12x8x6, 1 = 48x32x6, 2 = 64x48x6, 3 = 128x96x6 (73.7k BiCGSTAB)
-    int selectedLayerZ = 0;         // 0..5 stackup layer
+    int selectedLayerZ = 0;         // Active stackup layer index
     float powerScaleMultiplier = 10.0f;
     bool autoSolve = true;
+    int packagingModeIdx = 0;       // 0 = Standard 3D-IC, 1 = BSPDN + CoWoS + SoIC, 2 = System-on-Wafer (3x3 SoW)
+    bool useBspdnSoicStackup = false; // Kept synchronized for Tab 12 / external checks (true when packagingModeIdx >= 1)
 };
 
 struct EmUiSettings {

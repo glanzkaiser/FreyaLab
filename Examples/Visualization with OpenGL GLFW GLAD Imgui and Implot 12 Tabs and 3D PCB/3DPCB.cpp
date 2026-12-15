@@ -112,7 +112,9 @@ std::vector<PinPos2D> computePinPositions(const VisualComponent& vc, float block
         return { toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f), toWorld(60.0f, 0.0f) };
     }
     if (vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
-        vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" || vc.typeStr == "BJT") {
+        vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
+        vc.typeStr == "MoS2"   || vc.typeStr == "CNTFET" ||
+        vc.typeStr == "NCFET"  || vc.typeStr == "FeFET" || vc.typeStr == "BJT") {
         return { toWorld(25.0f, -24.0f), toWorld(-60.0f, 0.0f), toWorld(25.0f, 24.0f) };
     }
     if (vc.typeStr == "TransmissionLine") {
@@ -422,7 +424,9 @@ void rebuildMesh(const std::map<std::string, VisualComponent>& visualComponents,
 
         float labelLocalZ = (vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
                              vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
-                             vc.typeStr == "BJT" || vc.typeStr == "Capacitor")
+                             vc.typeStr == "MoS2"   || vc.typeStr == "CNTFET" ||
+                             vc.typeStr == "NCFET"  || vc.typeStr == "FeFET" ||
+                             vc.typeStr == "BJT"    || vc.typeStr == "Capacitor")
                             ? 0.36f : 0.27f;
         float labelWorldX = wx - 0.18f * c + labelLocalZ * s;
         float labelWorldZ = wz + 0.18f * s + labelLocalZ * c;
@@ -473,6 +477,74 @@ void rebuildMesh(const std::map<std::string, VisualComponent>& visualComponents,
             appendSilkscreenText3D(verts, termG, wx + (-0.54f * c - 0.14f * s), wz + (0.54f * s - 0.14f * c), 0.10f, rotRad);
             appendSilkscreenText3D(verts, termD, wx + ( 0.34f * c - 0.34f * s), wz + (-0.34f * s - 0.34f * c), 0.10f, rotRad);
             appendSilkscreenText3D(verts, termS, wx + ( 0.34f * c + 0.16f * s), wz + (-0.34f * s + 0.16f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "MoS2") {
+            // 2D MoS2 Monolayer FET: Dark sapphire substrate + glowing cyan-gold 2D sheet & gate bridge
+            appendBox3D(verts, wx, 0.08f, wz, 0.62f, 0.14f, 0.46f, 0.12f, 0.18f, 0.26f, rotRad);
+            appendBox3D(verts, wx, 0.165f, wz, 0.56f, 0.025f, 0.34f, 0.15f, 0.85f, 0.78f, rotRad, 0.28f);
+            appendBox3D(verts, wx, 0.205f, wz, 0.14f, 0.055f, 0.42f, 0.92f, 0.74f, 0.22f, rotRad);
+            appendBox3D(verts, wx + 0.30f * c - (-0.28f) * s, 0.05f, wz - 0.30f * s + (-0.28f) * c, 0.12f, 0.10f, 0.06f, 0.82f, 0.84f, 0.88f, rotRad);
+            appendBox3D(verts, wx + (-0.72f) * c, 0.05f, wz - (-0.72f) * s, 0.14f, 0.10f, 0.06f, 0.82f, 0.84f, 0.88f, rotRad);
+            appendBox3D(verts, wx + 0.30f * c - 0.28f * s, 0.05f, wz - 0.30f * s + 0.28f * c, 0.12f, 0.10f, 0.06f, 0.82f, 0.84f, 0.88f, rotRad);
+            appendSilkscreenText3D(verts, "G", wx + (-0.54f * c - 0.14f * s), wz + (0.54f * s - 0.14f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "D", wx + ( 0.34f * c - 0.34f * s), wz + (-0.34f * s - 0.34f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "S", wx + ( 0.34f * c + 0.16f * s), wz + (-0.34f * s + 0.16f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "CNTFET") {
+            // 1D Carbon Nanotube FET: Source/Drain gold blocks bridged by 3 parallel carbon nanotubes + high-k gate
+            appendBox3D(verts, wx, 0.06f, wz, 0.64f, 0.10f, 0.48f, 0.16f, 0.17f, 0.20f, rotRad);
+            appendBox3D(verts, wx - 0.24f * c, 0.16f, wz + 0.24f * s, 0.14f, 0.12f, 0.42f, 0.90f, 0.72f, 0.22f, rotRad);
+            appendBox3D(verts, wx + 0.24f * c, 0.16f, wz - 0.24f * s, 0.14f, 0.12f, 0.42f, 0.90f, 0.72f, 0.22f, rotRad);
+            for (float zOff : { -0.13f, 0.0f, 0.13f }) {
+                appendCylinder3D(verts, wx + zOff * s, 0.17f, wz + zOff * c,
+                                 0.028f, 0.44f, 0.22f, 0.26f, 0.32f, 14, true, rotRad);
+            }
+            appendBox3D(verts, wx, 0.21f, wz, 0.16f, 0.12f, 0.46f, 0.25f, 0.65f, 0.95f, rotRad, 0.18f);
+            appendSilkscreenText3D(verts, "G", wx + (-0.54f * c - 0.14f * s), wz + (0.54f * s - 0.14f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "D", wx + ( 0.34f * c - 0.34f * s), wz + (-0.34f * s - 0.34f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "S", wx + ( 0.34f * c + 0.16f * s), wz + (-0.34f * s + 0.16f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "NCFET") {
+            // Steep-Slope Negative-Capacitance FET: Baseline FET + violet HZO negative-capacitance stack
+            appendBox3D(verts, wx, 0.09f, wz, 0.60f, 0.16f, 0.46f, 0.18f, 0.19f, 0.23f, rotRad);
+            appendBox3D(verts, wx, 0.21f, wz, 0.36f, 0.08f, 0.32f, 0.62f, 0.28f, 0.95f, rotRad, 0.35f);
+            appendBox3D(verts, wx, 0.265f, wz, 0.30f, 0.035f, 0.26f, 0.88f, 0.72f, 0.24f, rotRad);
+            appendSilkscreenText3D(verts, "G", wx + (-0.54f * c - 0.14f * s), wz + (0.54f * s - 0.14f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "D", wx + ( 0.34f * c - 0.34f * s), wz + (-0.34f * s - 0.34f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "S", wx + ( 0.34f * c + 0.16f * s), wz + (-0.34f * s + 0.16f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "FeFET") {
+            // Non-Volatile Ferroelectric FET: Package + glowing magenta HZO memory layer + gold dipole bar
+            appendBox3D(verts, wx, 0.09f, wz, 0.62f, 0.16f, 0.48f, 0.17f, 0.18f, 0.22f, rotRad);
+            appendBox3D(verts, wx, 0.21f, wz, 0.40f, 0.09f, 0.34f, 0.94f, 0.22f, 0.62f, rotRad, 0.42f);
+            appendBox3D(verts, wx, 0.27f, wz, 0.22f, 0.04f, 0.22f, 0.95f, 0.78f, 0.25f, rotRad);
+            appendSilkscreenText3D(verts, "G", wx + (-0.54f * c - 0.14f * s), wz + (0.54f * s - 0.14f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "D", wx + ( 0.34f * c - 0.34f * s), wz + (-0.34f * s - 0.34f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "S", wx + ( 0.34f * c + 0.16f * s), wz + (-0.34f * s + 0.16f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "Memristor") {
+            // HP TiO2 Memristor SMD Crossbar Package: Silver end-caps + stepped gold/TiO2 memristive core
+            appendBox3D(verts, wx - 0.56f * c, 0.12f, wz + 0.56f * s, 0.24f, 0.22f, 0.32f, 0.84f, 0.86f, 0.90f, rotRad);
+            appendBox3D(verts, wx + 0.56f * c, 0.12f, wz - 0.56f * s, 0.24f, 0.22f, 0.32f, 0.84f, 0.86f, 0.90f, rotRad);
+            appendBox3D(verts, wx, 0.11f, wz, 0.90f, 0.20f, 0.30f, 0.20f, 0.22f, 0.28f, rotRad);
+            appendBox3D(verts, wx - 0.36f * c, 0.215f, wz + 0.36f * s, 0.08f, 0.02f, 0.30f, 0.95f, 0.72f, 0.18f, rotRad);
+            appendBox3D(verts, wx + 0.04f * c, 0.218f, wz - 0.04f * s, 0.62f, 0.025f, 0.12f, 0.98f, 0.62f, 0.12f, rotRad, 0.40f);
+            appendSilkscreenText3D(verts, "+", wx + (-0.42f * c - 0.16f * s), wz + (0.42f * s - 0.16f * c), 0.11f, rotRad);
+            appendSilkscreenText3D(verts, "-", wx + ( 0.36f * c - 0.16f * s), wz + (-0.36f * s - 0.16f * c), 0.11f, rotRad);
+        } else if (vc.typeStr == "ReRAM") {
+            // Oxide Filamentary ReRAM Cell: Metal end-caps + HfOx switching body + glowing copper filament
+            appendBox3D(verts, wx - 0.56f * c, 0.12f, wz + 0.56f * s, 0.24f, 0.22f, 0.32f, 0.84f, 0.86f, 0.90f, rotRad);
+            appendBox3D(verts, wx + 0.56f * c, 0.12f, wz - 0.56f * s, 0.24f, 0.22f, 0.32f, 0.84f, 0.86f, 0.90f, rotRad);
+            appendBox3D(verts, wx, 0.11f, wz, 0.90f, 0.20f, 0.30f, 0.16f, 0.24f, 0.32f, rotRad);
+            appendCylinder3D(verts, wx - 0.12f * c, 0.225f, wz + 0.12f * s, 0.045f, 0.52f, 0.96f, 0.42f, 0.18f, 16, true, rotRad, 0.55f);
+            appendCylinder3D(verts, wx + 0.28f * c, 0.225f, wz - 0.28f * s, 0.045f, 0.18f, 0.85f, 0.55f, 0.25f, 16, true, rotRad, 0.20f);
+            appendSilkscreenText3D(verts, "+", wx + (-0.42f * c - 0.16f * s), wz + (0.42f * s - 0.16f * c), 0.11f, rotRad);
+            appendSilkscreenText3D(verts, "-", wx + ( 0.36f * c - 0.16f * s), wz + (-0.36f * s - 0.16f * c), 0.11f, rotRad);
+        } else if (vc.typeStr == "MRAM") {
+            // STT-MRAM Magnetic Tunnel Junction (MTJ): Horizontal leads + central vertical ferromagnetic pillar
+            appendCylinder3D(verts, wx, 0.10f, wz, 0.028f, 1.38f, 0.82f, 0.84f, 0.88f, 12, true, rotRad);
+            appendCylinder3D(verts, wx, 0.06f, wz, 0.22f, 0.08f, 0.86f, 0.52f, 0.24f, 22, false, rotRad);
+            appendCylinder3D(verts, wx, 0.13f, wz, 0.18f, 0.06f, 0.24f, 0.46f, 0.88f, 22, false, rotRad);
+            appendCylinder3D(verts, wx, 0.175f, wz, 0.185f, 0.028f, 0.30f, 0.95f, 0.88f, 22, false, rotRad, 0.48f);
+            appendCylinder3D(verts, wx, 0.225f, wz, 0.18f, 0.065f, 0.92f, 0.26f, 0.34f, 22, false, rotRad, 0.25f);
+            appendCylinder3D(verts, wx, 0.27f, wz, 0.15f, 0.03f, 0.92f, 0.74f, 0.22f, 22, false, rotRad);
+            appendSilkscreenText3D(verts, "+", wx + (-0.42f * c - 0.16f * s), wz + (0.42f * s - 0.16f * c), 0.11f, rotRad);
+            appendSilkscreenText3D(verts, "-", wx + ( 0.36f * c - 0.16f * s), wz + (-0.36f * s - 0.16f * c), 0.11f, rotRad);
         } else if (vc.typeStr == "V_Source") {
             appendBox3D(verts, wx, 0.20f, wz, 0.55f, 0.38f, 0.34f, 0.14f, 0.14f, 0.16f, rotRad);
             appendBox3D(verts, wx - 0.12f * c, 0.32f, wz + 0.12f * s,

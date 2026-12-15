@@ -4,6 +4,7 @@
 #include <complex>
 #include <stdexcept>
 #include <utility>
+#include <type_traits>
 
 // High-performance Real Compressed Sparse Row (CSR) Storage
 struct CsrMatrix {
@@ -17,6 +18,19 @@ struct CsrMatrix {
     void zero();
     void addValue(int row, int col, double val);
     std::vector<double> multiply(const std::vector<double>& x) const;
+
+    // 1. Direct integer index
+    void addEntry(int row, int col, double val) {
+        addValue(row, col, val);
+    }
+
+    // 2. MnaIndex (0-based .idx with .isValid() check)
+    template <typename IndexT, typename = std::enable_if_t<!std::is_integral_v<IndexT>>>
+    void addEntry(const IndexT& row, const IndexT& col, double val) {
+        if (row.isValid() && col.isValid()) {
+            addValue(row.idx, col.idx, val);
+        }
+    }
 };
 
 // High-performance Complex Compressed Sparse Row (CSR) Storage
@@ -30,6 +44,19 @@ struct CsrMatrixComplex {
     void zero();
     void addValue(int row, int col, const std::complex<double>& val);
     std::vector<std::complex<double>> multiply(const std::vector<std::complex<double>>& x) const;
+
+    // 1. Direct integer index
+    void addEntry(int row, int col, const std::complex<double>& val) {
+        addValue(row, col, val);
+    }
+
+    // 2. MnaIndex (0-based .idx with .isValid() check)
+    template <typename IndexT, typename = std::enable_if_t<!std::is_integral_v<IndexT>>>
+    void addEntry(const IndexT& row, const IndexT& col, const std::complex<double>& val) {
+        if (row.isValid() && col.isValid()) {
+            addValue(row.idx, col.idx, val);
+        }
+    }
 };
 
 // Advanced Numerical Linear Algebra & SPICE Limiting Solvers

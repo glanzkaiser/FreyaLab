@@ -1,4 +1,3 @@
-
 // Visualization12Tabs.cpp
 #include <freyalab/glad/glad.h>
 #include "freyalab/VisualizationPointer.h"
@@ -18,6 +17,7 @@
 #include "freyalab/imgui/imgui_impl_glfw.h"
 #include "freyalab/imgui/imgui_impl_opengl3.h"
 #include "freyalab/imgui/implot.h"
+#include <gtk-3.0/gtk/gtk.h>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -33,7 +33,83 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+static std::string openNetlistFileDialogGtk() {
+    if (!gtk_init_check(nullptr, nullptr)) return "";
 
+    GtkWidget* dialog = gtk_file_chooser_dialog_new(
+        "Load SPICE Netlist (.txt, .cir, .sp)",
+        nullptr,
+        GTK_FILE_CHOOSER_ACTION_OPEN,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Open",   GTK_RESPONSE_ACCEPT,
+        nullptr
+    );
+
+    GtkFileFilter* spiceFilter = gtk_file_filter_new();
+    gtk_file_filter_set_name(spiceFilter, "SPICE Netlists (*.txt, *.cir, *.sp)");
+    gtk_file_filter_add_pattern(spiceFilter, "*.txt");
+    gtk_file_filter_add_pattern(spiceFilter, "*.TXT");
+    gtk_file_filter_add_pattern(spiceFilter, "*.cir");
+    gtk_file_filter_add_pattern(spiceFilter, "*.CIR");
+    gtk_file_filter_add_pattern(spiceFilter, "*.sp");
+    gtk_file_filter_add_pattern(spiceFilter, "*.SP");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), spiceFilter);
+
+    GtkFileFilter* allFilter = gtk_file_filter_new();
+    gtk_file_filter_set_name(allFilter, "All Files (*.*)");
+    gtk_file_filter_add_pattern(allFilter, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), allFilter);
+
+    std::string chosenPath;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (filename) {
+            chosenPath = filename;
+            g_free(filename);
+        }
+    }
+    gtk_widget_destroy(dialog);
+    while (gtk_events_pending()) {
+        gtk_main_iteration();
+    }
+    return chosenPath;
+}
+
+static std::string saveNetlistFileDialogGtk() {
+    if (!gtk_init_check(nullptr, nullptr)) return "";
+
+    GtkWidget* dialog = gtk_file_chooser_dialog_new(
+        "Save SPICE Netlist (.cir, .sp, .txt)",
+        nullptr,
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Save",   GTK_RESPONSE_ACCEPT,
+        nullptr
+    );
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), "circuit_design.cir");
+
+    GtkFileFilter* spiceFilter = gtk_file_filter_new();
+    gtk_file_filter_set_name(spiceFilter, "SPICE Netlists (*.cir, *.sp, *.txt)");
+    gtk_file_filter_add_pattern(spiceFilter, "*.cir");
+    gtk_file_filter_add_pattern(spiceFilter, "*.sp");
+    gtk_file_filter_add_pattern(spiceFilter, "*.txt");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), spiceFilter);
+
+    std::string savePath;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
+        char* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+        if (filename) {
+            savePath = filename;
+            g_free(filename);
+        }
+    }
+    gtk_widget_destroy(dialog);
+    while (gtk_events_pending()) {
+        gtk_main_iteration();
+    }
+    return savePath;
+}
 
 // ============================================================================
 // IMPLOT v1.1 COMPATIBILITY WRAPPERS
@@ -176,8 +252,11 @@ static std::vector<PinWorldPos> getComponentWorldPins(const VisualComponent& vc,
     bool isThreeTerm = (
         vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
         vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
+        vc.typeStr == "MoS2"   || vc.typeStr == "CNTFET" ||
+        vc.typeStr == "NCFET"  || vc.typeStr == "FeFET" ||
         vc.typeStr == "BJT"
     );
+
 
     if (isTwoInputGate) {
         // Pin 0: In A (-60, -12), Pin 1: In B (-60, 12), Pin 2: Out Y (60, 0)
@@ -267,6 +346,9 @@ static void drawVisualSchematicGL(
 
         bool isThreeTerminal = false;
 
+        auto addLine = [&](float x1, float y1, float x2, float y2) {
+            drawLocalLine(x1, y1, x2, y2, leadR, leadG, leadB, thick);
+        };
         // --------------------------------------------------------------------
         // A. RESISTOR (Zigzag IEEE Symbol)
         // --------------------------------------------------------------------
@@ -420,6 +502,149 @@ static void drawVisualSchematicGL(
             drawLocalLine(  4.0f,  12.0f, 25.0f,  12.0f, r, g, b, thick);
             drawLocalLine( 25.0f,  12.0f, 25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
         }
+        // --------------------------------------------------------------------
+        // H2. MoS2, CNTFET, NCFET, FeFET, Memristor, ReRAM, MRAM
+        // --------------------------------------------------------------------
+        else if (vc.typeStr == "MoS2") {
+	    isThreeTerminal = true;
+            // IEEE IGFET + 2D Atomic Monolayer Sheet Channel
+            addLine(-60.0f, 0.0f, -15.0f, 0.0f);
+            addLine(-15.0f, -16.0f, -15.0f, 16.0f);
+            // 2D MoS2 monolayer dual-rail channel bar
+            addLine(-7.0f, -18.0f, -7.0f, 18.0f);
+            addLine(-4.0f, -18.0f, -4.0f, 18.0f);
+            // Drain, Source & 2D sheet contact stubs
+            addLine(-4.0f, -12.0f, 25.0f, -12.0f);
+            addLine(25.0f, -12.0f, 25.0f, -24.0f);
+            addLine(-4.0f, 12.0f, 25.0f, 12.0f);
+            addLine(25.0f, 12.0f, 25.0f, 24.0f);
+            addLine(-4.0f, 0.0f, 16.0f, 0.0f);
+            addLine(16.0f, 0.0f, 16.0f, 12.0f);
+        }
+        else if (vc.typeStr == "CNTFET") {
+	    isThreeTerminal = true;
+            // IEEE Gate + 3 Parallel 1D Carbon Nanotube Channels
+            addLine(-60.0f, 0.0f, -16.0f, 0.0f);
+            addLine(-16.0f, -18.0f, -16.0f, 18.0f);
+            // Source & Drain vertical manifolds
+            addLine(16.0f, -24.0f, 16.0f, -6.0f);
+            addLine(16.0f, -16.0f, 25.0f, -16.0f);
+            addLine(25.0f, -16.0f, 25.0f, -24.0f);
+            addLine(16.0f, 6.0f, 16.0f, 24.0f);
+            addLine(16.0f, 16.0f, 25.0f, 16.0f);
+            addLine(25.0f, 16.0f, 25.0f, 24.0f);
+            // 3 Parallel 1D Carbon Nanotubes bridging S/D
+            addLine(-10.0f, -12.0f, 16.0f, -12.0f);
+            addLine(-10.0f,   0.0f, 16.0f,   0.0f);
+            addLine(-10.0f,  12.0f, 16.0f,  12.0f);
+            addLine(-10.0f, -12.0f, -10.0f, 12.0f);
+        }
+        else if (vc.typeStr == "NCFET") {
+	    isThreeTerminal = true;
+            // IEEE Steep-Slope Negative-Capacitance FET (Gate + P-E Hysteresis Loop)
+            addLine(-60.0f, 0.0f, -28.0f, 0.0f);
+            // Ferroelectric negative-capacitance diamond / bow-tie symbol
+            addLine(-28.0f, 0.0f, -21.0f, -9.0f);
+            addLine(-21.0f, -9.0f, -14.0f, 0.0f);
+            addLine(-14.0f, 0.0f, -21.0f, 9.0f);
+            addLine(-21.0f, 9.0f, -28.0f, 0.0f);
+            // Internal MOS gate & channel
+            addLine(-12.0f, -16.0f, -12.0f, 16.0f);
+            addLine(-6.0f, -18.0f, -6.0f, -8.0f);
+            addLine(-6.0f, -5.0f, -6.0f, 5.0f);
+            addLine(-6.0f, 8.0f, -6.0f, 18.0f);
+            addLine(-6.0f, -13.0f, 25.0f, -13.0f);
+            addLine(25.0f, -13.0f, 25.0f, -24.0f);
+            addLine(-6.0f, 13.0f, 25.0f, 13.0f);
+            addLine(25.0f, 13.0f, 25.0f, 24.0f);
+        }
+        else if (vc.typeStr == "FeFET") {
+	    isThreeTerminal = true;
+            // IEEE Ferroelectric Memory FET (Thick HZO Gate Box + Polarization Arrow)
+            addLine(-60.0f, 0.0f, -24.0f, 0.0f);
+            // Ferroelectric HZO dielectric box between gate and channel
+            addLine(-24.0f, -15.0f, -12.0f, -15.0f);
+            addLine(-12.0f, -15.0f, -12.0f,  15.0f);
+            addLine(-12.0f,  15.0f, -24.0f,  15.0f);
+            addLine(-24.0f,  15.0f, -24.0f, -15.0f);
+            // Up/down remnant polarization dipole arrow inside HZO box
+            addLine(-18.0f, -10.0f, -18.0f, 10.0f);
+            addLine(-21.0f, -6.0f,  -18.0f, -10.0f);
+            addLine(-15.0f, -6.0f,  -18.0f, -10.0f);
+            addLine(-21.0f,  6.0f,  -18.0f,  10.0f);
+            addLine(-15.0f,  6.0f,  -18.0f,  10.0f);
+            // Channel & Drain/Source terminals
+            addLine(-7.0f, -18.0f, -7.0f, 18.0f);
+            addLine(-7.0f, -13.0f, 25.0f, -13.0f);
+            addLine(25.0f, -13.0f, 25.0f, -24.0f);
+            addLine(-7.0f,  13.0f, 25.0f,  13.0f);
+            addLine(25.0f,  13.0f, 25.0f,  24.0f);
+        }
+        else if (vc.typeStr == "Memristor") {
+            // IEEE / Chua Standard Pinched-Hysteresis Memristor Symbol
+            addLine(-60.0f, 0.0f, -28.0f, 0.0f);
+            addLine( 28.0f, 0.0f,  60.0f, 0.0f);
+            // Outer rectangular body
+            addLine(-28.0f, -12.0f,  28.0f, -12.0f);
+            addLine( 28.0f, -12.0f,  28.0f,  12.0f);
+            addLine( 28.0f,  12.0f, -28.0f,  12.0f);
+            addLine(-28.0f,  12.0f, -28.0f, -12.0f);
+            // Thick polarity bar on left (+) terminal
+            addLine(-25.0f, -12.0f, -25.0f, 12.0f);
+            addLine(-22.0f, -12.0f, -22.0f, 12.0f);
+            // Classic stepped square-wave internal memristance trace
+            addLine(-22.0f,  0.0f, -14.0f,  0.0f);
+            addLine(-14.0f,  0.0f, -14.0f, -6.0f);
+            addLine(-14.0f, -6.0f,  -4.0f, -6.0f);
+            addLine( -4.0f, -6.0f,  -4.0f,  6.0f);
+            addLine( -4.0f,  6.0f,   6.0f,  6.0f);
+            addLine(  6.0f,  6.0f,   6.0f, -6.0f);
+            addLine(  6.0f, -6.0f,  16.0f, -6.0f);
+            addLine( 16.0f, -6.0f,  16.0f,  0.0f);
+            addLine( 16.0f,  0.0f,  28.0f,  0.0f);
+        }
+        else if (vc.typeStr == "ReRAM") {
+            // IEEE Oxide Filamentary ReRAM Cell (Top/Bottom Electrodes + Conductive Filament Gap)
+            addLine(-60.0f, 0.0f, -24.0f, 0.0f);
+            addLine( 24.0f, 0.0f,  60.0f, 0.0f);
+            // Dielectric switching oxide box
+            addLine(-24.0f, -13.0f,  24.0f, -13.0f);
+            addLine( 24.0f, -13.0f,  24.0f,  13.0f);
+            addLine( 24.0f,  13.0f, -24.0f,  13.0f);
+            addLine(-24.0f,  13.0f, -24.0f, -13.0f);
+            // Conical conductive filament from left electrode + tunneling gap before right electrode
+            addLine(-24.0f, -8.0f,  4.0f, -2.0f);
+            addLine(  4.0f, -2.0f,  4.0f,  2.0f);
+            addLine(  4.0f,  2.0f, -24.0f, 8.0f);
+            // Tunneling gap vertical indicator line
+            addLine( 12.0f, -8.0f, 12.0f, 8.0f);
+        }
+        else if (vc.typeStr == "MRAM") {
+            // IEEE STT-MRAM Magnetic Tunnel Junction (Free Layer | MgO Barrier | Pinned Layer)
+            addLine(-60.0f, 0.0f, -24.0f, 0.0f);
+            addLine( 24.0f, 0.0f,  60.0f, 0.0f);
+            // Free ferromagnetic layer box (left) with bidirectional arrow
+            addLine(-24.0f, -14.0f, -4.0f, -14.0f);
+            addLine( -4.0f, -14.0f, -4.0f,  14.0f);
+            addLine( -4.0f,  14.0f, -24.0f, 14.0f);
+            addLine(-24.0f,  14.0f, -24.0f, -14.0f);
+            addLine(-20.0f,   0.0f,  -8.0f,  0.0f);
+            addLine(-16.0f,  -4.0f, -20.0f,  0.0f);
+            addLine(-16.0f,   4.0f, -20.0f,  0.0f);
+            addLine(-12.0f,  -4.0f,  -8.0f,  0.0f);
+            addLine(-12.0f,   4.0f,  -8.0f,  0.0f);
+            // MgO Tunnel Barrier (center double vertical lines)
+            addLine(  0.0f, -15.0f,   0.0f, 15.0f);
+            // Pinned reference layer box (right) with fixed arrow
+            addLine(  4.0f, -14.0f,  24.0f, -14.0f);
+            addLine( 24.0f, -14.0f,  24.0f,  14.0f);
+            addLine( 24.0f,  14.0f,   4.0f,  14.0f);
+            addLine(  4.0f,  14.0f,   4.0f, -14.0f);
+            addLine(  8.0f,   0.0f,  20.0f,  0.0f);
+            addLine( 16.0f,  -4.0f,  20.0f,  0.0f);
+            addLine( 16.0f,   4.0f,  20.0f,  0.0f);
+        }
+
         // --------------------------------------------------------------------
         // I. BJT (Base Vertical Bar + Angled Collector & Emitter Arrow)
         // --------------------------------------------------------------------
@@ -590,12 +815,18 @@ static void drawVisualSchematicGL(
     }
    
     // ========================================================================
-    // 3.5. MANHATTAN ORTHOGONAL NET WIRING
+    // 3.5. MANHATTAN ORTHOGONAL NET WIRING (ORIENTATION-AWARE)
     // ========================================================================
-    std::map<std::string, std::vector<PinWorldPos>> netPinsMap;
+    struct OrientedPin {
+        float x, y;
+        float outX, outY; // Arah keluar pin menjauhi badan komponen
+    };
+    std::map<std::string, std::vector<OrientedPin>> netPinsMap;
 
     for (const auto& pair : visualComponents) {
         const auto& vc = pair.second;
+        float cx = vc.posX + blockW * 0.5f;
+        float cy = vc.posY + blockH * 0.5f;
         std::vector<PinWorldPos> worldPins = getComponentWorldPins(vc, blockW, blockH);
 
         for (size_t i = 0; i < vc.connectedNodes.size() && i < worldPins.size(); ++i) {
@@ -605,11 +836,20 @@ static void drawVisualSchematicGL(
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
             if (lowerNet == "0" || lowerNet == "gnd" || lowerNet == "ground") continue;
-            netPinsMap[netName].push_back(worldPins[i]);
+
+            float dx = worldPins[i].x - cx;
+            float dy = worldPins[i].y - cy;
+            float outX = 0.0f, outY = 0.0f;
+            if (std::abs(dx) >= std::abs(dy)) {
+                outX = (dx >= 0.0f) ? 1.0f : -1.0f;
+            } else {
+                outY = (dy >= 0.0f) ? 1.0f : -1.0f;
+            }
+
+            netPinsMap[netName].push_back({ worldPins[i].x, worldPins[i].y, outX, outY });
         }
     }
-    
-    // Route orthogonal Manhattan segments for every net with 2+ connected pins
+
     float wireR = 0.25f, wireG = 0.85f, wireB = 0.45f; // PCB green trace color
     float wireThickness = 2.0f;
 
@@ -617,35 +857,76 @@ static void drawVisualSchematicGL(
         const auto& pins = netPair.second;
         if (pins.size() < 2) continue;
 
-        // Sort pins left-to-right (then top-to-bottom) for cleaner daisy-chain routing
-        std::vector<PinWorldPos> sortedPins = pins;
-        std::sort(sortedPins.begin(), sortedPins.end(), [](const PinWorldPos& a, const PinWorldPos& b) {
-            if (std::abs(a.x - b.x) > 1.0f) return a.x < b.x;
-            return a.y < b.y;
-        });
+        // Urutkan pin berdasarkan jarak terdekat (Nearest-Neighbor) agar kabel tidak saling silang
+        std::vector<OrientedPin> ordered;
+        std::vector<bool> visited(pins.size(), false);
+        ordered.reserve(pins.size());
 
-        for (size_t i = 0; i < sortedPins.size() - 1; ++i) {
-            float x1 = sortedPins[i].x;
-            float y1 = sortedPins[i].y;
-            float x2 = sortedPins[i + 1].x;
-            float y2 = sortedPins[i + 1].y;
+        // Mulai dari pin paling kiri-atas
+        size_t startIdx = 0;
+        for (size_t i = 1; i < pins.size(); ++i) {
+            if (pins[i].x < pins[startIdx].x - 1.0f ||
+               (std::abs(pins[i].x - pins[startIdx].x) <= 1.0f && pins[i].y < pins[startIdx].y)) {
+                startIdx = i;
+            }
+        }
+        ordered.push_back(pins[startIdx]);
+        visited[startIdx] = true;
 
-            // Z-shaped (3-segment) Manhattan dogleg through horizontal midpoint
-            float midX = (x1 + x2) * 0.5f;
+        while (ordered.size() < pins.size()) {
+            const auto& curr = ordered.back();
+            size_t bestIdx = 0;
+            float bestDist = FLT_MAX;
+            for (size_t i = 0; i < pins.size(); ++i) {
+                if (visited[i]) continue;
+                float dist = std::abs(pins[i].x - curr.x) + std::abs(pins[i].y - curr.y);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestIdx = i;
+                }
+            }
+            visited[bestIdx] = true;
+            ordered.push_back(pins[bestIdx]);
+        }
 
-            // Segment 1: Horizontal from Pin 1 to midX
-            appendLineGL(vertices, x1, y1, midX, y1, wireR, wireG, wireB, wireThickness);
-            // Segment 2: Vertical from y1 to y2 at midX
-            appendLineGL(vertices, midX, y1, midX, y2, wireR, wireG, wireB, wireThickness);
-            // Segment 3: Horizontal from midX to Pin 2
-            appendLineGL(vertices, midX, y2, x2, y2, wireR, wireG, wireB, wireThickness);
+        for (size_t i = 0; i < ordered.size() - 1; ++i) {
+            const auto& p1 = ordered[i];
+            const auto& p2 = ordered[i + 1];
 
-            // Draw solder junction dot if 3+ pins share this net
-            if (sortedPins.size() > 2 && i > 0) {
-                appendCircleGL(vertices, x1, y1, 4.2f, wireR, wireG, wireB, 12);
+            // Stub kecil (16px) keluar lurus dari ujung pin agar tidak memotong badan komponen
+            float stubLen = 16.0f;
+            float sx1 = p1.x + p1.outX * stubLen;
+            float sy1 = p1.y + p1.outY * stubLen;
+            float sx2 = p2.x + p2.outX * stubLen;
+            float sy2 = p2.y + p2.outY * stubLen;
+
+            appendLineGL(vertices, p1.x, p1.y, sx1, sy1, wireR, wireG, wireB, wireThickness);
+            appendLineGL(vertices, p2.x, p2.y, sx2, sy2, wireR, wireG, wireB, wireThickness);
+
+            float spanX = std::abs(sx2 - sx1);
+            float spanY = std::abs(sy2 - sy1);
+
+            if (spanX >= spanY) {
+                // Rute Z-Horizontal
+                float midX = (sx1 + sx2) * 0.5f;
+                appendLineGL(vertices, sx1, sy1, midX, sy1, wireR, wireG, wireB, wireThickness);
+                appendLineGL(vertices, midX, sy1, midX, sy2, wireR, wireG, wireB, wireThickness);
+                appendLineGL(vertices, midX, sy2, sx2, sy2, wireR, wireG, wireB, wireThickness);
+            } else {
+                // Rute Z-Vertikal (rapi untuk komponen yang diputar 90 / 270 derajat)
+                float midY = (sy1 + sy2) * 0.5f;
+                appendLineGL(vertices, sx1, sy1, sx1, midY, wireR, wireG, wireB, wireThickness);
+                appendLineGL(vertices, sx1, midY, sx2, midY, wireR, wireG, wireB, wireThickness);
+                appendLineGL(vertices, sx2, midY, sx2, sy2, wireR, wireG, wireB, wireThickness);
+            }
+
+            // Titik solder persimpangan jika 3+ pin terhubung ke net yang sama
+            if (ordered.size() > 2 && i > 0) {
+                appendCircleGL(vertices, p1.x, p1.y, 4.2f, wireR, wireG, wireB, 12);
             }
         }
     }
+
 
     if (vertices.empty()) return;
 
@@ -682,7 +963,9 @@ static void discoverGenericProbeNodes(Netlist* netlistPtr, const std::string& se
             if (termNode.isGround()) return;
 
             if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
-                if (vSrc->getAcMagnitude() > 0.0 || vSrc->isPulse) {
+                SourceType sType = vSrc->getSourceType();
+                bool isDynamicWave = (sType != SourceType::DC && sType != SourceType::AC);
+                if (vSrc->getAcMagnitude() > 0.0 || vSrc->isPulse || isDynamicWave) {
                     detectedInputNode = termNode;
                     return;
                 }
@@ -739,71 +1022,121 @@ static std::string resolveTargetStimulusSource(
     }
     return "";
 }
-
 void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
-    std::string targetStimulusSource = resolveTargetStimulusSource(visualComponents, selectedCompName);
-    auto selIt = visualComponents.find(selectedCompName);
-    if (selIt != visualComponents.end() && selIt->second.typeStr == "V_Source") {
-        targetStimulusSource = selIt->first;
-    } else if (visualComponents.find("V1") != visualComponents.end() &&
-               visualComponents.at("V1").typeStr == "V_Source") {
-        targetStimulusSource = "V1";
-    } else {
-        for (const auto& pair : visualComponents) {
-            if (pair.second.typeStr == "V_Source") {
-                targetStimulusSource = pair.first;
-                break;
+    // 1. Ekstrak dan simpan kembali baris direktif (.PARAM, .MODEL, .TRAN, dll.) dari buffer lama
+    std::vector<std::string> preservedDirectives;
+    if (!rawNetlistBuffer.empty()) {
+        std::istringstream oldStream(rawNetlistBuffer);
+        std::string line;
+        bool inDirectiveContinuation = false;
+
+        while (std::getline(oldStream, line)) {
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+
+            if (line[first] == '.') {
+                preservedDirectives.push_back(line);
+                inDirectiveContinuation = true;
+            } else if (line[first] == '+' && inDirectiveContinuation) {
+                preservedDirectives.push_back(line);
+            } else {
+                inDirectiveContinuation = false;
             }
         }
     }
 
+    // 2. Bangun ulang daftar komponen dari kanvas visual
+    std::string targetStimulusSource = resolveTargetStimulusSource(visualComponents, selectedCompName);
     std::stringstream ss;
+
     for (const auto& pair : visualComponents) {
-        const auto& vc = pair.second; ss << vc.name;
+        const auto& vc = pair.second;
+        ss << vc.name;
+
         for (const auto& node : vc.connectedNodes) {
             std::string lowerNode = node;
-            std::transform(lowerNode.begin(), lowerNode.end(), lowerNode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (lowerNode == "gnd" || lowerNode == "ground" || lowerNode == "0") ss << " 0"; else ss << " " << node;
+            std::transform(lowerNode.begin(), lowerNode.end(), lowerNode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowerNode == "gnd" || lowerNode == "ground" || lowerNode == "0") ss << " 0";
+            else ss << " " << node;
         }
+
         if (vc.typeStr == "V_Source" && vc.name == targetStimulusSource) {
             if (activeStimulus == StimulusType::DC_SINGLE) {
                 ss << " DC " << stimDcVolt;
             } else if (activeStimulus == StimulusType::AC_SINUSOID) {
-                // Keep existing DC operating bias (vc.scalarValue) while injecting small-signal AC phasor
-                ss << " DC " << vc.scalarValue << " AC " << stimAcMag << " " << stimAcPhase;
+                if (std::abs(vc.scalarValue) > 1e-12) {
+                    ss << " DC " << vc.scalarValue << " AC " << stimAcMag << " " << stimAcPhase;
+                } else {
+                    ss << " AC " << stimAcMag << " " << stimAcPhase;
+                }
             } else if (activeStimulus == StimulusType::PULSE_SQUARE) {
-                // Use a realistic edge transition time (2% of pulse width, minimum 10 ns) so TR-BDF2 converges smoothly
                 float edgeTime = std::max(10e-9f, (stimPulseWidth * 1e-6f) * 0.02f);
                 ss << " PULSE(" << stimPulseLow << " " << stimPulseHigh << " 0 "
                    << edgeTime << " " << edgeTime << " "
                    << (stimPulseWidth * 1e-6f) << " " << (stimPulsePeriod * 1e-6f) << ")";
+            } else if (activeStimulus == StimulusType::SIN_WAVE) {
+                ss << " SIN(" << stimSinOffset << " " << stimSinAmp << " " << stimSinFreqHz << " 0 0 0)";
+            } else if (activeStimulus == StimulusType::EXP_WAVE) {
+                float tau1S = std::max(1e-9f, stimExpTau1Us * 1e-6f);
+                float tau2S = std::max(1e-9f, stimExpTau2Us * 1e-6f);
+                ss << " EXP(" << stimExpV1 << " " << stimExpV2 << " 0 "
+                   << tau1S << " " << (tau1S * 2.5f) << " " << tau2S << ")";
+            } else if (activeStimulus == StimulusType::SFFM_WAVE) {
+                ss << " SFFM(" << stimSinOffset << " " << stimSinAmp << " "
+                   << stimCarrierHz << " " << stimModIndex << " " << stimModHz << ")";
+            } else if (activeStimulus == StimulusType::AM_WAVE) {
+                ss << " AM(" << stimSinAmp << " 1.0 " << stimModHz << " " << stimCarrierHz << " 0)";
+            } else if (activeStimulus == StimulusType::PWL_WAVE) {
+                ss << " PWL(" << stimPwlSpec << ")";
             }
         } else if (vc.typeStr == "V_Source") {
             ss << " DC " << vc.scalarValue;
-        } else {
-            if (vc.typeStr == "Resistor" || vc.typeStr == "Capacitor" || vc.typeStr == "Inductor") ss << " " << std::scientific << vc.scalarValue;
-        }
-        if (vc.typeStr == "MOSFET") {
-            ss << " nmos";
-        } else if (vc.typeStr == "FinFET") {
-            ss << " finfet";
-        } else if (vc.typeStr == "RibbonFET") {
-            ss << " ribbonfet";
-        } else if (vc.typeStr == "GAAFET") {
-            ss << " gaafet";
-        } else if (vc.typeStr == "BJT") {
-            ss << " npn";
-	} else if (vc.typeStr == "TransmissionLine") {
-	// Preserve characteristic impedance Z0 = sqrt(L/C) when regenerating default parameters
-	    ss << " R=10.0 L=250n G=0 C=100p LEN=0.1";
+        } else if (vc.typeStr == "Resistor" || vc.typeStr == "Capacitor" || vc.typeStr == "Inductor") {
+            ss << " " << std::scientific << vc.scalarValue;
         } else if (vc.typeStr == "Diode") {
             ss << " DMOD";
+        } else if (vc.typeStr == "MOSFET") {
+            ss << " nmos";
+        } else if (vc.typeStr == "FinFET") {
+            ss << " NFINFET VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "RibbonFET") {
+            ss << " NRIBBON VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "GAAFET") {
+            ss << " NGAA VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "MoS2") {
+            ss << " NMOS2 VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "CNTFET") {
+            ss << " NCNTFET VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "NCFET") {
+            ss << " NNCFET VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "MRAM") {
+            ss << " MRAM";
+        } else if (vc.typeStr == "ReRAM") {
+            ss << " RERAM";
+        } else if (vc.typeStr == "FeFET") {
+            ss << " FEFET VTH0=" << vc.scalarValue;
+        } else if (vc.typeStr == "Memristor") {
+            ss << " MEMRISTOR";
+        } else if (vc.typeStr == "BJT") {
+            ss << " npn";
+        } else if (vc.typeStr == "TransmissionLine") {
+            ss << " R=10.0 L=250n G=0 C=100p LEN=0.1";
         } else if (vc.typeStr == "NOT" || vc.typeStr == "AND" || vc.typeStr == "NAND" ||
                    vc.typeStr == "OR"  || vc.typeStr == "NOR" || vc.typeStr == "XOR"  || vc.typeStr == "XNOR") {
             ss << " " << vc.typeStr;
         }
         ss << "\n";
     }
+
+    // 3. Gabungkan kembali direktif SPICE di bagian bawah netlist
+    if (!preservedDirectives.empty()) {
+        ss << "\n";
+        for (const auto& dirLine : preservedDirectives) {
+            ss << dirLine << "\n";
+        }
+    }
+
     rawNetlistBuffer = ss.str();
 }
 
@@ -843,6 +1176,13 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
                     case ComponentType::FINFET:         vc.typeStr = "FinFET";    break;
                     case ComponentType::RIBBONFET:      vc.typeStr = "RibbonFET"; break;
                     case ComponentType::GAA_FET:        vc.typeStr = "GAAFET";    break;
+                    case ComponentType::MOS2_FET:       vc.typeStr = "MoS2";      break;
+                    case ComponentType::CNTFET:         vc.typeStr = "CNTFET";    break;
+                    case ComponentType::NCFET:          vc.typeStr = "NCFET";     break;
+                    case ComponentType::MRAM_CELL:      vc.typeStr = "MRAM";      break;
+                    case ComponentType::RERAM_CELL:     vc.typeStr = "ReRAM";     break;
+                    case ComponentType::FEFET_CELL:     vc.typeStr = "FeFET";     break;
+                    case ComponentType::MEMRISTOR_CELL: vc.typeStr = "Memristor"; break;
                     case ComponentType::BJT:            vc.typeStr = "BJT";       break;
                     case ComponentType::DIGITAL_IC:     vc.typeStr = "LogicGate"; break;
 		    case ComponentType::TRANSMISSION_LINE: vc.typeStr = "TransmissionLine"; break;
@@ -885,15 +1225,49 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
                 if (comp.getName() != targetSrcName) return;
                 if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
                     stimDcVolt = static_cast<float>(vSrc->getValue());
-
-                    if (vSrc->isPulse) {
+                    SourceType sType = vSrc->getSourceType();
+                    if (sType == SourceType::PULSE || vSrc->isPulse) {
                         activeStimulus     = StimulusType::PULSE_SQUARE;
                         analysisTypeActive = 1;
                         stimPulseLow       = static_cast<float>(vSrc->getPulseV1());
                         stimPulseHigh      = static_cast<float>(vSrc->getPulseV2());
-                        stimPulseWidth     = static_cast<float>(vSrc->getPulsePw() * 1e6);  // s -> us
-                        stimPulsePeriod    = static_cast<float>(vSrc->getPulsePer() * 1e6); // s -> us
-                    } else if (vSrc->getAcMagnitude() > 0.0) {
+                        stimPulseWidth     = static_cast<float>(vSrc->getPulsePw() * 1e6);
+                        stimPulsePeriod    = static_cast<float>(vSrc->getPulsePer() * 1e6);
+                    } else if (sType == SourceType::SIN) {
+                        activeStimulus     = StimulusType::SIN_WAVE;
+                        analysisTypeActive = 1;
+                        const auto& sp     = vSrc->getSinParameters();
+                        stimSinOffset      = static_cast<float>(sp.vo);
+                        stimSinAmp         = static_cast<float>(sp.va);
+                        stimSinFreqHz      = static_cast<float>(sp.freq);
+                    } else if (sType == SourceType::EXP) {
+                        activeStimulus     = StimulusType::EXP_WAVE;
+                        analysisTypeActive = 1;
+                        const auto& ep     = vSrc->getExpParameters();
+                        stimExpV1          = static_cast<float>(ep.v1);
+                        stimExpV2          = static_cast<float>(ep.v2);
+                        stimExpTau1Us      = static_cast<float>(ep.tau1 * 1e6);
+                        stimExpTau2Us      = static_cast<float>(ep.tau2 * 1e6);
+                    } else if (sType == SourceType::SFFM) {
+                        activeStimulus     = StimulusType::SFFM_WAVE;
+                        analysisTypeActive = 1;
+                        const auto& fp     = vSrc->getSffmParameters();
+                        stimSinOffset      = static_cast<float>(fp.vo);
+                        stimSinAmp         = static_cast<float>(fp.va);
+                        stimCarrierHz      = static_cast<float>(fp.fc);
+                        stimModIndex       = static_cast<float>(fp.mdi);
+                        stimModHz          = static_cast<float>(fp.fs);
+                    } else if (sType == SourceType::AM) {
+                        activeStimulus     = StimulusType::AM_WAVE;
+                        analysisTypeActive = 1;
+                        const auto& ap     = vSrc->getAmParameters();
+                        stimSinAmp         = static_cast<float>(ap.sa);
+                        stimModHz          = static_cast<float>(ap.fm);
+                        stimCarrierHz      = static_cast<float>(ap.fc);
+                    } else if (sType == SourceType::PWL) {
+                        activeStimulus     = StimulusType::PWL_WAVE;
+                        analysisTypeActive = 1;
+                    } else if (sType == SourceType::AC || vSrc->getAcMagnitude() > 0.0) {
                         activeStimulus     = StimulusType::AC_SINUSOID;
                         analysisTypeActive = 2;
                         stimAcMag          = static_cast<float>(vSrc->getAcMagnitude());
@@ -902,7 +1276,6 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
                         activeStimulus     = StimulusType::DC_SINGLE;
                         analysisTypeActive = 0;
                     }
-
                 }
             });
         }
@@ -982,9 +1355,16 @@ void FreyaLabVisualizer::executeActiveSimulation() {
     if (analysisTypeActive == 1) {
         try {
             PulseCircuit pulseAnalyzer(*netlistPtr);
-                        if (pulseAnalyzer.isPulseCircuit()) {
+            if (pulseAnalyzer.isPulseCircuit()) {
                 PulseSimulationOptions pulseOptions;
                 double periodSec = std::max(1e-7, static_cast<double>(stimPulsePeriod) * 1e-6);
+                if (activeStimulus == StimulusType::SIN_WAVE && stimSinFreqHz > 0.0f) {
+                    periodSec = 1.0 / static_cast<double>(stimSinFreqHz);
+                } else if ((activeStimulus == StimulusType::SFFM_WAVE || activeStimulus == StimulusType::AM_WAVE) && stimModHz > 0.0f) {
+                    periodSec = 1.0 / static_cast<double>(stimModHz);
+                } else if (activeStimulus == StimulusType::EXP_WAVE) {
+                    periodSec = std::max(1e-8, static_cast<double>(stimExpTau1Us + stimExpTau2Us) * 1e-6);
+                }
                 pulseOptions.startTime = 0.0;
                 pulseOptions.stopTime  = 3.0 * periodSec;
                 pulseOptions.initialDt = periodSec / 200.0;
@@ -1361,8 +1741,15 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 bool componentHitFound = false;
                 for (auto& pair : visualComponents) {
                     auto& vc = pair.second;
-                    if (worldGridX >= vc.posX && worldGridX <= (vc.posX + blockW) &&
-                        worldGridY >= vc.posY && worldGridY <= (vc.posY + blockH)) {
+                    float cx = vc.posX + blockW * 0.5f;
+                    float cy = vc.posY + blockH * 0.5f;
+                    float rad = -vc.rotationAngle * static_cast<float>(M_PI) / 180.0f;
+                    float dx = worldGridX - cx;
+                    float dy = worldGridY - cy;
+                    float localX = dx * std::cos(rad) - dy * std::sin(rad);
+                    float localY = dx * std::sin(rad) + dy * std::cos(rad);
+
+                    if (!componentHitFound && std::abs(localX) <= blockW * 0.5f && std::abs(localY) <= blockH * 0.5f) {
                         componentHitFound = true;
                         isDraggingComponent = true;
                         activeDraggedCompKey = pair.first;
@@ -1370,11 +1757,13 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         dragGrabOffsetWorldY = worldGridY - vc.posY;
                         vc.isSelected = true;
                         selectedCompName = pair.first;
-                    } else { vc.isSelected = false; }
+                    } else {
+                        vc.isSelected = false;
+                    }
                 }
                 if (!componentHitFound) {
-                    for (auto& pair : visualComponents) pair.second.isSelected = false;
-                    activeDraggedCompKey = ""; isDraggingComponent = false;
+                    activeDraggedCompKey = "";
+                    isDraggingComponent = false;
                 }
             }
 
@@ -1384,25 +1773,41 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     float targetWorldX = worldGridX - dragGrabOffsetWorldX;
                     float targetWorldY = worldGridY - dragGrabOffsetWorldY;
 
+                    int rotDeg = static_cast<int>(std::round(vc.rotationAngle)) % 360;
+                    if (rotDeg < 0) rotDeg += 360;
+                    bool isVertical = (rotDeg == 90 || rotDeg == 270);
+                    float effHalfW = isVertical ? (blockH * 0.5f) : (blockW * 0.5f);
+                    float effHalfH = isVertical ? (blockW * 0.5f) : (blockH * 0.5f);
+
                     float minAllowedWorldX = (0.0f - scrollOffsetX) / zoomLevel;
                     float minAllowedWorldY = (0.0f - scrollOffsetY) / zoomLevel;
                     float maxAllowedWorldX = (static_cast<float>(schematicWidth) - scrollOffsetX) / zoomLevel;
                     float maxAllowedWorldY = (static_cast<float>(schematicHeight) - scrollOffsetY) / zoomLevel;
 
-                    vc.posX = std::max(minAllowedWorldX, std::min(targetWorldX, maxAllowedWorldX - blockW));
-                    vc.posY = std::max(minAllowedWorldY, std::min(targetWorldY, maxAllowedWorldY - blockH));
+                    float targetCx = std::max(minAllowedWorldX + effHalfW,
+                                     std::min(targetWorldX + blockW * 0.5f, maxAllowedWorldX - effHalfW));
+                    float targetCy = std::max(minAllowedWorldY + effHalfH,
+                                     std::min(targetWorldY + blockH * 0.5f, maxAllowedWorldY - effHalfH));
+
+                    vc.posX = targetCx - blockW * 0.5f;
+                    vc.posY = targetCy - blockH * 0.5f;
                 }
             }
             if (isDraggingComponent && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                 if (!activeDraggedCompKey.empty() && visualComponents.find(activeDraggedCompKey) != visualComponents.end()) {
                     auto& vc = visualComponents[activeDraggedCompKey];
-                    vc.posX = std::round(vc.posX / 40.0f) * 40.0f;
-                    vc.posY = std::round(vc.posY / 40.0f) * 40.0f;
+
+                    // Selaraskan titik pusat komponen ke kelipatan grid 20px agar ujung pin (±60px) tepat di persimpangan grid 40px
+                    float cx = std::round((vc.posX + blockW * 0.5f) / 20.0f) * 20.0f;
+                    float cy = std::round((vc.posY + blockH * 0.5f) / 20.0f) * 20.0f;
+                    vc.posX = cx - blockW * 0.5f;
+                    vc.posY = cy - blockH * 0.5f;
+
                     freyalab::Pcb3DViewer::markDirty();
                 }
                 isDraggingComponent = false;
                 activeDraggedCompKey = "";
-            }      
+            }
         }
 
         if (!io.WantCaptureKeyboard && !ImGui::IsAnyItemHovered()) {
@@ -1467,22 +1872,27 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     if (g_netlistParseSuccess) executeActiveSimulation();
                 }
 
-                if (ImGui::IsKeyPressed(ImGuiKey_Tab)) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
                     std::string componentToRotate = "";
                     for (const auto& pair : visualComponents) { 
                         if (pair.second.isSelected) { componentToRotate = pair.first; break; } 
                     }
-                    if (componentToRotate.empty() && !visualComponents.empty()) componentToRotate = selectedCompName;
+                    if (componentToRotate.empty() && !selectedCompName.empty()) {
+                        componentToRotate = selectedCompName;
+                    }
 
-                    if (!componentToRotate.empty() && visualComponents.find(componentToRotate) != visualComponents.end()) {
-                        auto& vc = visualComponents[componentToRotate];
+                    auto rotIt = visualComponents.find(componentToRotate);
+                    if (rotIt != visualComponents.end()) {
+                        auto& vc = rotIt->second;
                         vc.rotationAngle = std::fmod(vc.rotationAngle + 90.0f, 360.0f);
-                        
-                        regenerateNetlistTextFromVisuals();
-                        std::memset(textBuffer, 0, sizeof(textBuffer));
-                        std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
-                        synchronizeVisualsFromNetlist();
-                        if (g_netlistParseSuccess) executeActiveSimulation();
+
+                        // Pertahankan titik pusat komponen tetap selaras pada grid 20px
+                        float cx = std::round((vc.posX + blockW * 0.5f) / 20.0f) * 20.0f;
+                        float cy = std::round((vc.posY + blockH * 0.5f) / 20.0f) * 20.0f;
+                        vc.posX = cx - blockW * 0.5f;
+                        vc.posY = cy - blockH * 0.5f;
+
+                        freyalab::Pcb3DViewer::markDirty();
                     }
                 }
 
@@ -1542,12 +1952,114 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
         }
 
         ImGui::Spacing();
-        if (ImGui::Button("Manual Solver Execution Override", ImVec2(-1.0f, 35.0f))) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 16.0f); // Rounded pill-shaped button ends
+
+        float halfBtnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+
+        // --- LOAD NETLIST (.txt / .cir / .sp) ---
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.16f, 0.46f, 0.34f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.58f, 0.44f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.12f, 0.38f, 0.28f, 1.00f));
+        if (ImGui::Button("Load Netlist...", ImVec2(halfBtnW, 32.0f))) {
+            std::string filePath = openNetlistFileDialogGtk();
+            if (!filePath.empty()) {
+                std::ifstream inFile(filePath);
+                if (inFile.is_open()) {
+                    std::stringstream ss;
+                    ss << inFile.rdbuf();
+                    rawNetlistBuffer = ss.str();
+
+                    std::memset(textBuffer, 0, sizeof(textBuffer));
+                    std::strncpy(textBuffer, rawNetlistBuffer.c_str(),
+                                 std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+                    selectedCompName = "";
+                    synchronizeVisualsFromNetlist();
+                    if (g_netlistParseSuccess) {
+                        executeActiveSimulation();
+                    }
+                } else {
+                    g_netlistParseSuccess = false;
+                    g_parserErrorMessage = "Unable to open file: " + filePath;
+                }
+            }
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::SameLine();
+
+        // --- SAVE NETLIST (.cir / .sp / .txt) ---
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.26f, 0.38f, 0.56f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.34f, 0.48f, 0.70f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.20f, 0.30f, 0.46f, 1.00f));
+        if (ImGui::Button("Save Netlist...", ImVec2(halfBtnW, 32.0f))) {
+            std::string savePath = saveNetlistFileDialogGtk();
+            if (!savePath.empty()) {
+                std::ofstream outFile(savePath);
+                if (outFile.is_open()) {
+                    outFile << textBuffer;
+                    outFile.close();
+                } else {
+                    g_netlistParseSuccess = false;
+                    g_parserErrorMessage = "Failed to write file: " + savePath;
+                }
+            }
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::Spacing();
+        if (ImGui::Button("Manual Solver Execution Override", ImVec2(-1.0f, 34.0f))) {
             synchronizeVisualsFromNetlist(); 
             if (g_netlistParseSuccess) executeActiveSimulation();
         }
 
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.12f, 0.44f, 0.62f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.56f, 0.78f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.10f, 0.36f, 0.52f, 1.00f));
+        if (ImGui::Button("Load 3D-IC + TSV Demo", ImVec2(-1.0f, 32.0f))) {
+            rawNetlistBuffer =
+                "* FreyaLab 3D-IC Two-Tier Stacked Die + TSV Demo (Tier 0 Logic -> Tier 1 Cache)\n"
+                ".PARAM NFIN_D0=4 NFIN_D1=3 L_GATE=14n VDD=0.85 R_TSV=0.080 C_OX=25f\n"
+                ".TEMP 27\n"
+                "VDD_PKG Tier0_VDD 0 DC {VDD}\n"
+                "VIN_DRV Tier0_IN  0 PULSE(0 {VDD} 1n 50p 50p 2n 4n)\n"
+                "\n"
+                ".SUBCKT LOGIC_DRIVER VDD_NODE IN OUT\n"
+                "M_P1 OUT IN VDD_NODE VDD_NODE PFINFET L={L_GATE} NFIN={NFIN_D0}\n"
+                "M_N1 OUT IN 0        0        NFINFET L={L_GATE} NFIN={NFIN_D0}\n"
+                ".ENDS\n"
+                "\n"
+                ".SUBCKT CACHE_RECEIVER VDD_NODE IN OUT\n"
+                "M_P2 OUT IN VDD_NODE VDD_NODE PFINFET L={L_GATE} NFIN={NFIN_D1}\n"
+                "M_N2 OUT IN 0        0        NFINFET L={L_GATE} NFIN={NFIN_D1}\n"
+                "C_LOAD OUT 0 25f\n"
+                ".ENDS\n"
+                "\n"
+                "X_DIE0 Tier0_VDD Tier0_IN  Tier0_OUT LOGIC_DRIVER   TIER=0\n"
+                "X_DIE1 Tier1_VDD Tier1_IN  OUT       CACHE_RECEIVER TIER=1\n"
+                "\n"
+                "TSV_VDD Tier0_VDD Tier1_VDD R={R_TSV*0.5} L=12p C={C_OX*1.5}\n"
+                "TSV_SIG Tier0_OUT Tier1_IN  R={R_TSV}     L=18p C={C_OX}\n"
+                "\n"
+                ".TRAN 20p 12n\n"
+                ".MEASURE TRAN tpd_3d_intertier TRIG V(Tier0_IN) VAL={VDD*0.5} RISE=1 TARG V(OUT) VAL={VDD*0.5} RISE=1\n"
+                ".MEASURE TRAN vdd_tier1_min    MIN  V(Tier1_VDD) FROM=1n TO=12n\n"
+                ".END\n";
+
+            std::memset(textBuffer, 0, sizeof(textBuffer));
+            std::strncpy(textBuffer, rawNetlistBuffer.c_str(),
+                         std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+            selectedCompName = "";
+            synchronizeVisualsFromNetlist();
+            if (g_netlistParseSuccess) {
+                executeActiveSimulation();
+            }
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar(); // Restore FrameRounding
+
         ImGui::SeparatorText("Simulation Options Configuration");
+
         int lastAnalysisType = analysisTypeActive;
         ImGui::RadioButton("Pure DC Operating Point", &analysisTypeActive, 0);
         ImGui::RadioButton("TR-BDF2 Transient Time-Sweep", &analysisTypeActive, 1);
@@ -1567,12 +2079,20 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f), "Target Source: None (Add a V-Source)");
         }
 
-        const char* stimulusNames[] = { "Pure DC Voltage Source", "AC Sinusoidal Phasor", "Transient Pulse Wave" };
+        const char* stimulusNames[] = {
+            "Pure DC Voltage Source",
+            "AC Sinusoidal Phasor",
+            "Transient Pulse Wave (PULSE)",
+            "Transient Sine Wave (SIN)",
+            "Piecewise Linear (PWL)",
+            "Double Exponential (EXP)",
+            "Single-Freq FM (SFFM)",
+            "Amplitude Modulated (AM)"
+        };
 
-        int currentStimIdx = static_cast<int>(activeStimulus);
-
+        int currentStimIdx = std::max(0, std::min(7, static_cast<int>(activeStimulus)));
         if (ImGui::BeginCombo("Stimulus Type", stimulusNames[currentStimIdx])) {
-            for (int n = 0; n < 3; n++) {
+            for (int n = 0; n < 8; n++) {
                 bool isSelected = (currentStimIdx == n);
                 if (ImGui::Selectable(stimulusNames[n], isSelected)) {
                     activeStimulus = static_cast<StimulusType>(n);
@@ -1580,8 +2100,8 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         analysisTypeActive = 0;
                     } else if (activeStimulus == StimulusType::AC_SINUSOID) {
                         analysisTypeActive = 2;
-                    } else if (activeStimulus == StimulusType::PULSE_SQUARE) {
-                        analysisTypeActive = 1;
+                    } else {
+                        analysisTypeActive = 1; // TR-BDF2 transient for PULSE/SIN/PWL/EXP/SFFM/AM
                     }
                     regenerateNetlistTextFromVisuals();
                     std::memset(textBuffer, 0, sizeof(textBuffer));
@@ -1594,6 +2114,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             ImGui::EndCombo();
         }
 
+        // 2. Stimulus-specific parameter sliders
         bool sliderReleased = false;
         if (activeStimulus == StimulusType::DC_SINGLE) {
             if (ImGui::DragFloat("DC Voltage (V)", &stimDcVolt, 0.1f, -100.0f, 100.0f, "%.2f V")) paramChanged = true;
@@ -1616,9 +2137,44 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
 
             if (ImGui::DragFloat("Period (us)", &stimPulsePeriod, 0.1f, 0.002f, 2000.0f, "%.3f us")) {
-                if (stimPulseWidth >= stimPulsePeriod) {
-                    stimPulseWidth = std::max(0.001f, stimPulsePeriod * 0.5f);
-                }
+                if (stimPulseWidth >= stimPulsePeriod) stimPulseWidth = std::max(0.001f, stimPulsePeriod * 0.5f);
+                paramChanged = true;
+            }
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        } else if (activeStimulus == StimulusType::SIN_WAVE) {
+            if (ImGui::DragFloat("DC Offset Vo (V)", &stimSinOffset, 0.05f, -50.0f, 50.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Amplitude Va (V)", &stimSinAmp, 0.05f, 0.0f, 50.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Frequency (Hz)", &stimSinFreqHz, 500.0f, 1.0f, 1e9f, "%.1f Hz")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        } else if (activeStimulus == StimulusType::EXP_WAVE) {
+            if (ImGui::DragFloat("Initial V1 (V)", &stimExpV1, 0.05f, -50.0f, 50.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Pulsed V2 (V)", &stimExpV2, 0.05f, -50.0f, 50.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Rise Tau1 (us)", &stimExpTau1Us, 0.1f, 0.001f, 500.0f, "%.3f us")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Fall Tau2 (us)", &stimExpTau2Us, 0.1f, 0.001f, 500.0f, "%.3f us")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+        } else if (activeStimulus == StimulusType::SFFM_WAVE || activeStimulus == StimulusType::AM_WAVE) {
+            if (ImGui::DragFloat("Amplitude (V)", &stimSinAmp, 0.05f, 0.0f, 50.0f, "%.2f V")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Carrier Fc (Hz)", &stimCarrierHz, 1000.0f, 10.0f, 1e9f, "%.0f Hz")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (ImGui::DragFloat("Mod Freq Fm (Hz)", &stimModHz, 500.0f, 1.0f, 1e8f, "%.0f Hz")) paramChanged = true;
+            sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            if (activeStimulus == StimulusType::SFFM_WAVE) {
+                if (ImGui::DragFloat("Mod Index (MDI)", &stimModIndex, 0.1f, 0.0f, 20.0f, "%.2f")) paramChanged = true;
+                sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
+            }
+        } else if (activeStimulus == StimulusType::PWL_WAVE) {
+            static char pwlBuf[512] = "";
+            if (pwlBuf[0] == '\0') {
+                std::strncpy(pwlBuf, stimPwlSpec.c_str(), sizeof(pwlBuf) - 1);
+            }
+            if (ImGui::InputText("PWL (t v ...)", pwlBuf, sizeof(pwlBuf))) {
+                stimPwlSpec = pwlBuf;
                 paramChanged = true;
             }
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
@@ -1643,15 +2199,17 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
         if (remainingY > 44.0f) {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + remainingY - 38.0f);
         }
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 16.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.48f, 0.28f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.62f, 0.36f, 1.0f));
         if (ImGui::Button("View 3D Circuit Board (OpenGL Window)", ImVec2(-1.0f, 34.0f))) {
             freyalab::Pcb3DViewer::openOrFocus(visualComponents, g_dcOperatingState);
         }
         ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar();
+
 
         ImGui::End();
-
 
         // --- PANEL 4: TRANSPARENT GRAPHICAL TEXT HUD LAYER ---
         ImGui::SetNextWindowPos(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
@@ -1659,21 +2217,45 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::Begin("OverlayCanvasLabelHUD", nullptr, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs);
 
-        // 1. Component Name and Scalar Value Labels
+        // 1. Component Name and Scalar Value Labels (Rotation-Aware)
         for (const auto& pair : visualComponents) {
             const auto& vc = pair.second;
-            
-            // Removed "- hudWindowOffsetX" so coordinates stay aligned with OpenGL
-            float canvasX = (vc.posX * zoomLevel) + scrollOffsetX;
-            float canvasY = (vc.posY * zoomLevel) + scrollOffsetY;
+            float cx = ((vc.posX + blockW * 0.5f) * zoomLevel) + scrollOffsetX;
+            float cy = ((vc.posY + blockH * 0.5f) * zoomLevel) + scrollOffsetY;
 
-            // Place Component Name centered above the symbol
-            ImGui::SetCursorPos(ImVec2(canvasX + 45.0f * zoomLevel, canvasY - 16.0f * zoomLevel));
-            ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 1.0f), "%s", vc.name.c_str());
+            int rotDeg = static_cast<int>(std::round(vc.rotationAngle)) % 360;
+            if (rotDeg < 0) rotDeg += 360;
+            bool isVertical = (rotDeg == 90 || rotDeg == 270);
 
-            // Place Component Value centered below the symbol
-            ImGui::SetCursorPos(ImVec2(canvasX + 32.0f * zoomLevel, canvasY + blockH * zoomLevel + 4.0f));
-            ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "%.2e", vc.scalarValue);
+            bool hasScalarLabel = (
+                vc.typeStr == "Resistor" || vc.typeStr == "Capacitor" ||
+                vc.typeStr == "Inductor" || vc.typeStr == "V_Source"
+            );
+
+            ImVec2 nameSize = ImGui::CalcTextSize(vc.name.c_str());
+            char valBuf[32] = "";
+            ImVec2 valSize(0.0f, 0.0f);
+            if (hasScalarLabel) {
+                std::snprintf(valBuf, sizeof(valBuf), "%.2e", vc.scalarValue);
+                valSize = ImGui::CalcTextSize(valBuf);
+            }
+
+            if (isVertical) {
+                float rightOffsetX = cx + (blockH * 0.5f + 8.0f) * zoomLevel;
+                ImGui::SetCursorPos(ImVec2(rightOffsetX, cy - nameSize.y - 2.0f));
+                ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 1.0f), "%s", vc.name.c_str());
+                if (hasScalarLabel) {
+                    ImGui::SetCursorPos(ImVec2(rightOffsetX, cy + 2.0f));
+                    ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f), "%s", valBuf);
+                }
+            } else {
+                ImGui::SetCursorPos(ImVec2(cx - nameSize.x * 0.5f, cy - (blockH * 0.5f) * zoomLevel - nameSize.y - 4.0f));
+                ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 1.0f), "%s", vc.name.c_str());
+                if (hasScalarLabel) {
+                    ImGui::SetCursorPos(ImVec2(cx - valSize.x * 0.5f, cy + (blockH * 0.5f) * zoomLevel + 4.0f));
+                    ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f), "%s", valBuf);
+                }
+            }
         }
 
         // 2. Pin / Node Labels (N:1, GND, etc.)
@@ -1861,14 +2443,31 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
         };
         glUniformMatrix4fv(projLoc, 1, GL_FALSE, orthoMatrix);
         drawVisualSchematicGL(visualComponents, zoomLevel, scrollOffsetX, scrollOffsetY, schematicWidth, schematicHeight, globalVAO, globalVBO);
+        // Helper lambda: places the next widget on the same line ONLY if it fits in the current window width
+        auto SmartSameLine = [](float nextItemEstimatedWidth) {
+            float windowVisibleX2 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+            float lastButtonX2 = ImGui::GetItemRectMax().x;
+            float nextButtonX2 = lastButtonX2 + ImGui::GetStyle().ItemSpacing.x + nextItemEstimatedWidth;
+            if (nextButtonX2 < windowVisibleX2) {
+                ImGui::SameLine();
+            }
+        };
 
         // --- PANEL 2: DASHBOARD METRICS ANALYSIS TABS ---
-        ImGui::SetNextWindowPos(ImVec2(420.0f, static_cast<float>(windowHeight) * 0.55f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(static_cast<float>(windowWidth) - 420.0f, static_cast<float>(windowHeight) * 0.45f), ImGuiCond_Always);
+        float dashLeftX = std::min(420.0f, static_cast<float>(windowWidth) * 0.38f);
+        ImGui::SetNextWindowPos(ImVec2(dashLeftX, static_cast<float>(windowHeight) * 0.55f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(std::max(240.0f, static_cast<float>(windowWidth) - dashLeftX),
+                                        std::max(180.0f, static_cast<float>(windowHeight) * 0.45f)), ImGuiCond_Always);
         ImGui::Begin("Analysis Output Metrics Dashboard", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
-        
-        if (ImGui::BeginTabBar("MetricDashboardTabs")) {
+
+        ImGuiTabBarFlags tabBarFlags = ImGuiTabBarFlags_FittingPolicyScroll |
+                                       ImGuiTabBarFlags_Reorderable |
+                                       ImGuiTabBarFlags_TabListPopupButton;
+
+        if (ImGui::BeginTabBar("MetricDashboardTabs", tabBarFlags)) {
+            // ================================================================
             // TAB 1: DC OPERATING POINT
+            // ================================================================
             if (ImGui::BeginTabItem("DC Operating Point")) {
                 int totalSystemSize = netlistPtr ? netlistPtr->getTotalSystemSize() : 0;
                 const std::vector<double>& activeState = !g_dcOperatingState.empty()
@@ -1877,128 +2476,124 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 if (totalSystemSize == 0 || activeState.size() < static_cast<size_t>(totalSystemSize)) {
                     ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "No active convergence dataset found.");
                 } else {
-                    float availableHeight = ImGui::GetContentRegionAvail().y;
-                    ImGui::BeginTable("dctable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0.0f, availableHeight - 85.0f));
-                    ImGui::TableSetupColumn("Component Name"); ImGui::TableSetupColumn("Type");
-                    ImGui::TableSetupColumn("Node Pins"); ImGui::TableSetupColumn("Voltage Drop (V)"); ImGui::TableSetupColumn("Power Level (W)");
-                    ImGui::TableHeadersRow();
+                    float diagPanelH = ImGui::GetTextLineHeightWithSpacing() * 2.4f + 16.0f;
+                    float tableH = std::max(100.0f, ImGui::GetContentRegionAvail().y - diagPanelH - 28.0f);
 
-                    SimulationContext dcSimCtx = netlistPtr->makeSimulationContext(activeState, 0.0, 0, 0.0);
+                    ImGuiTableFlags dcTableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                                   ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                                                   ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
 
-                    netlistPtr->inspectComponents([this, &activeState, &dcSimCtx](Component& comp, MnaIndex extraIdx) {
-                        ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::Text("%s", comp.getName().c_str());
-                        ImGui::TableNextColumn();
-                        std::string typeStr;
-                        if (auto* gateComp = dynamic_cast<BehaviorLogicGateComponent*>(&comp)) {
-                            switch (gateComp->getGateType()) {
-                                case GateType::NOT:  typeStr = "NOT Gate";   break;
-                                case GateType::AND:  typeStr = "AND Gate";   break;
-                                case GateType::NAND: typeStr = "NAND Gate";  break;
-                                case GateType::OR:   typeStr = "OR Gate";    break;
-                                case GateType::NOR:  typeStr = "NOR Gate";   break;
-                                case GateType::XOR:  typeStr = "XOR Gate";   break;
-                                case GateType::XNOR: typeStr = "XNOR Gate";  break;
-                                default:             typeStr = "Logic Gate"; break;
+                    if (ImGui::BeginTable("dctable", 5, dcTableFlags, ImVec2(0.0f, tableH))) {
+                        ImGui::TableSetupScrollFreeze(1, 1); // Keep header row & Component Name visible while scrolling
+                        ImGui::TableSetupColumn("Component Name");
+                        ImGui::TableSetupColumn("Type");
+                        ImGui::TableSetupColumn("Node Pins");
+                        ImGui::TableSetupColumn("Voltage Drop (V)");
+                        ImGui::TableSetupColumn("Power Level (W)");
+                        ImGui::TableHeadersRow();
+
+                        SimulationContext dcSimCtx = netlistPtr->makeSimulationContext(activeState, 0.0, 0, 0.0);
+
+                        netlistPtr->inspectComponents([this, &activeState, &dcSimCtx](Component& comp, MnaIndex extraIdx) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn(); ImGui::TextUnformatted(comp.getName().c_str());
+                            ImGui::TableNextColumn();
+                            std::string typeStr;
+                            if (auto* gateComp = dynamic_cast<BehaviorLogicGateComponent*>(&comp)) {
+                                switch (gateComp->getGateType()) {
+                                    case GateType::NOT:  typeStr = "NOT Gate";   break;
+                                    case GateType::AND:  typeStr = "AND Gate";   break;
+                                    case GateType::NAND: typeStr = "NAND Gate";  break;
+                                    case GateType::OR:   typeStr = "OR Gate";    break;
+                                    case GateType::NOR:  typeStr = "NOR Gate";   break;
+                                    case GateType::XOR:  typeStr = "XOR Gate";   break;
+                                    case GateType::XNOR: typeStr = "XNOR Gate";  break;
+                                    default:             typeStr = "Logic Gate"; break;
+                                }
+                            } else {
+                                switch (comp.getType()) {
+                                    case ComponentType::RESISTOR:          typeStr = "Resistor";         break;
+                                    case ComponentType::DIODE:             typeStr = "Diode";            break;
+                                    case ComponentType::CAPACITOR:         typeStr = "Capacitor";        break;
+                                    case ComponentType::INDUCTOR:          typeStr = "Inductor";         break;
+                                    case ComponentType::MOSFET:            typeStr = "MOSFET";           break;
+                                    case ComponentType::FINFET:            typeStr = "FinFET";           break;
+                                    case ComponentType::RIBBONFET:         typeStr = "RibbonFET";        break;
+                                    case ComponentType::GAA_FET:           typeStr = "GAAFET";           break;
+                                    case ComponentType::MOS2_FET:          typeStr = "MoS2";             break;
+                                    case ComponentType::CNTFET:            typeStr = "CNTFET";           break;
+                                    case ComponentType::NCFET:             typeStr = "NCFET";            break;
+                                    case ComponentType::MRAM_CELL:         typeStr = "MRAM";             break;
+                                    case ComponentType::RERAM_CELL:        typeStr = "ReRAM";            break;
+                                    case ComponentType::FEFET_CELL:        typeStr = "FeFET";            break;
+                                    case ComponentType::MEMRISTOR_CELL:    typeStr = "Memristor";        break;
+                                    case ComponentType::BJT:               typeStr = "BJT";              break;
+                                    case ComponentType::VOLTAGE_SOURCE:    typeStr = "V-Source";         break;
+                                    case ComponentType::TRANSMISSION_LINE: typeStr = "TransmissionLine"; break;
+                                    case ComponentType::DIGITAL_IC:        typeStr = "Logic Gate";       break;
+                                    default:                               typeStr = "Primitive";        break;
+                                }
                             }
-                        } else {
-                            switch (comp.getType()) {
-                                case ComponentType::RESISTOR:       typeStr = "Resistor";   break;
-                                case ComponentType::DIODE:          typeStr = "Diode";      break;
-                                case ComponentType::CAPACITOR:      typeStr = "Capacitor";  break;
-                                case ComponentType::INDUCTOR:       typeStr = "Inductor";   break;
-                                case ComponentType::MOSFET:         typeStr = "MOSFET";     break;
-                                case ComponentType::FINFET:         typeStr = "FinFET";     break;
-                                case ComponentType::RIBBONFET:      typeStr = "RibbonFET";  break;
-                                case ComponentType::GAA_FET:        typeStr = "GAAFET";     break;
-                                case ComponentType::BJT:            typeStr = "BJT";        break;
-                                case ComponentType::VOLTAGE_SOURCE: typeStr = "V-Source";   break;
-				case ComponentType::TRANSMISSION_LINE: typeStr = "TransmissionLine"; break;
-                                case ComponentType::DIGITAL_IC:     typeStr = "Logic Gate"; break;
-                                default:                            typeStr = "Primitive";  break;
+
+                            ImGui::TextUnformatted(typeStr.c_str());
+                            ImGui::TableNextColumn();
+
+                            std::stringstream nodeStream;
+                            const auto& nodes = comp.getNodes();
+                            for (size_t i = 0; i < nodes.size(); ++i) {
+                                nodeStream << (nodes[i].isGround() ? "GND" : netlistPtr->getNodeName(nodes[i]));
+                                if (i < nodes.size() - 1) nodeStream << ",";
                             }
-                        }
-                        ImGui::Text("%s", typeStr.c_str()); ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(nodeStream.str().c_str());
 
-                        std::stringstream nodeStream;
-                        const auto& nodes = comp.getNodes();
-                        for (size_t i = 0; i < nodes.size(); ++i) {
-                            nodeStream << (nodes[i].isGround() ? "GND" : netlistPtr->getNodeName(nodes[i]));
-                            if (i < nodes.size() - 1) nodeStream << ",";
-                        }
-                        ImGui::Text("%s", nodeStream.str().c_str());
+                            double vDrop = comp.calculateVoltageDrop(activeState);
+                            double current = comp.calculateCurrent(dcSimCtx, extraIdx);
+                            double power = std::abs(vDrop * current);
 
-                        double vDrop = comp.calculateVoltageDrop(activeState);
-                        double current = comp.calculateCurrent(dcSimCtx, extraIdx);
-                        double power = std::abs(vDrop * current);
-
-                        ImGui::TableNextColumn(); ImGui::Text("%.4e V", vDrop);
-                        ImGui::TableNextColumn(); ImGui::Text("%.4e W", power);
-                    });
-                    ImGui::EndTable();
-
-                    ImGui::Spacing(); ImGui::SeparatorText("Mathematical Core & Convergence Rates");
-
-                    ImGui::BeginChild("SolverDiagnostics", ImVec2(-1.0f, 40.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
-                    ImGui::Columns(3, "diagcols", false);
-                    if (g_dcConverged) {
-                        ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "Status: CONVERGED");
-                    } else {
-                        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: DIVERGED");
+                            ImGui::TableNextColumn(); ImGui::Text("%.4e V", vDrop);
+                            ImGui::TableNextColumn(); ImGui::Text("%.4e W", power);
+                        });
+                        ImGui::EndTable();
                     }
-                    ImGui::NextColumn();
-                    ImGui::Text("Newton-Raphson: %d loops", g_dcNrIterations); ImGui::NextColumn();
-                    ImGui::Text("Residual Norm:  %.4e", g_dcResidualNorm);
-                    ImGui::Columns(1); ImGui::EndChild();
+
+                    ImGui::Spacing();
+                    ImGui::SeparatorText("Mathematical Core & Convergence Rates");
+
+                    ImGui::BeginChild("SolverDiagnostics", ImVec2(-1.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+                    if (ImGui::BeginTable("##DiagTable", 3, ImGuiTableFlags_SizingStretchSame)) {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        if (g_dcConverged) {
+                            ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "Status: CONVERGED");
+                        } else {
+                            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: DIVERGED");
+                        }
+                        ImGui::TableNextColumn();
+                        ImGui::Text("Newton-Raphson: %d loops", g_dcNrIterations);
+                        ImGui::TableNextColumn();
+                        ImGui::Text("Residual Norm: %.4e", g_dcResidualNorm);
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndChild();
                 }
                 ImGui::EndTabItem();
             }
 
+            // ================================================================
             // TAB 2: AC TRANSIENT WAVEFORM
+            // ================================================================
             if (ImGui::BeginTabItem("AC Transient Waveform")) {
                 if (ImPlot::BeginPlot("AC Time Domain Waveforms", ImVec2(-1.0f, -1.0f))) {
-                    ImPlot::SetupAxes("Time (us)", "Potential Amplitude (V)");
-                    if (!plotTimeSteps.empty() && analysisTypeActive == 2) {
-                        ImPlot::PlotLine("Node Input Trace", plotTimeSteps.data(), plotInputWaveform.data(), static_cast<int>(plotTimeSteps.size()));
-                        ImPlot::PlotLine("Node Output Trace", plotTimeSteps.data(), plotOutputWaveform.data(), static_cast<int>(plotTimeSteps.size()));
-                    }
-                    if (ImPlot::IsPlotHovered()) {
-                        ImPlotPoint mouseCoord = ImPlot::GetPlotMousePos();
-                        ImGui::BeginTooltip(); 
-                        ImGui::Text("Time: %.3f us", mouseCoord.x); 
-                        ImGui::Text("Volt: %.3f V", mouseCoord.y); 
-                        ImGui::EndTooltip();
-                    }
-                    ImPlot::EndPlot();
-                }
-                ImGui::EndTabItem();
-            }
-
-            // TAB 3: AC SIMULATION OUTPUT (BODE)
-            if (ImGui::BeginTabItem("AC Simulation Output (Bode)")) {
-                if (ImPlot::BeginPlot("Small-Signal AC Frequency Response", ImVec2(-1.0f, -1.0f))) {
-                    ImPlot::SetupAxes("Frequency Log10(Hz)", "Magnitude Response (dB)");
-                    if (!plotFrequencies.empty() && analysisTypeActive == 2) {
-                        ImPlot::PlotLine("V(out) Phasor Curve", plotFrequencies.data(), plotBodeMagnitudeDb.data(), static_cast<int>(plotFrequencies.size()));
-                    }
-                    if (ImPlot::IsPlotHovered()) {
-                        ImPlotPoint mouseCoord = ImPlot::GetPlotMousePos();
-                        ImGui::BeginTooltip();
-                        ImGui::Text("Freq: 10^%.2f Hz (%.1f Hz)", mouseCoord.x, std::pow(10.0, mouseCoord.x));
-                        ImGui::Text("Gain: %.2f dB", mouseCoord.y); 
-                        ImGui::EndTooltip();
-                    }
-                    ImPlot::EndPlot();
-                }
-                ImGui::EndTabItem();
-            }
-
-            // TAB 4: PULSE TRANSIENT OUTPUT (TR-BDF2)
-            if (ImGui::BeginTabItem("Pulse Transient Output (TR-BDF2)")) {
-                if (ImPlot::BeginPlot("Pulse Transient Response", ImVec2(-1.0f, -1.0f))) {
-                    ImPlot::SetupAxes("Time (us)", "Amplitude (V)");
-                    if (!plotTimeSteps.empty() && analysisTypeActive == 1) {
-                        ImPlot::PlotLine("Input Pulses", plotTimeSteps.data(), plotInputWaveform.data(), static_cast<int>(plotTimeSteps.size()));
-                        ImPlot::PlotLine("Output Switched Response", plotTimeSteps.data(), plotOutputWaveform.data(), static_cast<int>(plotTimeSteps.size()));
+                    ImPlot::SetupAxes("Time (us)", "Potential Amplitude (V)",
+                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                    int nPts = static_cast<int>(plotTimeSteps.size());
+                    if (nPts > 0 && analysisTypeActive == 2) {
+                        if (static_cast<int>(plotInputWaveform.size()) >= nPts) {
+                            ImPlot::PlotLine("Node Input Trace", plotTimeSteps.data(), plotInputWaveform.data(), nPts);
+                        }
+                        if (static_cast<int>(plotOutputWaveform.size()) >= nPts) {
+                            ImPlot::PlotLine("Node Output Trace", plotTimeSteps.data(), plotOutputWaveform.data(), nPts);
+                        }
                     }
                     if (ImPlot::IsPlotHovered()) {
                         ImPlotPoint mouseCoord = ImPlot::GetPlotMousePos();
@@ -2012,7 +2607,61 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 ImGui::EndTabItem();
             }
 
+            // ================================================================
+            // TAB 3: AC SIMULATION OUTPUT (BODE)
+            // ================================================================
+            if (ImGui::BeginTabItem("AC Simulation Output (Bode)")) {
+                if (ImPlot::BeginPlot("Small-Signal AC Frequency Response", ImVec2(-1.0f, -1.0f))) {
+                    ImPlot::SetupAxes("Frequency Log10(Hz)", "Magnitude Response (dB)",
+                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                    int nFreq = static_cast<int>(plotFrequencies.size());
+                    if (nFreq > 0 && analysisTypeActive == 2 &&
+                        static_cast<int>(plotBodeMagnitudeDb.size()) >= nFreq) {
+                        ImPlot::PlotLine("V(out) Phasor Curve", plotFrequencies.data(), plotBodeMagnitudeDb.data(), nFreq);
+                    }
+                    if (ImPlot::IsPlotHovered()) {
+                        ImPlotPoint mouseCoord = ImPlot::GetPlotMousePos();
+                        ImGui::BeginTooltip();
+                        ImGui::Text("Freq: 10^%.2f Hz (%.1f Hz)", mouseCoord.x, std::pow(10.0, mouseCoord.x));
+                        ImGui::Text("Gain: %.2f dB", mouseCoord.y);
+                        ImGui::EndTooltip();
+                    }
+                    ImPlot::EndPlot();
+                }
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
+            // TAB 4: PULSE TRANSIENT OUTPUT (TR-BDF2)
+            // ================================================================
+            if (ImGui::BeginTabItem("Pulse Transient Output (TR-BDF2)")) {
+                if (ImPlot::BeginPlot("Pulse Transient Response", ImVec2(-1.0f, -1.0f))) {
+                    ImPlot::SetupAxes("Time (us)", "Amplitude (V)",
+                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                    int nPts = static_cast<int>(plotTimeSteps.size());
+                    if (nPts > 0 && analysisTypeActive == 1) {
+                        if (static_cast<int>(plotInputWaveform.size()) >= nPts) {
+                            ImPlot::PlotLine("Input Pulses", plotTimeSteps.data(), plotInputWaveform.data(), nPts);
+                        }
+                        if (static_cast<int>(plotOutputWaveform.size()) >= nPts) {
+                            ImPlot::PlotLine("Output Switched Response", plotTimeSteps.data(), plotOutputWaveform.data(), nPts);
+                        }
+                    }
+                    if (ImPlot::IsPlotHovered()) {
+                        ImPlotPoint mouseCoord = ImPlot::GetPlotMousePos();
+                        ImGui::BeginTooltip();
+                        ImGui::Text("Time: %.3f us", mouseCoord.x);
+                        ImGui::Text("Volt: %.3f V", mouseCoord.y);
+                        ImGui::EndTooltip();
+                    }
+                    ImPlot::EndPlot();
+                }
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
             // TAB 5: GENERIC NODE PHASORS (EXACT MNA COMPLEX VOLTAGES + SINE PROJECTION)
+            // ================================================================
             if (ImGui::BeginTabItem("Generic Node Phasors")) {
                 double clockTime = glfwGetTime();
                 double wtRotation = 2.0 * M_PI * 0.20 * clockTime;
@@ -2074,14 +2723,20 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 }
 
                 double availW = ImGui::GetContentRegionAvail().x;
-                double availH = ImGui::GetContentRegionAvail().y - 25.0f;
+                double availH = std::max(120.0, static_cast<double>(ImGui::GetContentRegionAvail().y - (ImGui::GetTextLineHeightWithSpacing() + 4.0f)));
                 double phasorLimit = std::max(sumCascadeRadius, 1.0) * 1.15;
                 double waveLimit = maxSingleMag * 1.20;
 
+                // Side-by-side when wide (>= 620px), stacked vertically when narrow
+                bool sideBySidePhasor = (availW >= 620.0);
+                float leftPlotW  = sideBySidePhasor ? static_cast<float>(availW * 0.36) : static_cast<float>(availW);
+                float leftPlotH  = sideBySidePhasor ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.48));
+                float rightPlotH = sideBySidePhasor ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.52 - 4.0));
+
                 // ============================================================
-                // LEFT PLOT: EXACT MNA ROTATING NODE PHASORS (36% Width)
+                // LEFT / TOP PLOT: EXACT MNA ROTATING NODE PHASORS
                 // ============================================================
-                if (ImPlot::BeginPlot("Exact Node Phasor Space", ImVec2(availW * 0.36f, availH), ImPlotFlags_Equal)) {
+                if (ImPlot::BeginPlot("Exact Node Phasor Space", ImVec2(leftPlotW, leftPlotH), ImPlotFlags_Equal)) {
                     ImPlot::SetupAxes("Real (In-Phase)", "Imaginary (Quadrature)");
                     ImPlot::SetupAxesLimits(-phasorLimit, phasorLimit, -phasorLimit, phasorLimit, ImPlotCond_Always);
 
@@ -2116,12 +2771,14 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine();
+                if (sideBySidePhasor) {
+                    ImGui::SameLine();
+                }
 
                 // ============================================================
-                // RIGHT PLOT: TIME-DOMAIN NODE SINE WAVEFORMS (64% Width)
+                // RIGHT / BOTTOM PLOT: TIME-DOMAIN NODE SINE WAVEFORMS
                 // ============================================================
-                if (ImPlot::BeginPlot("Exact Node Waveforms in Time Domain", ImVec2(-1.0f, availH))) {
+                if (ImPlot::BeginPlot("Exact Node Waveforms in Time Domain", ImVec2(-1.0f, rightPlotH))) {
                     ImPlot::SetupAxes("Phase Angle wt (Degrees)", "Voltage Amplitude (V)");
                     ImPlot::SetupAxesLimits(0.0, 360.0, -waveLimit, waveLimit, ImPlotCond_Always);
 
@@ -2154,18 +2811,22 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                // Bottom Status Bar
+                // Bottom Status Bar (Wrapped)
                 if (analysisTypeActive != 2 || activePhasors.empty()) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Switch to 'Small-Signal AC Frequency Bode' mode to display live MNA node phasors.");
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+                    ImGui::TextWrapped("Switch to 'Small-Signal AC Frequency Bode' mode to display live MNA node phasors.");
+                    ImGui::PopStyleColor();
                 } else {
-                    ImGui::Text("Solved Nodes: %zu  |  Evaluated at Mid-Sweep Frequency (%.1f Hz)",
-                                activePhasors.size(), g_acTestFrequencyHz);
+                    ImGui::TextWrapped("Solved Nodes: %zu  |  Evaluated at Mid-Sweep Frequency (%.1f Hz)",
+                                       activePhasors.size(), g_acTestFrequencyHz);
                 }
 
                 ImGui::EndTabItem();
             }
 
-	    // TAB 6: SERIES RLC KVL CHAIN (EXACT MNA COMPONENT DROPS + SINE PROJECTION)
+            // ================================================================
+            // TAB 6: SERIES RLC KVL CHAIN (EXACT MNA COMPONENT DROPS + SINE PROJECTION)
+            // ================================================================
             if (ImGui::BeginTabItem("Series RLC KVL Chain")) {
                 double clockTime = glfwGetTime();
                 double wtRotation = 2.0 * M_PI * 0.20 * clockTime;
@@ -2254,12 +2915,18 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 double limitWave = std::max(maxWaveAmp, 1.0) * 1.20;
 
                 double availW = ImGui::GetContentRegionAvail().x;
-                double availH = ImGui::GetContentRegionAvail().y - 25.0f;
+                double availH = std::max(120.0, static_cast<double>(ImGui::GetContentRegionAvail().y - (ImGui::GetTextLineHeightWithSpacing() + 4.0f)));
+
+                // Side-by-side when wide (>= 620px), stacked vertically when narrow
+                bool sideBySideKvl = (availW >= 620.0);
+                float leftKvlW  = sideBySideKvl ? static_cast<float>(availW * 0.36) : static_cast<float>(availW);
+                float leftKvlH  = sideBySideKvl ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.48));
+                float rightKvlH = sideBySideKvl ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.52 - 4.0));
 
                 // ============================================================
-                // LEFT PLOT: EXACT MNA KVL PHASOR CHAIN (36% Width)
+                // LEFT / TOP PLOT: EXACT MNA KVL PHASOR CHAIN
                 // ============================================================
-                if (ImPlot::BeginPlot("Exact KVL Rotating Phasor", ImVec2(availW * 0.36f, availH), ImPlotFlags_Equal)) {
+                if (ImPlot::BeginPlot("Exact KVL Rotating Phasor", ImVec2(leftKvlW, leftKvlH), ImPlotFlags_Equal)) {
                     ImPlot::SetupAxes("Real (In-Phase)", "Imaginary (Quadrature)");
                     ImPlot::SetupAxesLimits(-limitPhasor, limitPhasor, -limitPhasor, limitPhasor, ImPlotCond_Always);
 
@@ -2318,12 +2985,14 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine();
+                if (sideBySideKvl) {
+                    ImGui::SameLine();
+                }
 
                 // ============================================================
-                // RIGHT PLOT: EXACT COMPONENT VOLTAGE DROP WAVEFORMS (64% Width)
+                // RIGHT / BOTTOM PLOT: EXACT COMPONENT VOLTAGE DROP WAVEFORMS
                 // ============================================================
-                if (ImPlot::BeginPlot("Component Voltage Drops in Time Domain", ImVec2(-1.0f, availH))) {
+                if (ImPlot::BeginPlot("Component Voltage Drops in Time Domain", ImVec2(-1.0f, rightKvlH))) {
                     ImPlot::SetupAxes("Phase Angle wt (Degrees)", "Voltage Drop (V)");
                     ImPlot::SetupAxesLimits(0.0, 360.0, -limitWave, limitWave, ImPlotCond_Always);
 
@@ -2348,82 +3017,87 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         PlotLineStyled("Projection", projX, projY, 2, ImVec4(1.0f, 0.3f, 0.3f, 0.9f), 1.8f);
 
                         double dotX[] = { currentAngleDeg };
-			double dotY[] = { sourceDrop.rotY };
-			PlotScatterStyled("##kvl_live_src", dotX, dotY, 1, ImPlotMarker_Circle, 5.0f, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
-			}
-			// Each Component's Exact Voltage Drop Sine Wave
-			for (const auto& drop : passiveDrops) {
-			double waveDrop[wavePts + 1];
-			for (int i = 0; i <= wavePts; ++i) {
-			double rad = degAxis[i] * M_PI / 180.0;
-			waveDrop[i] = drop.mag * std::sin(rad + drop.phaseRad);
-			}
-			PlotLineStyled(drop.label.c_str(), degAxis, waveDrop, wavePts + 1, drop.color, 2.2f);
-			double dDotX[] = { currentAngleDeg };
-			double dDotY[] = { drop.rotY };
-			PlotScatterStyled(("##kvl_dot_" + drop.label).c_str(), dDotX, dDotY, 1, ImPlotMarker_Circle, 4.0f, drop.color);
-			}
-			// Vertical wt sweep cursor
-			double cursorX[] = { currentAngleDeg, currentAngleDeg };
-			double cursorY[] = { -limitWave, limitWave };
-			PlotLineStyled("##kvl_wt_cursor", cursorX, cursorY, 2, ImVec4(1.0f, 0.3f, 0.3f, 0.5f), 1.2f);
-			ImPlot::EndPlot();
-			}
-			// Bottom Status Bar
-			if (analysisTypeActive != 2 || !sourceDrop.isSource) {
-				ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
-				                   "Switch to 'Small-Signal AC Frequency Bode' mode to compute live KVL component drops.");
-			} else {
-				// Detect multi-branch / multi-source / active topology vs. single series RLC loop
-				int sourceCount = 0;
-				bool hasActiveOrMultiTerminal = false;
-				std::map<int, int> nodeDegree;
+                        double dotY[] = { sourceDrop.rotY };
+                        PlotScatterStyled("##kvl_live_src", dotX, dotY, 1, ImPlotMarker_Circle, 5.0f, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+                    }
 
-				netlistPtr->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
-					(void)extraIdx;
-					ComponentType cType = comp.getType();
-					if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE ||
-					    cType == ComponentType::CURRENT_SOURCE) {
-						sourceCount++;
-					} else if (cType != ComponentType::RESISTOR && cType != ComponentType::CAPACITOR &&
-					           cType != ComponentType::INDUCTOR && cType != ComponentType::DIODE) {
-						hasActiveOrMultiTerminal = true;
-					}
-					for (const NetNode& n : comp.getNodes()) {
-						nodeDegree[n.id]++;
-					}
-				});
+                    // Each Component's Exact Voltage Drop Sine Wave
+                    for (const auto& drop : passiveDrops) {
+                        double waveDrop[wavePts + 1];
+                        for (int i = 0; i <= wavePts; ++i) {
+                            double rad = degAxis[i] * M_PI / 180.0;
+                            waveDrop[i] = drop.mag * std::sin(rad + drop.phaseRad);
+                        }
+                        PlotLineStyled(drop.label.c_str(), degAxis, waveDrop, wavePts + 1, drop.color, 2.2f);
+                        double dDotX[] = { currentAngleDeg };
+                        double dDotY[] = { drop.rotY };
+                        PlotScatterStyled(("##kvl_dot_" + drop.label).c_str(), dDotX, dDotY, 1, ImPlotMarker_Circle, 4.0f, drop.color);
+                    }
 
-				bool isMultiBranch = (sourceCount > 1) || hasActiveOrMultiTerminal;
-				if (!isMultiBranch) {
-					for (const auto& deg : nodeDegree) {
-						if (deg.second > 2) {
-							isMultiBranch = true;
-							break;
-						}
-					}
-				}
+                    // Vertical wt sweep cursor
+                    double cursorX[] = { currentAngleDeg, currentAngleDeg };
+                    double cursorY[] = { -limitWave, limitWave };
+                    PlotLineStyled("##kvl_wt_cursor", cursorX, cursorY, 2, ImVec4(1.0f, 0.3f, 0.3f, 0.5f), 1.2f);
 
-				std::complex<double> sumPassive(0.0, 0.0);
-				for (const auto& d : passiveDrops) sumPassive += d.phasor;
-				double kvlResidual = std::abs(sourceDrop.phasor - sumPassive);
+                    ImPlot::EndPlot();
+                }
 
-				if (isMultiBranch) {
-					ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
-					                   "Multi-Branch / Active Network (%zu passive drops summed across parallel/active branches; single-loop KVL N/A)",
-					                   passiveDrops.size());
-				} else {
-					ImGui::Text("Source |V| = %.3f V  |  Passive Components: %zu  |  KVL Loop Residual |V_src - Sum(V_drop)| = %.2e V",
-					            sourceDrop.mag, passiveDrops.size(), kvlResidual);
-				}
-			}
-			ImGui::EndTabItem();
+                // Bottom Status Bar (Wrapped)
+                if (analysisTypeActive != 2 || !sourceDrop.isSource) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+                    ImGui::TextWrapped("Switch to 'Small-Signal AC Frequency Bode' mode to compute live KVL component drops.");
+                    ImGui::PopStyleColor();
+                } else {
+                    int sourceCount = 0;
+                    bool hasActiveOrMultiTerminal = false;
+                    std::map<int, int> nodeDegree;
 
-			}
+                    netlistPtr->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+                        (void)extraIdx;
+                        ComponentType cType = comp.getType();
+                        if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE ||
+                            cType == ComponentType::CURRENT_SOURCE) {
+                            sourceCount++;
+                        } else if (cType != ComponentType::RESISTOR && cType != ComponentType::CAPACITOR &&
+                                   cType != ComponentType::INDUCTOR && cType != ComponentType::DIODE) {
+                            hasActiveOrMultiTerminal = true;
+                        }
+                        for (const NetNode& n : comp.getNodes()) {
+                            nodeDegree[n.id]++;
+                        }
+                    });
 
-          
+                    bool isMultiBranch = (sourceCount > 1) || hasActiveOrMultiTerminal;
+                    if (!isMultiBranch) {
+                        for (const auto& deg : nodeDegree) {
+                            if (deg.second > 2) {
+                                isMultiBranch = true;
+                                break;
+                            }
+                        }
+                    }
 
+                    std::complex<double> sumPassive(0.0, 0.0);
+                    for (const auto& d : passiveDrops) sumPassive += d.phasor;
+                    double kvlResidual = std::abs(sourceDrop.phasor - sumPassive);
+
+                    if (isMultiBranch) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.25f, 1.0f));
+                        ImGui::TextWrapped("Multi-Branch / Active Network (%zu passive drops summed across parallel/active branches; single-loop KVL N/A)",
+                                           passiveDrops.size());
+                        ImGui::PopStyleColor();
+                    } else {
+                        ImGui::TextWrapped("Source |V| = %.3f V  |  Passive Components: %zu  |  KVL Loop Residual |V_src - Sum(V_drop)| = %.2e V",
+                                           sourceDrop.mag, passiveDrops.size(), kvlResidual);
+                    }
+                }
+
+                ImGui::EndTabItem();
+            }
+
+            // ================================================================
             // TAB 7: COMPLEX IMPEDANCE Z-PLANE (LIVE MNA SOLVER + SINE PROJECTION)
+            // ================================================================
             if (ImGui::BeginTabItem("Complex Impedance Z-Plane")) {
                 double netR = 0.0;
                 double netX = 0.0;
@@ -2463,14 +3137,20 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 double instV = vMagNorm * std::sin(currentAngleRad + thetaZRad);
 
                 double availW = ImGui::GetContentRegionAvail().x;
-                double availH = ImGui::GetContentRegionAvail().y - 25.0f;
+                double availH = std::max(120.0, static_cast<double>(ImGui::GetContentRegionAvail().y - (ImGui::GetTextLineHeightWithSpacing() + 4.0f)));
                 double zAxisLimit = std::max(magZ, 10.0) * 1.25;
                 double waveLimit = std::max(vMagNorm, 1.2) * 1.2;
 
+                // Side-by-side when wide (>= 620px), stacked vertically when narrow
+                bool sideBySideZ = (availW >= 620.0);
+                float leftZW  = sideBySideZ ? static_cast<float>(availW * 0.36) : static_cast<float>(availW);
+                float leftZH  = sideBySideZ ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.48));
+                float rightZH = sideBySideZ ? static_cast<float>(availH)        : std::max(130.0f, static_cast<float>(availH * 0.52 - 4.0));
+
                 // ============================================================
-                // LEFT PLOT: LIVE COMPLEX IMPEDANCE Z-PLANE (36% Width)
+                // LEFT / TOP PLOT: LIVE COMPLEX IMPEDANCE Z-PLANE
                 // ============================================================
-                if (ImPlot::BeginPlot("Impedance Z-Plane (R + jX)", ImVec2(availW * 0.36f, availH), ImPlotFlags_Equal)) {
+                if (ImPlot::BeginPlot("Impedance Z-Plane (R + jX)", ImVec2(leftZW, leftZH), ImPlotFlags_Equal)) {
                     ImPlot::SetupAxes("Resistance R (Ohms)", "Reactance X (Ohms)");
                     double minR = std::min(0.0, netR) - zAxisLimit * 0.25;
                     double maxR = std::max(0.0, netR) + zAxisLimit * 1.05;
@@ -2499,12 +3179,14 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine();
+                if (sideBySideZ) {
+                    ImGui::SameLine();
+                }
 
                 // ============================================================
-                // RIGHT PLOT: V(t) vs I(t) PHASE-SHIFTED SINE WAVES (64% Width)
+                // RIGHT / BOTTOM PLOT: V(t) vs I(t) PHASE-SHIFTED SINE WAVES
                 // ============================================================
-                if (ImPlot::BeginPlot("Time-Domain V(t) & I(t) Phase Shift", ImVec2(-1.0f, availH))) {
+                if (ImPlot::BeginPlot("Time-Domain V(t) & I(t) Phase Shift", ImVec2(-1.0f, rightZH))) {
                     ImPlot::SetupAxes("Phase Angle wt (Degrees)", "Normalized Amplitude");
                     ImPlot::SetupAxesLimits(0.0, 360.0, -waveLimit, waveLimit, ImPlotCond_Always);
 
@@ -2537,40 +3219,47 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                // Bottom Status Bar
+                // Bottom Status Bar (Wrapped)
                 if (analysisTypeActive != 2 || plotFrequencies.empty()) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "Switch to 'Small-Signal AC Frequency Bode' mode to compute live MNA impedance.");
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+                    ImGui::TextWrapped("Switch to 'Small-Signal AC Frequency Bode' mode to compute live MNA impedance.");
+                    ImGui::PopStyleColor();
                 } else {
-                    ImGui::Text("|Z| = %.2f Ohms  |  R = %.2f Ohms  |  X = %.2f Ohms  |  Phase Angle = %.2f deg (%s)",
-                                magZ, netR, netX, thetaZDeg,
-                                (netX > 0.01 ? "Voltage Leads Current - Inductive" :
-                                (netX < -0.01 ? "Voltage Lags Current - Capacitive" : "In-Phase - Purely Resistive")));
+                    ImGui::TextWrapped("|Z| = %.2f Ohms  |  R = %.2f Ohms  |  X = %.2f Ohms  |  Phase Angle = %.2f deg (%s)",
+                                       magZ, netR, netX, thetaZDeg,
+                                       (netX > 0.01 ? "Voltage Leads Current - Inductive" :
+                                       (netX < -0.01 ? "Voltage Lags Current - Capacitive" : "In-Phase - Purely Resistive")));
                 }
 
                 ImGui::EndTabItem();
             }
 
+            // ================================================================
             // TAB 8: NYQUIST STABILITY
+            // ================================================================
             if (ImGui::BeginTabItem("Nyquist Stability")) {
                 bool unstableEncirclement = false;
-                bool hasNyquistData = !plotNyquistReal.empty();
-		// Sisakan ruang 28 px di bawah untuk 1 baris status kestabilan
-		float nyquistPlotHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - 28.0f);
+                int nNyq = static_cast<int>(plotNyquistReal.size());
+                bool hasNyquistData = (nNyq > 0 && static_cast<int>(plotNyquistImag.size()) >= nNyq);
+
+                float footerReserveH = ImGui::GetTextLineHeightWithSpacing() + 4.0f;
+                float nyquistPlotHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerReserveH);
 
                 if (ImPlot::BeginPlot("##nyquist_plot", ImVec2(-1.0f, nyquistPlotHeight), ImPlotFlags_Equal)) {
-                    ImPlot::SetupAxes("Real Component [Re(H)]", "Imaginary Component [Im(H)]");
+                    ImPlot::SetupAxes("Real Component [Re(H)]", "Imaginary Component [Im(H)]",
+                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
                     double critX[] = { -1.0 };
                     double critY[] = { 0.0 };
                     PlotScatterStyled("Critical Point (-1, j0)", critX, critY, 1, ImPlotMarker_Cross, 6.0f, ImVec4(1.0f, 0.2f, 0.2f, 1.0f));
 
                     if (hasNyquistData && analysisTypeActive == 2) {
-                        ImPlot::PlotLine("Locus Trajectory H(jw)", plotNyquistReal.data(), plotNyquistImag.data(), static_cast<int>(plotNyquistReal.size()));
+                        ImPlot::PlotLine("Locus Trajectory H(jw)", plotNyquistReal.data(), plotNyquistImag.data(), nNyq);
 
                         double currentVecX[] = { 0.0, plotNyquistReal.back() };
                         double currentVecY[] = { 0.0, plotNyquistImag.back() };
                         PlotLineStyled("Current State Vector", currentVecX, currentVecY, 2, ImVec4(1.0f, 0.6f, 0.2f, 0.9f), 2.0f);
 
-                        for (size_t i = 0; i < plotNyquistReal.size(); ++i) {
+                        for (int i = 0; i < nNyq; ++i) {
                             if (plotNyquistReal[i] <= -1.0 && std::abs(plotNyquistImag[i]) < 0.05) {
                                 unstableEncirclement = true;
                                 break;
@@ -2579,29 +3268,39 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     }
                     ImPlot::EndPlot();
                 }
-                
+
                 if (hasNyquistData) {
                     if (unstableEncirclement) {
-                        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "CRITICAL STABILITY WARNING: System rolls over close to (-1, j0)!");
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+                        ImGui::TextWrapped("CRITICAL STABILITY WARNING: System rolls over close to (-1, j0)!");
+                        ImGui::PopStyleColor();
                     } else {
-                        ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "SYSTEM STABLE: Encirclement check cleared.");
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 1.0f, 0.3f, 1.0f));
+                        ImGui::TextWrapped("SYSTEM STABLE: Encirclement check cleared.");
+                        ImGui::PopStyleColor();
                     }
+                } else {
+                    ImGui::TextDisabled("Run Small-Signal AC Frequency Bode to evaluate Nyquist stability.");
                 }
                 ImGui::EndTabItem();
             }
 
+            // ================================================================
             // TAB 9: POWER QUADRANT (P-Q-S)
+            // ================================================================
             if (ImGui::BeginTabItem("Power Quadrant (P-Q-S)")) {
                 double rmsP = plotActivePowerP * 0.5;
                 double rmsQ = plotReactivePowerQ * 0.5;
                 double apparentPowerS = std::sqrt(rmsP * rmsP + rmsQ * rmsQ);
 
-		// Sisakan ruang 85 px di bawah untuk 4 baris teks metrik daya
-		float powerPlotHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - 85.0f);
+                ImVec2 avail = ImGui::GetContentRegionAvail();
+                bool sideBySidePqs = (avail.x >= 540.0f);
+                float pqsPlotW = sideBySidePqs ? (avail.x * 0.56f) : avail.x;
+                float pqsPlotH = sideBySidePqs ? avail.y : std::max(120.0f, avail.y - (ImGui::GetTextLineHeightWithSpacing() * 4.5f + 12.0f));
 
-
-                if (ImPlot::BeginPlot("##pqs_power_plot", ImVec2(-1.0f, powerPlotHeight), ImPlotFlags_Equal)) {
-                    ImPlot::SetupAxes("Real Active Power P (Watts)", "Reactive Power Q (VAR)");
+                if (ImPlot::BeginPlot("##pqs_power_plot", ImVec2(pqsPlotW, pqsPlotH), ImPlotFlags_Equal)) {
+                    ImPlot::SetupAxes("Real Active Power P (Watts)", "Reactive Power Q (VAR)",
+                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
                     double pX[] = { 0.0, rmsP };
                     double pY[] = { 0.0, 0.0 };
                     PlotLineStyled("Active Power (P)", pX, pY, 2, ImVec4(0.2f, 0.9f, 0.4f, 1.0f), 3.0f);
@@ -2622,18 +3321,25 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     ImPlot::EndPlot();
                 }
 
-                ImGui::BeginGroup();
-                ImGui::Text("Active Power (P)    : %.4f W", rmsP);
-                ImGui::Text("Reactive Power (Q)  : %.4f VAR", rmsQ);
-                ImGui::Text("Apparent Power (S)  : %.4f VA", apparentPowerS);
-                ImGui::Text("Network Power Factor: %.4f (%s)", plotPowerFactor, (rmsQ >= 0.0 ? "Lagging/Inductive" : "Leading/Capacitive"));
-                ImGui::EndGroup();
+                if (sideBySidePqs) {
+                    ImGui::SameLine();
+                }
+
+                ImGui::BeginChild("##PqsMetricsPane", ImVec2(0.0f, sideBySidePqs ? avail.y : 0.0f), ImGuiChildFlags_Borders);
+                ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "Complex Power Triangle Telemetry");
+                ImGui::Separator();
+                ImGui::TextWrapped("Active Power (P)    : %.4f W", rmsP);
+                ImGui::TextWrapped("Reactive Power (Q)  : %.4f VAR", rmsQ);
+                ImGui::TextWrapped("Apparent Power (S)  : %.4f VA", apparentPowerS);
+                ImGui::TextWrapped("Network Power Factor: %.4f (%s)", plotPowerFactor, (rmsQ >= 0.0 ? "Lagging/Inductive" : "Leading/Capacitive"));
+                ImGui::EndChild();
+
                 ImGui::EndTabItem();
             }
 
-            
-
-	    // TAB 10: DIGITAL LOGIC ANALYZER (STACKED TIMING DIAGRAM + GATE EVALUATOR)
+            // ================================================================
+            // TAB 10: DIGITAL LOGIC ANALYZER (STACKED TIMING DIAGRAM + GATE EVALUATOR)
+            // ================================================================
             if (ImGui::BeginTabItem("Digital Logic Analyzer")) {
                 static float logicThresholdV = 2.5f;
                 static int selectedGateIdx = 1; // Default: AND
@@ -2669,15 +3375,16 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     }
                 }
 
-                ImGui::SetNextItemWidth(150.0f);
+                float threshW = std::min(150.0f, ImGui::GetContentRegionAvail().x * 0.42f);
+                ImGui::SetNextItemWidth(threshW);
                 ImGui::SliderFloat("CMOS Threshold (V)", &logicThresholdV, 0.5f, 4.5f, "%.2f V");
-                ImGui::SameLine();
 
                 if (activeGateComp) {
+                    SmartSameLine(130.0f);
                     ImGui::Checkbox("Sync Netlist Gate", &autoSyncNetlistGate);
-                    ImGui::SameLine();
                 }
 
+                SmartSameLine(140.0f);
                 ImGui::BeginDisabled(autoSyncNetlistGate && activeGateComp != nullptr);
                 ImGui::SetNextItemWidth(100.0f);
                 ImGui::Combo("Gate", &selectedGateIdx, gateNames, 7);
@@ -2690,18 +3397,18 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 uint8_t bitB = (latestVB >= logicThresholdV) ? 1 : 0;
                 uint8_t gateOut = LogicGates::evaluateScalarGate(gateEnums[selectedGateIdx], latestVA, latestVB, logicThresholdV);
 
-                ImGui::SameLine();
+                SmartSameLine(200.0f);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.3f, 0.95f, 0.7f, 1.0f));
                 if (activeGateComp) {
-                    ImGui::TextColored(ImVec4(0.3f, 0.95f, 0.7f, 1.0f),
-                                       " | Netlist [%s: %s]  A=%u, Out=%u",
+                    ImGui::TextWrapped("| Netlist [%s: %s]  A=%u, Out=%u",
                                        activeGateComp->getName().c_str(), gateNames[selectedGateIdx], bitA, bitB);
                 } else {
-                    ImGui::TextColored(ImVec4(0.3f, 0.95f, 0.7f, 1.0f),
-                                       " | Virtual Gate: A=%u, B=%u -> %s=%u",
+                    ImGui::TextWrapped("| Virtual Gate: A=%u, B=%u -> %s=%u",
                                        bitA, bitB, gateNames[selectedGateIdx], gateOut);
                 }
+                ImGui::PopStyleColor();
 
-                float analyzerHeight = std::max(140.0f, ImGui::GetContentRegionAvail().y - 10.0f);
+                float analyzerHeight = std::max(140.0f, ImGui::GetContentRegionAvail().y - 4.0f);
 
                 if (ImPlot::BeginPlot("##digital_logic_analyzer", ImVec2(-1.0f, analyzerHeight))) {
                     ImPlot::SetupAxes("Time (us)", "Stacked Digital Channels");
@@ -2728,9 +3435,9 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                             chGateY[i] = 0.0 + 0.8 * logicY;
                         }
 
-                        PlotStairsStyled("Channel A (Input)",       plotTimeSteps.data(), chA.data(),     static_cast<int>(n), ImVec4(0.2f, 0.75f, 1.0f, 1.0f), 2.5f);
-			PlotStairsStyled("Channel B (Probed Out)",  plotTimeSteps.data(), chB.data(),     static_cast<int>(n), ImVec4(1.0f, 0.70f, 0.2f, 1.0f), 2.5f);
-			PlotStairsStyled("Evaluated Gate Y",        plotTimeSteps.data(), chGateY.data(), static_cast<int>(n), ImVec4(0.2f, 0.95f, 0.5f, 1.0f), 3.0f);
+                        PlotStairsStyled("Channel A (Input)",      plotTimeSteps.data(), chA.data(),     static_cast<int>(n), ImVec4(0.2f, 0.75f, 1.0f, 1.0f), 2.5f);
+                        PlotStairsStyled("Channel B (Probed Out)", plotTimeSteps.data(), chB.data(),     static_cast<int>(n), ImVec4(1.0f, 0.70f, 0.2f, 1.0f), 2.5f);
+                        PlotStairsStyled("Evaluated Gate Y",       plotTimeSteps.data(), chGateY.data(), static_cast<int>(n), ImVec4(0.2f, 0.95f, 0.5f, 1.0f), 3.0f);
                     }
 
                     if (ImPlot::IsPlotHovered()) {
@@ -2743,7 +3450,10 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 }
                 ImGui::EndTabItem();
             }
-	    // TAB 11: BSIM-CMG MULTI-GATE ID-VGS & GM CURVE TRACER (WIRED TO BSIM.h)
+
+            // ================================================================
+            // TAB 11: BSIM-CMG MULTI-GATE ID-VGS & GM CURVE TRACER (WIRED TO BSIM.h)
+            // ================================================================
             if (ImGui::BeginTabItem("BSIM-CMG Curve Tracer")) {
                 static int geomodIdx = 0;        // 0 = Tri-Gate FinFET (GEOMOD=1), 1 = GAA Nanosheet (GEOMOD=2)
                 static bool isNmos = true;
@@ -2752,18 +3462,23 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 static float vdsBias = 0.70f;
                 static float vth0 = 0.35f;
 
+                float geoComboW = std::min(220.0f, ImGui::GetContentRegionAvail().x * 0.45f);
                 const char* geoItems[] = { "Tri-Gate FinFET (GEOMOD=1)", "GAA Nanosheet / RibbonFET (GEOMOD=2)" };
-                ImGui::SetNextItemWidth(220.0f);
+                ImGui::SetNextItemWidth(geoComboW);
                 ImGui::Combo("3D Architecture", &geomodIdx, geoItems, 2);
-                ImGui::SameLine();
+
+                SmartSameLine(95.0f);
                 ImGui::Checkbox("N-Channel", &isNmos);
-                ImGui::SameLine();
+
+                SmartSameLine(130.0f);
                 ImGui::SetNextItemWidth(90.0f);
                 ImGui::SliderInt("NFIN", &nFin, 1, 20);
-                ImGui::SameLine();
+
+                SmartSameLine(155.0f);
                 ImGui::SetNextItemWidth(110.0f);
                 ImGui::SliderFloat("L (nm)", &gateLengthNm, 3.0f, 45.0f, "%.1f nm");
-                ImGui::SameLine();
+
+                SmartSameLine(160.0f);
                 ImGui::SetNextItemWidth(110.0f);
                 ImGui::SliderFloat("V_DS (V)", &vdsBias, 0.05f, 1.20f, "%.2f V");
 
@@ -2789,18 +3504,18 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                 std::vector<double> sweepState(2, 0.0);
                 sweepState[0] = polarity * static_cast<double>(vdsBias); // V_D = +V_DS (NMOS) or -V_DS (PMOS)
                 SimulationContext simCtx = netlistPtr
-		    ? netlistPtr->makeSimulationContext(sweepState, 0.0, 0, 0.0)
-		    : SimulationContext{ sweepState, 0.0, 0, 0.0 };
+                    ? netlistPtr->makeSimulationContext(sweepState, 0.0, 0, 0.0)
+                    : SimulationContext{ sweepState, 0.0, 0, 0.0 };
 
                 for (int i = 0; i < sweepPts; ++i) {
                     double vgs = polarity * ((1.0 * i) / (sweepPts - 1)); // Sweep 0 -> +1V (NMOS) or 0 -> -1V (PMOS)
-                    vgsAxis[i] = std::abs(vgs); // Keep |V_GS| positive on X-axis for easy comparison, or use `vgs` directly
+                    vgsAxis[i] = std::abs(vgs);
                     sweepState[1] = vgs;
 
                     double ids = std::abs(probeFet.calculateCurrent(simCtx));
                     idsMicroAmp[i] = ids * 1e6; // Convert A -> uA
                     if (idsMicroAmp[i] > maxIds) maxIds = idsMicroAmp[i];
-                }                
+                }
 
                 // Compute transconductance gm = dI_D / dV_GS via central finite differences
                 for (int i = 0; i < sweepPts; ++i) {
@@ -2812,66 +3527,113 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     if (gmMicroSiemens[i] > peakGm) peakGm = gmMicroSiemens[i];
                 }
 
-                float bsimPlotHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - 30.0f);
+                float footerReserveH = ImGui::GetTextLineHeightWithSpacing() + 4.0f;
                 float availW = ImGui::GetContentRegionAvail().x;
-                float halfPlotW = (availW - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+                float bsimTotalH = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerReserveH);
 
-                // Left Plot: Drain Current I_D vs V_GS
-                if (ImPlot::BeginPlot("Transfer Curve I_D vs V_GS", ImVec2(halfPlotW, bsimPlotHeight))) {
-                    ImPlot::SetupAxes("Gate-Source Voltage V_GS (V)", "Drain Current I_D (uA)", ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+                // Side-by-side when wide (>= 580px), stacked vertically when narrow
+                bool sideBySideBsim = (availW >= 580.0f);
+                float leftBsimW  = sideBySideBsim ? ((availW - ImGui::GetStyle().ItemSpacing.x) * 0.5f) : availW;
+                float leftBsimH  = sideBySideBsim ? bsimTotalH : std::max(115.0f, bsimTotalH * 0.50f - 2.0f);
+                float rightBsimH = sideBySideBsim ? bsimTotalH : std::max(115.0f, bsimTotalH * 0.50f - 2.0f);
+
+                // Left / Top Plot: Drain Current I_D vs V_GS
+                if (ImPlot::BeginPlot("Transfer Curve I_D vs V_GS", ImVec2(leftBsimW, leftBsimH))) {
+                    ImPlot::SetupAxes("Gate-Source Voltage V_GS (V)", "Drain Current I_D (uA)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
                     PlotLineStyled("I_D (uA)", vgsAxis.data(), idsMicroAmp.data(), sweepPts, ImVec4(0.20f, 0.90f, 0.85f, 1.0f), 2.8f);
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine();
-                // Right Plot: Transconductance g_m vs V_GS
-                if (ImPlot::BeginPlot("Transconductance g_m vs V_GS", ImVec2(-1.0f, bsimPlotHeight))) {
-                    ImPlot::SetupAxes("Gate-Source Voltage V_GS (V)", "Transconductance g_m (uS)", ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+                if (sideBySideBsim) {
+                    ImGui::SameLine();
+                }
+
+                // Right / Bottom Plot: Transconductance g_m vs V_GS
+                if (ImPlot::BeginPlot("Transconductance g_m vs V_GS", ImVec2(-1.0f, rightBsimH))) {
+                    ImPlot::SetupAxes("Gate-Source Voltage V_GS (V)", "Transconductance g_m (uS)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
                     PlotLineStyled("g_m (uS)", vgsAxis.data(), gmMicroSiemens.data(), sweepPts, ImVec4(1.0f, 0.65f, 0.25f, 1.0f), 2.8f);
                     ImPlot::EndPlot();
                 }
 
-                ImGui::Text("Backend: %s  |  W_eff: %.1f nm  |  I_on (Vgs=1V): %.2f uA  |  Peak g_m: %.2f uS",
-                            probeFet.isUsingOsdi() ? "BSIM-CMG 112.1.0 (OSDI v0.4)" : "Built-In Phase-1 Multi-Gate Kernel",
-                            probeFet.getEffectiveWidth() * 1e9, maxIds, peakGm);
+                ImGui::TextWrapped("Backend: %s  |  W_eff: %.1f nm  |  I_on (Vgs=1V): %.2f uA  |  Peak g_m: %.2f uS",
+                                   probeFet.isUsingOsdi() ? "BSIM-CMG 112.1.0 (OSDI v0.4)" : "Built-In Phase-1 Multi-Gate Kernel",
+                                   probeFet.getEffectiveWidth() * 1e9, maxIds, peakGm);
 
                 ImGui::EndTabItem();
             }
-	    // TAB 12: AI CIRCUIT SIZING OPTIMIZER (SURROGATE-ASSISTED OPENMP RL)
+
+            // ================================================================
+            // TAB 12: AI CIRCUIT SIZING OPTIMIZER (SURROGATE-ASSISTED OPENMP RL)
+            // ================================================================
             if (ImGui::BeginTabItem("AI Circuit Sizing RL")) {
                 static int rlGeomIdx = 0;          // 0 = Tri-Gate FinFET, 1 = GAA Nanosheet
                 static int rlGenerations = 20;
                 static int rlPopSize = 24;
                 static float targetFtGhz = 120.0f;
                 static bool useSurrogate = true;
+                static bool rl3dDtcoMode = true;   // Co-optimize 2-Tier 3D-IC + TSV + Junction Temp
+                static bool rlUseBspdnSoic = true; // Use BSPDN + SoIC hybrid bond thermal resistance
+                static bool rlUseSowGrid = false;  // Evaluate 3x3 System-on-Wafer (SoW) reticle crosstalk
 
                 static bool hasRlResult = false;
                 static freyalab::SizingEpisodeResult lastRlResult;
                 static std::vector<double> genAxis;
                 static double optIonUa = 0.0, optPeakGmUs = 0.0, optFtGhz = 0.0;
+                static double optTsvDroopMv = 0.0, optTsvDelayPs = 0.0, optTier1TempC = 27.0;
+                static bool lastRunWas3dDtco = false;
 
+                float techComboW = std::min(210.0f, ImGui::GetContentRegionAvail().x * 0.45f);
                 const char* rlGeoItems[] = { "Tri-Gate FinFET (GEOMOD=1)", "GAA Nanosheet / RibbonFET (GEOMOD=2)" };
-                ImGui::SetNextItemWidth(210.0f);
+                ImGui::SetNextItemWidth(techComboW);
                 ImGui::Combo("Target Tech", &rlGeomIdx, rlGeoItems, 2);
-                ImGui::SameLine();
+
+                SmartSameLine(135.0f);
                 ImGui::SetNextItemWidth(95.0f);
                 ImGui::SliderInt("Gens", &rlGenerations, 5, 60);
-                ImGui::SameLine();
+
+                SmartSameLine(155.0f);
                 ImGui::SetNextItemWidth(95.0f);
                 ImGui::SliderInt("Pop/Gen", &rlPopSize, 8, 64);
-                ImGui::SameLine();
+
+                SmartSameLine(160.0f);
                 ImGui::SetNextItemWidth(105.0f);
                 ImGui::SliderFloat("Min f_T", &targetFtGhz, 20.0f, 350.0f, "%.0f GHz");
-                ImGui::SameLine();
-                ImGui::Checkbox("MLP Surrogate", &useSurrogate);
-                ImGui::SameLine();
 
+                SmartSameLine(115.0f);
+                ImGui::Checkbox("MLP Surrogate", &useSurrogate);
+
+                SmartSameLine(135.0f);
+                ImGui::Checkbox("3D-IC+TSV+Thermal", &rl3dDtcoMode);
+
+                if (rl3dDtcoMode) {
+                    SmartSameLine(115.0f);
+                    ImGui::Checkbox("BSPDN+SoIC", &rlUseBspdnSoic);
+
+                    SmartSameLine(125.0f);
+                    if (ImGui::Checkbox("3x3 SoW Reticle", &rlUseSowGrid) && rlUseSowGrid) {
+                        rlUseBspdnSoic = true; // SoW inherently includes wafer backside PDN + hybrid bonding
+                    }
+                }
+
+                SmartSameLine(145.0f);
                 if (ImGui::Button("Run OpenMP RL Sizing")) {
-                    std::vector<freyalab::DesignParamSpec> space = {
-                        {"NFIN",   1.0,   16.0,   true},   // Integer fin / sheet count
-                        {"L_GATE", 5e-9,  30e-9,  false},  // Gate length (5 nm - 30 nm)
-                        {"VDD",    0.50,  1.00,   false}   // Supply voltage (0.50 V - 1.00 V)
-                    };
+                    std::vector<freyalab::DesignParamSpec> space;
+                    if (rl3dDtcoMode) {
+                        space = {
+                            {"NFIN_D0", 1.0,    16.0,    true},   // Tier 0 Driver Fin/Sheet Count
+                            {"NFIN_D1", 1.0,    16.0,    true},   // Tier 1 Receiver Fin/Sheet Count
+                            {"L_GATE",  5e-9,   30e-9,   false},  // Physical Gate Length (5 nm - 30 nm)
+                            {"VDD",     0.50,   1.00,    false},  // Supply Voltage (0.50 V - 1.00 V)
+                            {"R_TSV",   0.015,  0.250,   false},  // Vertical TSV Resistance (15 mOhm - 250 mOhm)
+                            {"C_OX",    10e-15, 120e-15, false}   // TSV Oxide Liner Capacitance (10 fF - 120 fF)
+                        };
+                    } else {
+                        space = {
+                            {"NFIN",   1.0,   16.0,   true},
+                            {"L_GATE", 5e-9,  30e-9,  false},
+                            {"VDD",    0.50,  1.00,   false}
+                        };
+                    }
 
                     const MultiGateGeometry selGeo = (rlGeomIdx == 0)
                         ? MultiGateGeometry::FINFET_TRIGATE
@@ -2881,42 +3643,98 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         : ComponentType::GAA_FET;
                     const double ambTempC = netlistPtr ? netlistPtr->getTemperatureCelsius() : 27.0;
                     const double reqFtHz  = static_cast<double>(targetFtGhz) * 1e9;
+                    const bool is3dMode   = rl3dDtcoMode;
+                    const bool useBspdn   = rlUseBspdnSoic;
+                    const bool useSow     = rlUseSowGrid;
 
                     auto evalDeviceFom = [&](const std::vector<double>& p) -> double {
-                        BsimCmgParameters bp;
-                        bp.geomod = selGeo;
-                        bp.isNChannel = true;
-                        bp.NFIN = static_cast<int>(std::round(p[0]));
-                        bp.L = p[1];
-                        bp.ambientTempCelsius = ambTempC;
+                        if (!is3dMode) {
+                            BsimCmgParameters bp;
+                            bp.geomod = selGeo;
+                            bp.isNChannel = true;
+                            bp.NFIN = static_cast<int>(std::round(p[0]));
+                            bp.L = p[1];
+                            bp.ambientTempCelsius = ambTempC;
 
-                        BsimCmgFet fet("M_RL", { NetNode{1}, NetNode{2}, NetNode{0}, NetNode{0} }, selSubType, bp);
+                            BsimCmgFet fet("M_RL", { NetNode{1}, NetNode{2}, NetNode{0}, NetNode{0} }, selSubType, bp);
 
-                        double vdd = p[2];
-                        std::vector<double> stOn  = { vdd, vdd };
-                        std::vector<double> stOff = { vdd, 0.0 };
-                        std::vector<double> stHi  = { vdd, std::min(1.2, vdd + 0.005) };
-                        std::vector<double> stLo  = { vdd, std::max(0.0, vdd - 0.005) };
+                            double vdd = p[2];
+                            double iOn  = std::max(1e-15, std::abs(fet.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+                            double iOff = std::max(1e-13, std::abs(fet.calculateCurrent(SimulationContext{ {vdd, 0.0}, 0.0, 0, 0.0 })));
+                            double iHi  = std::abs(fet.calculateCurrent(SimulationContext{ {vdd, std::min(1.2, vdd + 0.005)}, 0.0, 0, 0.0 }));
+                            double iLo  = std::abs(fet.calculateCurrent(SimulationContext{ {vdd, std::max(0.0, vdd - 0.005)}, 0.0, 0, 0.0 }));
 
-                        double iOn  = std::max(1e-15, std::abs(fet.calculateCurrent(SimulationContext{ stOn,  0.0, 0, 0.0 })));
-                        double iOff = std::max(1e-13, std::abs(fet.calculateCurrent(SimulationContext{ stOff, 0.0, 0, 0.0 })));
-                        double iHi  = std::abs(fet.calculateCurrent(SimulationContext{ stHi,  0.0, 0, 0.0 }));
-                        double iLo  = std::abs(fet.calculateCurrent(SimulationContext{ stLo,  0.0, 0, 0.0 }));
+                            double gm  = std::max(1e-9, (iHi - iLo) / 0.010);
+                            double cgg = std::max(1e-18, 2.2e-15 * fet.getEffectiveWidth() * (bp.L / 14e-9) * 1e6);
+                            double ft  = gm / (2.0 * M_PI * cgg);
 
-                        double gm  = std::max(1e-9, (iHi - iLo) / std::max(1e-6, stHi[1] - stLo[1]));
-                        double cgg = std::max(1e-18, 2.2e-15 * fet.getEffectiveWidth() * (bp.L / 14e-9) * 1e6);
-                        double ft  = gm / (2.0 * M_PI * cgg);
+                            double ftPenalty = (ft < reqFtHz) ? std::pow((reqFtHz - ft) / reqFtHz, 2.0) * 50.0 : 0.0;
+                            return (std::log10(iOn / iOff) * (ft * 1e-9)) / (vdd * vdd + 0.05) - ftPenalty;
+                        }
 
-                        // Reward: maximize (I_on / I_off) * (f_T / GHz) / (V_DD^2), penalize f_T shortfall
-                        double ftPenalty = (ft < reqFtHz) ? std::pow((reqFtHz - ft) / reqFtHz, 2.0) * 50.0 : 0.0;
-                        double fom = (std::log10(iOn / iOff) * (ft * 1e-9)) / (vdd * vdd + 0.05) - ftPenalty;
-                        return fom;
+                        // --- 3D-IC Multi-Tier + TSV + Electro-Thermal Co-Evaluation ---
+                        int nfinD0   = static_cast<int>(std::round(p[0]));
+                        int nfinD1   = static_cast<int>(std::round(p[1]));
+                        double lGate = p[2];
+                        double vdd   = p[3];
+                        double rTsv  = p[4];
+                        double cOx   = p[5];
 
+                        // 1. Estimate stacked Tier 0 & Tier 1 power & self-heating (with optional 3x3 SoW neighbor crosstalk)
+                        double rThBase = useSow ? 1450.0 : (useBspdn ? 1800.0 : 2600.0);
+                        double rThBond = useSow ?  380.0 : (useBspdn ?  450.0 : 1250.0);
+                        double sowNeighborFactor = useSow ? 1.32 : 1.0;
+
+                        BsimCmgParameters bp0, bp1;
+                        bp0.geomod = selGeo; bp0.isNChannel = true; bp0.NFIN = nfinD0; bp0.L = lGate; bp0.ambientTempCelsius = ambTempC;
+                        bp1.geomod = selGeo; bp1.isNChannel = true; bp1.NFIN = nfinD1; bp1.L = lGate; bp1.ambientTempCelsius = ambTempC;
+
+                        BsimCmgFet fet0("M_D0", { NetNode{1}, NetNode{2}, NetNode{0}, NetNode{0} }, selSubType, bp0);
+                        BsimCmgFet fet1("M_D1", { NetNode{3}, NetNode{4}, NetNode{0}, NetNode{0} }, selSubType, bp1);
+
+                        double iOn0Nom = std::max(1e-15, std::abs(fet0.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+                        double iOn1Nom = std::max(1e-15, std::abs(fet1.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+
+                        double pTier0  = 0.25 * vdd * iOn0Nom * 120.0;
+                        double pTier1  = 0.25 * vdd * iOn1Nom * 120.0;
+                        double tTier0C = ambTempC + rThBase * sowNeighborFactor * (pTier0 + pTier1);
+                        double tTier1C = tTier0C + rThBond * pTier1;
+
+                        // 2. Re-evaluate Tier 0 & Tier 1 devices at their solved stacked junction temperatures
+                        bp0.ambientTempCelsius = tTier0C;
+                        bp1.ambientTempCelsius = tTier1C;
+                        fet0.setAmbientTemperature(tTier0C);
+                        fet1.setAmbientTemperature(tTier1C);
+
+                        double vddTier1 = std::max(0.35, vdd - (iOn1Nom * 64.0 * rTsv));
+                        double iOn0  = std::max(1e-15, std::abs(fet0.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+                        double iOff0 = std::max(1e-13, std::abs(fet0.calculateCurrent(SimulationContext{ {vdd, 0.0}, 0.0, 0, 0.0 })));
+                        double iOn1  = std::max(1e-15, std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, vddTier1}, 0.0, 0, 0.0 })));
+                        double iOff1 = std::max(1e-13, std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, 0.0}, 0.0, 0, 0.0 })));
+
+                        double iHi1 = std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, std::min(1.2, vddTier1 + 0.005)}, 0.0, 0, 0.0 }));
+                        double iLo1 = std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, std::max(0.0, vddTier1 - 0.005)}, 0.0, 0, 0.0 }));
+                        double gm1  = std::max(1e-9, (iHi1 - iLo1) / 0.010);
+
+                        double cgg1 = std::max(1e-18, 2.2e-15 * fet1.getEffectiveWidth() * (lGate / 14e-9) * 1e6);
+
+                        // Effective inter-tier cutoff frequency including TSV RC loading
+                        double tsvRcDelay = rTsv * (cOx + cgg1);
+                        double ftEff = gm1 / (2.0 * M_PI * (cgg1 + 0.5 * cOx) + 2.0 * M_PI * gm1 * tsvRcDelay);
+                        // Multi-objective DTCO penalties: f_T shortfall, Tier-1 hotspot > 85 C, and TSV IR-droop > 5% VDD
+                        double ftPenalty    = (ftEff < reqFtHz) ? std::pow((reqFtHz - ftEff) / reqFtHz, 2.0) * 50.0 : 0.0;
+                        double tempPenalty  = (tTier1C > 85.0) ? std::pow((tTier1C - 85.0) / 25.0, 2.0) * 35.0 : 0.0;
+                        double droopRatio   = (vdd - vddTier1) / std::max(0.1, vdd);
+                        double droopPenalty = (droopRatio > 0.05) ? std::pow((droopRatio - 0.05) / 0.05, 2.0) * 30.0 : 0.0;
+
+                        double avgLogIonIoff = 0.5 * (std::log10(iOn0 / iOff0) + std::log10(iOn1 / iOff1));
+                        return (avgLogIonIoff * (ftEff * 1e-9)) / (vdd * vdd + 0.05) - ftPenalty - tempPenalty - droopPenalty;
                     };
 
                     freyalab::ParallelCircuitSizerRL optimizer(space, 20261124ULL);
                     lastRlResult = optimizer.optimize(evalDeviceFom, rlGenerations, rlPopSize,
                                                       std::max(2, rlPopSize / 4), useSurrogate);
+                    lastRunWas3dDtco = is3dMode;
 
                     genAxis.resize(lastRlResult.bestRewardHistory.size());
                     for (size_t g = 0; g < genAxis.size(); ++g) {
@@ -2924,7 +3742,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                     }
 
                     // Re-evaluate optimal point for clean telemetry readout
-                    if (lastRlResult.bestParams.size() >= 3) {
+                    if (!is3dMode && lastRlResult.bestParams.size() >= 3) {
                         BsimCmgParameters bpOpt;
                         bpOpt.geomod = selGeo;
                         bpOpt.isNChannel = true;
@@ -2940,53 +3758,181 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         optPeakGmUs = ((iHi - iLo) / 0.010) * 1e6;
                         double cggOpt = std::max(1e-18, 2.2e-15 * optFet.getEffectiveWidth() * (bpOpt.L / 14e-9) * 1e6);
                         optFtGhz = ((optPeakGmUs * 1e-6) / (2.0 * M_PI * cggOpt)) * 1e-9;
+                        optTsvDroopMv = 0.0;
+                        optTsvDelayPs = 0.0;
+                        optTier1TempC = ambTempC;
+                    } else if (is3dMode && lastRlResult.bestParams.size() >= 6) {
+                        int nfinD0   = static_cast<int>(std::round(lastRlResult.bestParams[0]));
+                        int nfinD1   = static_cast<int>(std::round(lastRlResult.bestParams[1]));
+                        double lGate = lastRlResult.bestParams[2];
+                        double vdd   = lastRlResult.bestParams[3];
+                        double rTsv  = lastRlResult.bestParams[4];
+                        double cOx   = lastRlResult.bestParams[5];
+
+                        double rThBase = useSow ? 1450.0 : (useBspdn ? 1800.0 : 2600.0);
+                        double rThBond = useSow ?  380.0 : (useBspdn ?  450.0 : 1250.0);
+                        double sowNeighborFactor = useSow ? 1.32 : 1.0;
+
+                        BsimCmgParameters bp0, bp1;
+                        bp0.geomod = selGeo; bp0.isNChannel = true; bp0.NFIN = nfinD0; bp0.L = lGate; bp0.ambientTempCelsius = ambTempC;
+                        bp1.geomod = selGeo; bp1.isNChannel = true; bp1.NFIN = nfinD1; bp1.L = lGate; bp1.ambientTempCelsius = ambTempC;
+                        BsimCmgFet fet0("M_OPT0", { NetNode{1}, NetNode{2}, NetNode{0}, NetNode{0} }, selSubType, bp0);
+                        BsimCmgFet fet1("M_OPT1", { NetNode{3}, NetNode{4}, NetNode{0}, NetNode{0} }, selSubType, bp1);
+
+                        double iOn0Nom = std::max(1e-15, std::abs(fet0.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+                        double iOn1Nom = std::max(1e-15, std::abs(fet1.calculateCurrent(SimulationContext{ {vdd, vdd}, 0.0, 0, 0.0 })));
+                        double tTier0C = ambTempC + rThBase * sowNeighborFactor * (0.25 * vdd * (iOn0Nom + iOn1Nom) * 120.0);
+                        optTier1TempC  = tTier0C + rThBond * (0.25 * vdd * iOn1Nom * 120.0);
+
+                        fet1.setAmbientTemperature(optTier1TempC);
+                        optTsvDroopMv = (iOn1Nom * 64.0 * rTsv) * 1e3;
+                        double vddTier1 = std::max(0.35, vdd - (optTsvDroopMv * 1e-3));
+                        optIonUa = std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, vddTier1}, 0.0, 0, 0.0 })) * 1e6;
+                        double iHi1 = std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, std::min(1.2, vddTier1 + 0.005)}, 0.0, 0, 0.0 }));
+                        double iLo1 = std::abs(fet1.calculateCurrent(SimulationContext{ {vddTier1, std::max(0.0, vddTier1 - 0.005)}, 0.0, 0, 0.0 }));
+                        optPeakGmUs = ((iHi1 - iLo1) / 0.010) * 1e6;
+
+                        double cgg1 = std::max(1e-18, 2.2e-15 * fet1.getEffectiveWidth() * (lGate / 14e-9) * 1e6);
+                        optTsvDelayPs = (rTsv * (cOx + cgg1)) * 1e12;
+                        double ftEff = (optPeakGmUs * 1e-6) / (2.0 * M_PI * (cgg1 + 0.5 * cOx) + 2.0 * M_PI * (optPeakGmUs * 1e-6) * (optTsvDelayPs * 1e-12));
+                        optFtGhz = ftEff * 1e-9;
                     }
                     hasRlResult = true;
                 }
 
-                float rlPlotH = std::max(120.0f, ImGui::GetContentRegionAvail().y - 10.0f);
+                float rlTotalH = std::max(120.0f, ImGui::GetContentRegionAvail().y - 4.0f);
                 float rlAvailW = ImGui::GetContentRegionAvail().x;
 
-                // Left Plot: RL Policy Reward Convergence Curve
-                if (ImPlot::BeginPlot("RL Policy Optimization Convergence", ImVec2(rlAvailW * 0.56f, rlPlotH))) {
+                // Side-by-side when wide (>= 620px), stacked vertically when narrow
+                bool sideBySideRl = (rlAvailW >= 620.0f);
+                float leftRlPlotW  = sideBySideRl ? (rlAvailW * 0.56f) : rlAvailW;
+                float leftRlPlotH  = sideBySideRl ? rlTotalH : std::max(115.0f, rlTotalH * 0.52f - 2.0f);
+                float rightRlReadH = sideBySideRl ? rlTotalH : std::max(115.0f, rlTotalH * 0.48f - 2.0f);
+
+                // Left / Top Plot: RL Policy Reward Convergence Curve
+                if (ImPlot::BeginPlot("RL Policy Optimization Convergence", ImVec2(leftRlPlotW, leftRlPlotH))) {
                     ImPlot::SetupAxes("Generation", "Figure-of-Merit Reward", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
 
-                    if (hasRlResult && !genAxis.empty()) {
-                        PlotLineStyled("Best Episode Reward", genAxis.data(), lastRlResult.bestRewardHistory.data(),
-                                       static_cast<int>(genAxis.size()), ImVec4(0.20f, 0.95f, 0.55f, 1.0f), 2.8f);
-                        PlotLineStyled("Mean Population Reward", genAxis.data(), lastRlResult.meanRewardHistory.data(),
-                                       static_cast<int>(genAxis.size()), ImVec4(0.30f, 0.75f, 1.0f, 1.0f), 2.0f);
+                    int nGen = static_cast<int>(genAxis.size());
+                    if (hasRlResult && nGen > 0) {
+                        if (static_cast<int>(lastRlResult.bestRewardHistory.size()) >= nGen) {
+                            PlotLineStyled("Best Episode Reward", genAxis.data(), lastRlResult.bestRewardHistory.data(),
+                                           nGen, ImVec4(0.20f, 0.95f, 0.55f, 1.0f), 2.8f);
+                        }
+                        if (static_cast<int>(lastRlResult.meanRewardHistory.size()) >= nGen) {
+                            PlotLineStyled("Mean Population Reward", genAxis.data(), lastRlResult.meanRewardHistory.data(),
+                                           nGen, ImVec4(0.30f, 0.75f, 1.0f, 1.0f), 2.0f);
+                        }
                     }
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine();
+                if (sideBySideRl) {
+                    ImGui::SameLine();
+                }
 
-                // Right Panel: Optimal Discovered Sizing & Surrogate Diagnostics
-                ImGui::BeginChild("RlOptimalReadout", ImVec2(-1.0f, rlPlotH), ImGuiChildFlags_Borders);
-                ImGui::SeparatorText("Optimal Multi-Gate Geometry");
+                // Right / Bottom Panel: Optimal Discovered Sizing & Surrogate Diagnostics
+                ImGui::BeginChild("RlOptimalReadout", ImVec2(-1.0f, rightRlReadH), ImGuiChildFlags_Borders);
+                ImGui::SeparatorText(lastRunWas3dDtco ? "Optimal 3D-IC + TSV + DTCO Sizing" : "Optimal Multi-Gate Geometry");
                 if (!hasRlResult || lastRlResult.bestParams.size() < 3) {
-                    ImGui::TextWrapped("Click 'Run OpenMP RL Sizing' to optimize NFIN, Gate Length L, and VDD across OpenMP threads.");
+                    ImGui::TextWrapped("Click 'Run OpenMP RL Sizing' to co-optimize multi-gate geometry, vertical TSV parasitics, and junction temperature across OpenMP threads.");
                 } else {
-                    ImGui::TextColored(ImVec4(0.25f, 0.95f, 0.65f, 1.0f), "Best FoM Reward : %.3f", lastRlResult.bestReward);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.25f, 0.95f, 0.65f, 1.0f));
+                    ImGui::TextWrapped("Best FoM Reward : %.3f", lastRlResult.bestReward);
+                    ImGui::PopStyleColor();
                     ImGui::Separator();
-                    ImGui::Text("Optimal NFIN    : %d fins/sheets", static_cast<int>(std::round(lastRlResult.bestParams[0])));
-                    ImGui::Text("Optimal L_gate  : %.2f nm", lastRlResult.bestParams[1] * 1e9);
-                    ImGui::Text("Optimal V_DD    : %.3f V", lastRlResult.bestParams[2]);
+
+                    if (lastRunWas3dDtco && lastRlResult.bestParams.size() >= 6) {
+                        ImGui::TextWrapped("Tier-0 NFIN_D0  : %d fins/sheets", static_cast<int>(std::round(lastRlResult.bestParams[0])));
+                        ImGui::TextWrapped("Tier-1 NFIN_D1  : %d fins/sheets", static_cast<int>(std::round(lastRlResult.bestParams[1])));
+                        ImGui::TextWrapped("Optimal L_gate  : %.2f nm", lastRlResult.bestParams[2] * 1e9);
+                        ImGui::TextWrapped("Optimal V_DD    : %.3f V", lastRlResult.bestParams[3]);
+                        ImGui::TextWrapped("Optimal R_TSV   : %.1f mOhm", lastRlResult.bestParams[4] * 1e3);
+                        ImGui::TextWrapped("Optimal C_ox    : %.1f fF", lastRlResult.bestParams[5] * 1e15);
+                        ImGui::Separator();
+                        ImGui::TextWrapped("TSV IR-Droop    : %.2f mV", optTsvDroopMv);
+                        ImGui::TextWrapped("TSV RC Delay    : %.2f ps", optTsvDelayPs);
+                        const char* pkgTag = rlUseSowGrid ? "3x3 SoW" : (rlUseBspdnSoic ? "BSPDN+SoIC" : "Micro-Bump");
+                        ImGui::TextWrapped("Tier-1 T_junc   : %.1f C (%s)", optTier1TempC, pkgTag);
+
+
+                    } else {
+                        ImGui::TextWrapped("Optimal NFIN    : %d fins/sheets", static_cast<int>(std::round(lastRlResult.bestParams[0])));
+                       ImGui::TextWrapped("Optimal L_gate  : %.2f nm", lastRlResult.bestParams[1] * 1e9);
+                        ImGui::TextWrapped("Optimal V_DD    : %.3f V", lastRlResult.bestParams[2]);
+                    }
                     ImGui::Separator();
-                    ImGui::Text("Drive I_on      : %.2f uA", optIonUa);
-                    ImGui::Text("Peak g_m        : %.2f uS", optPeakGmUs);
-                    ImGui::Text("Cutoff f_T      : %.1f GHz", optFtGhz);
+                    ImGui::TextWrapped("Drive I_on      : %.2f uA", optIonUa);
+                    ImGui::TextWrapped("Peak g_m        : %.2f uS", optPeakGmUs);
+                    ImGui::TextWrapped("Eff. Cutoff f_T : %.1f GHz", optFtGhz);
                     ImGui::Separator();
-                    ImGui::Text("SPICE Evals     : %d (OpenMP)", lastRlResult.totalSimulations);
-                    ImGui::Text("MLP Surrogate   : %s (MSE: %.4f)",
-                                useSurrogate ? "Active" : "Off", lastRlResult.surrogateFinalMse);
+                    ImGui::TextWrapped("SPICE Evals     : %d (OpenMP)", lastRlResult.totalSimulations);
+                    ImGui::TextWrapped("MLP Surrogate   : %s (MSE: %.4f)",
+                                       useSurrogate ? "Active" : "Off", lastRlResult.surrogateFinalMse);
+
+                    ImGui::Spacing();
+                    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 14.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.15f, 0.52f, 0.38f, 0.95f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.66f, 0.48f, 1.00f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.12f, 0.42f, 0.30f, 1.00f));
+
+                    if (ImGui::Button("Apply .PARAM to Editor", ImVec2(-1.0f, 30.0f))) {
+                        std::ostringstream paramBlock;
+                        paramBlock << "* --- RL Optimal DTCO .PARAM ---\n";
+                        if (lastRunWas3dDtco && lastRlResult.bestParams.size() >= 6) {
+                            paramBlock << ".PARAM NFIN_D0=" << static_cast<int>(std::round(lastRlResult.bestParams[0]))
+                                       << " NFIN_D1="      << static_cast<int>(std::round(lastRlResult.bestParams[1]))
+                                       << " L_GATE="       << std::scientific << std::setprecision(4) << lastRlResult.bestParams[2]
+                                       << " VDD="          << std::fixed << std::setprecision(4) << lastRlResult.bestParams[3]
+                                       << " R_TSV="        << std::fixed << std::setprecision(4) << lastRlResult.bestParams[4]
+                                       << " C_OX="         << std::scientific << std::setprecision(4) << lastRlResult.bestParams[5]
+                                       << "\n";
+                        } else {
+                            paramBlock << ".PARAM NFIN="    << static_cast<int>(std::round(lastRlResult.bestParams[0]))
+                                       << " L_GATE="       << std::scientific << std::setprecision(4) << lastRlResult.bestParams[1]
+                                       << " VDD="          << std::fixed << std::setprecision(4) << lastRlResult.bestParams[2]
+                                       << "\n";
+                        }
+                        paramBlock << "* ------------------------------\n";
+
+                        std::string snippet = paramBlock.str();
+                        ImGui::SetClipboardText(snippet.c_str());
+
+                        // Hapus blok RL .PARAM lama jika sudah ada agar tidak duplikat
+                        const std::string markerStart = "* --- RL Optimal DTCO .PARAM ---\n";
+                        const std::string markerEnd   = "* ------------------------------\n";
+                        size_t posStart = rawNetlistBuffer.find(markerStart);
+                        if (posStart != std::string::npos) {
+                            size_t posEnd = rawNetlistBuffer.find(markerEnd, posStart);
+                            if (posEnd != std::string::npos) {
+                                rawNetlistBuffer.erase(posStart, (posEnd + markerEnd.size()) - posStart);
+                            }
+                        }
+
+                        // Sisipkan tepat setelah baris pertama (title card) netlist
+                        size_t firstNewline = rawNetlistBuffer.find('\n');
+                        if (firstNewline != std::string::npos) {
+                            rawNetlistBuffer.insert(firstNewline + 1, snippet);
+                        } else {
+                            rawNetlistBuffer = snippet + rawNetlistBuffer;
+                        }
+
+                        std::memset(textBuffer, 0, sizeof(textBuffer));
+                        std::strncpy(textBuffer, rawNetlistBuffer.c_str(),
+                                     std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+                        synchronizeVisualsFromNetlist();
+                        if (!isSimulationPaused && g_netlistParseSuccess) {
+                            executeActiveSimulation();
+                        }
+                    }
+
+                    ImGui::PopStyleColor(3);
+                    ImGui::PopStyleVar();
                 }
                 ImGui::EndChild();
 
                 ImGui::EndTabItem();
             }
-
 
             ImGui::EndTabBar();
         }

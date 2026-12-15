@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 struct EmPortBackAnnotation {
     bool enabled = false;
@@ -143,6 +144,7 @@ struct AnalysisDirective {
     int pnoiseMaxSideband = 5;
 };
 
+
 class Netlist {
 private:
     std::vector<std::shared_ptr<Component>> components;
@@ -177,6 +179,10 @@ private:
     std::vector<MeasureDirective> measureDirectives;
     std::vector<MeasureResult> measureResults;
 
+    // 3D-IC Vertical Die Stacking Maps
+    std::map<std::string, int> componentTierMap;   // Maps component name -> Silicon Die Tier (0, 1, 2...)
+    std::map<int, double> tierTemperatureCelsius;  // Maps Die Tier -> Solved FVM Junction Temp (C)
+
 public:
     Netlist() = default;
     Netlist(const Netlist&) = delete;
@@ -205,8 +211,36 @@ public:
         stepDirective = StepDirective{};
         measureDirectives.clear();
         measureResults.clear();
+        componentTierMap.clear();
+        tierTemperatureCelsius.clear();
     }
 
+    // --- 3D-IC Multi-Die Stacking & Thermal Coupling Helpers ---
+    void setComponentTier(const std::string& compName, int tierIdx) {
+        componentTierMap[compName] = std::max(0, tierIdx);
+    }
+
+    int getComponentTier(const std::string& compName) const {
+        auto it = componentTierMap.find(compName);
+        return (it != componentTierMap.end()) ? it->second : 0;
+    }
+
+    int getMaxDieTier() const {
+        int maxTier = 0;
+        for (const auto& kv : componentTierMap) {
+            if (kv.second > maxTier) maxTier = kv.second;
+        }
+        return maxTier;
+    }
+
+    void setTierTemperatureCelsius(int tierIdx, double tempC) {
+        tierTemperatureCelsius[tierIdx] = tempC;
+    }
+
+    double getTierTemperatureCelsius(int tierIdx) const {
+        auto it = tierTemperatureCelsius.find(tierIdx);
+        return (it != tierTemperatureCelsius.end()) ? it->second : ambientTempCelsius;
+    }
     void setTemperatureCelsius(double tempC) {
         ambientTempCelsius = tempC;
     }

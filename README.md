@@ -86,11 +86,11 @@ To guarantee SPICE-grade accuracy on sub-14nm multi-gate transistors, this is th
 Add a component, delete a component, move the component, load/copy a SPICE netlist format (.txt) and the DC operating point table will show the voltage drop, current, and power for each component.
 We have 12 tabs on the bottom right so we can analyze the circuit: DC Operating Point, AC Transient Waveform, AC Simulation Output (Bode), Pulse Transient Output (TR-BDF2), Generic Node Phasors, Series RLC KVL Chain, Complex Impedance Z-Plane, Nyquist Stability, Power Quadrant (P-Q-S), etc.
 
-<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabAC.gif" width="60%">
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/NewAC.gif" width="60%">
 
 Mixed-signal example:
 
-<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabMixedSignal.gif" width="60%">
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/NewPulse.gif" width="60%">
 
 Electro-Thermal example:
 
@@ -119,6 +119,13 @@ Electronics Reliability example:
 3D PCB Viewer example:
 
 <img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLab3DPCB1.gif" width="60%">
+
+Emerging Devices example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/EmergingDevices2.gif" width="60%">
+
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/EmergingDevices3.gif" width="60%">
 
 
 ## 🗺️ Roadmap

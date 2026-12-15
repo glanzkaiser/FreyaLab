@@ -3,11 +3,17 @@
 # ============================================================================
 CXX      := g++
 CC       := gcc
-CXXFLAGS := -std=c++17 -O2 -g -fopenmp -fsanitize=address -fno-omit-frame-pointer -Wall -Wextra
-CFLAGS   := -O2 -g -fsanitize=address -fno-omit-frame-pointer
-LDFLAGS  := -fopenmp -fsanitize=address
-TARGET   := freyalab_dashboard
+CXXFLAGS := -std=c++17 -O3 -Wall -Wextra
+CFLAGS   := -O3
+LDFLAGS  :=
 
+ifeq ($(SANITIZE), 1)
+    CXXFLAGS += -g -fsanitize=address -fno-omit-frame-pointer
+    CFLAGS   += -g -fsanitize=address -fno-omit-frame-pointer
+    LDFLAGS  += -fsanitize=address
+endif
+
+TARGET   := freyalab_dashboard
 # Build artifact output directories
 OBJ_DIR  := obj
 
@@ -26,7 +32,10 @@ INCLUDES := -I. \
 UNAME_S := $(shell uname -s)
 
 ifeq ($(UNAME_S), Linux)
-    LIBS := -lfreyalab -limgui -limplot -lglfw -lGL -ldl -lpthread
+    GTK3_CFLAGS := $(shell pkg-config --cflags gtk+-3.0)
+    GTK3_LIBS   := $(shell pkg-config --libs gtk+-3.0)
+    INCLUDES    += $(GTK3_CFLAGS)
+    LIBS        := -lfreyalab -limgui -limplot -lglfw $(GTK3_LIBS) -lGL -ldl -lpthread
 endif
 ifeq ($(UNAME_S), Darwin) # macOS
     LIBS := -lfreyalab -limgui -limplot -lglfw -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo

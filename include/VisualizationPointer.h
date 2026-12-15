@@ -29,7 +29,12 @@ struct VisualComponent {
 enum class StimulusType {
     DC_SINGLE,      // Pure static constant DC voltage bias emitter
     AC_SINUSOID,    // Small-signal frequency phasor sweep carrier
-    PULSE_SQUARE    // High-speed transient switching pulse square wave
+    PULSE_SQUARE,   // High-speed transient switching pulse square wave
+    SIN_WAVE,       // Damped / undamped sinusoidal transient source SIN(...)
+    PWL_WAVE,       // Piecewise-linear arbitrary transient source PWL(...)
+    EXP_WAVE,       // Double-exponential transient pulse EXP(...)
+    SFFM_WAVE,      // Single-frequency FM transient source SFFM(...)
+    AM_WAVE         // Amplitude-modulated transient source AM(...)
 };
 
 class FreyaLabVisualizer {
@@ -110,5 +115,25 @@ private:
     float stimPulseHigh = 5.0f;    
     float stimPulseWidth = 10.0f;   // Dalam mikrodetik (10 us) agar cocok dengan slider ImGui
     float stimPulsePeriod = 20.0f;  // Dalam mikrodetik (20 us) agar cocok dengan slider ImGui
+
+    // SIN(VO VA FREQ TD THETA PHASE)
+    float stimSinOffset = 0.0f;
+    float stimSinAmp    = 2.5f;
+    float stimSinFreqHz = 50000.0f; // 50 kHz default
+
+    // EXP(V1 V2 TD1 TAU1 TD2 TAU2)
+    float stimExpV1     = 0.0f;
+    float stimExpV2     = 5.0f;
+    float stimExpTau1Us = 2.0f;
+    float stimExpTau2Us = 5.0f;
+
+    // SFFM(VO VA FC MDI FS) & AM(SA OC FM FC TD)
+    float stimCarrierHz = 500000.0f; // 500 kHz carrier
+    float stimModHz     = 50000.0f;  // 50 kHz modulating frequency
+    float stimModIndex  = 2.0f;      // FM MDI or AM modulation depth
+
+    // PWL(t1 v1 t2 v2 ...)
+    std::string stimPwlSpec = "0 0 2u 5 6u 5 8u 1.5 14u 4 18u 0";
 };
+
 

@@ -66,19 +66,21 @@ private:
                                size_t startIdx,
                                BsimCmgParameters& params);
 
+    std::set<std::string> lockedParams;
+
+    // Tracks which 3D-IC silicon die tier (0, 1, 2...) each flattened component belongs to
+    std::map<std::string, int> instanceTierMap;
+
     // --- SUB-CIRCUIT MACRO INTERNAL EXPANSION IMPLEMENTATIONS ---
-    /**
-     * Recursively expands subcircuit declarations (X-cards) down to true primitives,
-     * rewriting local port text maps securely to absolute parent tracking coordinates.
-     */
     void flattenSubcircuitInstance(
         const std::string& instanceName,
         const std::string& subcircuitTypeName,
         const std::vector<std::string>& actualNodes,
         const std::string& hierarchicalPrefix,
-        std::vector<std::vector<std::string>>& globalFlattenedTokens
+        std::vector<std::vector<std::string>>& globalFlattenedTokens,
+        int currentTier = 0
     );
-    std::set<std::string> lockedParams;
+
 public:
     FileParser();
 
