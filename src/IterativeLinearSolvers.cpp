@@ -18,6 +18,10 @@ struct Ilu0RealFactor {
     std::vector<int> colIndices;
     std::vector<int> diagPtr;
     std::vector<double> luVals;
+    std::vector<int> fwdLevelPtr;
+    std::vector<int> fwdOrder;
+    std::vector<int> bwdLevelPtr;
+    std::vector<int> bwdOrder;
 };
 
 Ilu0RealFactor buildIlu0Real(const CsrMatrix& A) {
@@ -28,45 +32,50 @@ Ilu0RealFactor buildIlu0Real(const CsrMatrix& A) {
     f.luVals = A.values;
     f.diagPtr.assign(f.n, -1);
 
-    // Ensure column indices are sorted per row for fast ikj ILU(0) sweep
-    std::vector<int> perm;
-    std::vector<int> tmpCols;
-    std::vector<double> tmpVals;
-    for (int i = 0; i < f.n; ++i) {
-        int start = f.rowPointers[i];
-        int end = f.rowPointers[i + 1];
-        int len = end - start;
+    // Parallel row sorting & diagonal pointer lookup
+#pragma omp parallel if(f.n >= 4096)
+    {
+        std::vector<int> perm;
+        std::vector<int> tmpCols;
+        std::vector<double> tmpVals;
 
-        bool alreadySorted = true;
-        for (int p = start; p + 1 < end; ++p) {
-            if (f.colIndices[p] > f.colIndices[p + 1]) {
-                alreadySorted = false;
-                break;
-            }
-        }
+#pragma omp for schedule(static)
+        for (int i = 0; i < f.n; ++i) {
+            int start = f.rowPointers[i];
+            int end = f.rowPointers[i + 1];
+            int len = end - start;
 
-        if (!alreadySorted && len > 1) {
-            perm.resize(len);
-            for (int k = 0; k < len; ++k) perm[k] = k;
-            std::sort(perm.begin(), perm.end(), [&](int a, int b) {
-                return f.colIndices[start + a] < f.colIndices[start + b];
-            });
-            tmpCols.resize(len);
-            tmpVals.resize(len);
-            for (int k = 0; k < len; ++k) {
-                tmpCols[k] = f.colIndices[start + perm[k]];
-                tmpVals[k] = f.luVals[start + perm[k]];
+            bool alreadySorted = true;
+            for (int p = start; p + 1 < end; ++p) {
+                if (f.colIndices[p] > f.colIndices[p + 1]) {
+                    alreadySorted = false;
+                    break;
+                }
             }
-            for (int k = 0; k < len; ++k) {
-                f.colIndices[start + k] = tmpCols[k];
-                f.luVals[start + k] = tmpVals[k];
-            }
-        }
 
-        for (int p = start; p < end; ++p) {
-            if (f.colIndices[p] == i) {
-                f.diagPtr[i] = p;
-                break;
+            if (!alreadySorted && len > 1) {
+                perm.resize(len);
+                for (int k = 0; k < len; ++k) perm[k] = k;
+                std::sort(perm.begin(), perm.end(), [&](int a, int b) {
+                    return f.colIndices[start + a] < f.colIndices[start + b];
+                });
+                tmpCols.resize(len);
+                tmpVals.resize(len);
+                for (int k = 0; k < len; ++k) {
+                    tmpCols[k] = f.colIndices[start + perm[k]];
+                    tmpVals[k] = f.luVals[start + perm[k]];
+                }
+                for (int k = 0; k < len; ++k) {
+                    f.colIndices[start + k] = tmpCols[k];
+                    f.luVals[start + k] = tmpVals[k];
+                }
+            }
+
+            for (int p = start; p < end; ++p) {
+                if (f.colIndices[p] == i) {
+                    f.diagPtr[i] = p;
+                    break;
+                }
             }
         }
     }
@@ -83,7 +92,7 @@ Ilu0RealFactor buildIlu0Real(const CsrMatrix& A) {
         int dIdx = f.diagPtr[i];
         for (int p = rowStart; p < rowEnd; ++p) {
             int k = f.colIndices[p];
-            if (k >= i) break; // Only eliminate strictly lower-triangular entries L(i, k)
+            if (k >= i) break;
 
             int diagK = f.diagPtr[k];
             if (diagK < 0) continue;
@@ -111,59 +120,143 @@ Ilu0RealFactor buildIlu0Real(const CsrMatrix& A) {
         }
     }
 
+    // Build wavefront levels for parallel forward triangular solve (L)
+    std::vector<int> fwdLevel(f.n, 0);
+    int maxFwdLvl = 0;
+    for (int i = 0; i < f.n; ++i) {
+        int lvl = 0;
+        const int end = (f.diagPtr[i] >= 0) ? f.diagPtr[i] : f.rowPointers[i + 1];
+        for (int p = f.rowPointers[i]; p < end; ++p) {
+            lvl = std::max(lvl, fwdLevel[f.colIndices[p]] + 1);
+        }
+        fwdLevel[i] = lvl;
+        if (lvl > maxFwdLvl) maxFwdLvl = lvl;
+    }
+    f.fwdLevelPtr.assign(maxFwdLvl + 2, 0);
+    for (int i = 0; i < f.n; ++i) f.fwdLevelPtr[fwdLevel[i] + 1]++;
+    for (int l = 0; l <= maxFwdLvl; ++l) f.fwdLevelPtr[l + 1] += f.fwdLevelPtr[l];
+    f.fwdOrder.resize(f.n);
+    std::vector<int> cursor = f.fwdLevelPtr;
+    for (int i = 0; i < f.n; ++i) f.fwdOrder[cursor[fwdLevel[i]]++] = i;
+
+    // Build wavefront levels for parallel backward triangular solve (U)
+    std::vector<int> bwdLevel(f.n, 0);
+    int maxBwdLvl = 0;
+    for (int i = f.n - 1; i >= 0; --i) {
+        int lvl = 0;
+        const int dIdx = f.diagPtr[i];
+        if (dIdx >= 0) {
+            for (int p = dIdx + 1; p < f.rowPointers[i + 1]; ++p) {
+                lvl = std::max(lvl, bwdLevel[f.colIndices[p]] + 1);
+            }
+        }
+        bwdLevel[i] = lvl;
+        if (lvl > maxBwdLvl) maxBwdLvl = lvl;
+    }
+    f.bwdLevelPtr.assign(maxBwdLvl + 2, 0);
+    for (int i = 0; i < f.n; ++i) f.bwdLevelPtr[bwdLevel[i] + 1]++;
+    for (int l = 0; l <= maxBwdLvl; ++l) f.bwdLevelPtr[l + 1] += f.bwdLevelPtr[l];
+    f.bwdOrder.resize(f.n);
+    cursor = f.bwdLevelPtr;
+    for (int i = f.n - 1; i >= 0; --i) f.bwdOrder[cursor[bwdLevel[i]]++] = i;
+
     return f;
 }
 
 void applyIlu0Real(const Ilu0RealFactor& f, const std::vector<double>& r, std::vector<double>& z) {
-    int n = f.n;
+    const int n = f.n;
     z.resize(n);
 
-    // Forward substitution: L * y = r (unit diagonal)
-    for (int i = 0; i < n; ++i) {
-        double sum = r[i];
-        int end = (f.diagPtr[i] >= 0) ? f.diagPtr[i] : f.rowPointers[i + 1];
-        for (int p = f.rowPointers[i]; p < end; ++p) {
-            sum -= f.luVals[p] * z[f.colIndices[p]];
-        }
-        z[i] = sum;
-    }
+    const int* __restrict__ rp = f.rowPointers.data();
+    const int* __restrict__ ci = f.colIndices.data();
+    const int* __restrict__ dp = f.diagPtr.data();
+    const double* __restrict__ lu = f.luVals.data();
+    const double* __restrict__ rpVec = r.data();
+    double* __restrict__ zp = z.data();
 
-    // Backward substitution: U * z = y
-    for (int i = n - 1; i >= 0; --i) {
-        double sum = z[i];
-        int dIdx = f.diagPtr[i];
-        if (dIdx >= 0) {
-            for (int p = dIdx + 1; p < f.rowPointers[i + 1]; ++p) {
-                sum -= f.luVals[p] * z[f.colIndices[p]];
+    const int numFwdLevels = static_cast<int>(f.fwdLevelPtr.size()) - 1;
+    const int numBwdLevels = static_cast<int>(f.bwdLevelPtr.size()) - 1;
+
+    // Guard against OpenMP barrier thrashing when thin 3D grids produce narrow wavefront levels
+    const int avgLevelWidth = (numFwdLevels > 0) ? (n / numFwdLevels) : 0;
+    const bool useParallelWavefront = (n >= 32768 && avgLevelWidth >= 1024);
+
+#pragma omp parallel if(useParallelWavefront)
+    {
+        // Parallel Forward substitution: L * y = r
+        for (int l = 0; l < numFwdLevels; ++l) {
+            const int startIdx = f.fwdLevelPtr[l];
+            const int endIdx = f.fwdLevelPtr[l + 1];
+#pragma omp for schedule(static)
+            for (int idx = startIdx; idx < endIdx; ++idx) {
+                const int i = f.fwdOrder[idx];
+                double sum = rpVec[i];
+                const int end = (dp[i] >= 0) ? dp[i] : rp[i + 1];
+                for (int p = rp[i]; p < end; ++p) {
+                    sum -= lu[p] * zp[ci[p]];
+                }
+                zp[i] = sum;
             }
-            double uii = f.luVals[dIdx];
-            z[i] = (std::abs(uii) > 1e-30) ? (sum / uii) : sum;
+        }
+
+        // Parallel Backward substitution: U * z = y
+        for (int l = 0; l < numBwdLevels; ++l) {
+            const int startIdx = f.bwdLevelPtr[l];
+            const int endIdx = f.bwdLevelPtr[l + 1];
+#pragma omp for schedule(static)
+            for (int idx = startIdx; idx < endIdx; ++idx) {
+                const int i = f.bwdOrder[idx];
+                double sum = zp[i];
+                const int dIdx = dp[i];
+                if (dIdx >= 0) {
+                    const int rowEnd = rp[i + 1];
+                    for (int p = dIdx + 1; p < rowEnd; ++p) {
+                        sum -= lu[p] * zp[ci[p]];
+                    }
+                    const double uii = lu[dIdx];
+                    zp[i] = (std::abs(uii) > 1e-30) ? (sum / uii) : sum;
+                }
+            }
         }
     }
 }
 
+
 void spmvRealOmp(const CsrMatrix& A, const std::vector<double>& x, std::vector<double>& y) {
-    int n = A.numRows;
+    const int n = A.numRows;
     y.resize(n);
-#pragma omp parallel for schedule(static)
+
+    const int* __restrict__ rp = A.rowPointers.data();
+    const int* __restrict__ ci = A.colIndices.data();
+    const double* __restrict__ val = A.values.data();
+    const double* __restrict__ xp = x.data();
+    double* __restrict__ yp = y.data();
+
+#pragma omp parallel for schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
         double sum = 0.0;
-        for (int p = A.rowPointers[i]; p < A.rowPointers[i + 1]; ++p) {
-            sum += A.values[p] * x[A.colIndices[p]];
+        const int start = rp[i];
+        const int end = rp[i + 1];
+        for (int p = start; p < end; ++p) {
+            sum += val[p] * xp[ci[p]];
         }
-        y[i] = sum;
+        yp[i] = sum;
     }
 }
 
 double dotRealOmp(const std::vector<double>& a, const std::vector<double>& b) {
-    int n = static_cast<int>(a.size());
+    const int n = static_cast<int>(a.size());
+    const double* __restrict__ ap = a.data();
+    const double* __restrict__ bp = b.data();
     double sum = 0.0;
-#pragma omp parallel for reduction(+ : sum) schedule(static)
+
+#pragma omp parallel for simd reduction(+ : sum) schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
-        sum += a[i] * b[i];
+        sum += ap[i] * bp[i];
     }
     return sum;
 }
+
 
 // ============================================================================
 // COMPLEX ILU(0) FACTORIZATION & TRIANGULAR SOLVE (3D VECTOR MAXWELL FEM)
@@ -272,27 +365,37 @@ void applyIlu0Complex(const Ilu0ComplexFactor& f,
                       const std::vector<std::complex<double>>& r,
                       std::vector<std::complex<double>>& z)
 {
-    int n = f.n;
+    const int n = f.n;
     z.resize(n);
 
+    const int* __restrict__ rp = f.rowPointers.data();
+    const int* __restrict__ ci = f.colIndices.data();
+    const int* __restrict__ dp = f.diagPtr.data();
+    const std::complex<double>* __restrict__ lu = f.luVals.data();
+    const std::complex<double>* __restrict__ rpVec = r.data();
+    std::complex<double>* __restrict__ zp = z.data();
+
+    // Forward substitution: L * y = r (unit diagonal)
     for (int i = 0; i < n; ++i) {
-        std::complex<double> sum = r[i];
-        int end = (f.diagPtr[i] >= 0) ? f.diagPtr[i] : f.rowPointers[i + 1];
-        for (int p = f.rowPointers[i]; p < end; ++p) {
-            sum -= f.luVals[p] * z[f.colIndices[p]];
+        std::complex<double> sum = rpVec[i];
+        const int end = (dp[i] >= 0) ? dp[i] : rp[i + 1];
+        for (int p = rp[i]; p < end; ++p) {
+            sum -= lu[p] * zp[ci[p]];
         }
-        z[i] = sum;
+        zp[i] = sum;
     }
 
+    // Backward substitution: U * z = y
     for (int i = n - 1; i >= 0; --i) {
-        std::complex<double> sum = z[i];
-        int dIdx = f.diagPtr[i];
+        std::complex<double> sum = zp[i];
+        const int dIdx = dp[i];
         if (dIdx >= 0) {
-            for (int p = dIdx + 1; p < f.rowPointers[i + 1]; ++p) {
-                sum -= f.luVals[p] * z[f.colIndices[p]];
+            const int rowEnd = rp[i + 1];
+            for (int p = dIdx + 1; p < rowEnd; ++p) {
+                sum -= lu[p] * zp[ci[p]];
             }
-            std::complex<double> uii = f.luVals[dIdx];
-            z[i] = (std::abs(uii) > 1e-30) ? (sum / uii) : sum;
+            const std::complex<double> uii = lu[dIdx];
+            zp[i] = (std::abs(uii) > 1e-30) ? (sum / uii) : sum;
         }
     }
 }
@@ -301,15 +404,24 @@ void spmvComplexOmp(const CsrMatrixComplex& A,
                       const std::vector<std::complex<double>>& x,
                       std::vector<std::complex<double>>& y)
 {
-    int n = A.numRows;
+    const int n = A.numRows;
     y.resize(n);
-#pragma omp parallel for schedule(static)
+
+    const int* __restrict__ rp = A.rowPointers.data();
+    const int* __restrict__ ci = A.colIndices.data();
+    const std::complex<double>* __restrict__ val = A.values.data();
+    const std::complex<double>* __restrict__ xp = x.data();
+    std::complex<double>* __restrict__ yp = y.data();
+
+#pragma omp parallel for schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
         std::complex<double> sum(0.0, 0.0);
-        for (int p = A.rowPointers[i]; p < A.rowPointers[i + 1]; ++p) {
-            sum += A.values[p] * x[A.colIndices[p]];
+        const int start = rp[i];
+        const int end = rp[i + 1];
+        for (int p = start; p < end; ++p) {
+            sum += val[p] * xp[ci[p]];
         }
-        y[i] = sum;
+        yp[i] = sum;
     }
 }
 
@@ -317,11 +429,14 @@ void spmvComplexOmp(const CsrMatrixComplex& A,
 std::complex<double> dotHermitianOmp(const std::vector<std::complex<double>>& a,
                                      const std::vector<std::complex<double>>& b)
 {
-    int n = static_cast<int>(a.size());
+    const int n = static_cast<int>(a.size());
+    const std::complex<double>* __restrict__ ap = a.data();
+    const std::complex<double>* __restrict__ bp = b.data();
     double sumRe = 0.0, sumIm = 0.0;
-#pragma omp parallel for reduction(+ : sumRe, sumIm) schedule(static)
+
+#pragma omp parallel for simd reduction(+ : sumRe, sumIm) schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
-        std::complex<double> prod = std::conj(a[i]) * b[i];
+        const std::complex<double> prod = std::conj(ap[i]) * bp[i];
         sumRe += prod.real();
         sumIm += prod.imag();
     }
@@ -341,14 +456,14 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0(
     double relTol)
 {
     IterativeSolveStats stats;
-    int n = A.numRows;
+    const int n = A.numRows;
     if (n <= 0 || static_cast<int>(b.size()) != n) return stats;
 
     if (static_cast<int>(x.size()) != n) {
         x.assign(n, 0.0);
     }
 
-    double bNorm = std::sqrt(dotRealOmp(b, b));
+    const double bNorm = std::sqrt(dotRealOmp(b, b));
     if (bNorm < 1e-30) {
         std::fill(x.begin(), x.end(), 0.0);
         stats.converged = true;
@@ -360,10 +475,21 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0(
     std::vector<double> r(n), rHat(n), p(n, 0.0), v(n, 0.0), s(n), t(n), y(n), z(n);
     spmvRealOmp(A, x, v);
 
-#pragma omp parallel for schedule(static)
+    double* __restrict__ xp = x.data();
+    const double* __restrict__ bp = b.data();
+    double* __restrict__ rp = r.data();
+    double* __restrict__ rHatP = rHat.data();
+    double* __restrict__ pp = p.data();
+    const double* __restrict__ vp = v.data();
+    double* __restrict__ sp = s.data();
+    const double* __restrict__ tp = t.data();
+    const double* __restrict__ yp = y.data();
+    const double* __restrict__ zp = z.data();
+
+#pragma omp parallel for simd schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
-        r[i] = b[i] - v[i];
-        rHat[i] = r[i];
+        rp[i] = bp[i] - vp[i];
+        rHatP[i] = rp[i];
     }
 
     double rNorm = std::sqrt(dotRealOmp(r, r));
@@ -376,31 +502,32 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0(
     double rhoPrev = 1.0, alpha = 1.0, omega = 1.0;
 
     for (int iter = 1; iter <= maxIters; ++iter) {
-        double rho = dotRealOmp(rHat, r);
+        const double rho = dotRealOmp(rHat, r);
         if (std::abs(rho) < 1e-30) break;
-        double beta = (rho / rhoPrev) * (alpha / omega);
-#pragma omp parallel for schedule(static)
+        const double beta = (rho / rhoPrev) * (alpha / omega);
+
+#pragma omp parallel for simd schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            p[i] = r[i] + beta * (p[i] - omega * v[i]);
+            pp[i] = rp[i] + beta * (pp[i] - omega * vp[i]);
         }
 
         applyIlu0Real(precond, p, y);
         spmvRealOmp(A, y, v);
 
-        double rHatDotV = dotRealOmp(rHat, v);
+        const double rHatDotV = dotRealOmp(rHat, v);
         if (std::abs(rHatDotV) < 1e-30) break;
         alpha = rho / rHatDotV;
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for simd schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            s[i] = r[i] - alpha * v[i];
+            sp[i] = rp[i] - alpha * vp[i];
         }
 
-        double sNorm = std::sqrt(dotRealOmp(s, s));
+        const double sNorm = std::sqrt(dotRealOmp(s, s));
         if ((sNorm / bNorm) <= relTol) {
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for simd schedule(static) if(n >= 4096)
             for (int i = 0; i < n; ++i) {
-                x[i] += alpha * y[i];
+                xp[i] += alpha * yp[i];
             }
             stats.converged = true;
             stats.iterations = iter;
@@ -411,17 +538,17 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0(
         applyIlu0Real(precond, s, z);
         spmvRealOmp(A, z, t);
 
-        double tDotT = dotRealOmp(t, t);
+        const double tDotT = dotRealOmp(t, t);
         if (tDotT < 1e-30) break;
         omega = dotRealOmp(t, s) / tDotT;
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for simd schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            x[i] += alpha * y[i] + omega * z[i];
-            r[i]  = s[i] - omega * t[i];
+            xp[i] += alpha * yp[i] + omega * zp[i];
+            rp[i]  = sp[i] - omega * tp[i];
         }
 
-        rNorm = std::sqrt(dotRealOmp(r, r)); // (or dotHermitianOmp(r, r).real() for Complex)
+        rNorm = std::sqrt(dotRealOmp(r, r));
         if (std::isnan(rNorm) || std::isinf(rNorm)) break;
 
         stats.iterations = iter;
@@ -449,14 +576,14 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0Complex(
     double relTol)
 {
     IterativeSolveStats stats;
-    int n = A.numRows;
+    const int n = A.numRows;
     if (n <= 0 || static_cast<int>(b.size()) != n) return stats;
 
     if (static_cast<int>(x.size()) != n) {
         x.assign(n, std::complex<double>(0.0, 0.0));
     }
 
-    double bNorm = std::sqrt(std::max(0.0, dotHermitianOmp(b, b).real()));
+    const double bNorm = std::sqrt(std::max(0.0, dotHermitianOmp(b, b).real()));
     if (!std::isfinite(bNorm)) return stats;
     if (bNorm < 1e-30) {
         std::fill(x.begin(), x.end(), std::complex<double>(0.0, 0.0));
@@ -469,10 +596,21 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0Complex(
     std::vector<std::complex<double>> r(n), rHat(n), p(n, {0.0, 0.0}), v(n, {0.0, 0.0}), s(n), t(n), y(n), z(n);
     spmvComplexOmp(A, x, v);
 
-#pragma omp parallel for schedule(static)
+    std::complex<double>* __restrict__ xp = x.data();
+    const std::complex<double>* __restrict__ bp = b.data();
+    std::complex<double>* __restrict__ rp = r.data();
+    std::complex<double>* __restrict__ rHatP = rHat.data();
+    std::complex<double>* __restrict__ pp = p.data();
+    const std::complex<double>* __restrict__ vp = v.data();
+    std::complex<double>* __restrict__ sp = s.data();
+    const std::complex<double>* __restrict__ tp = t.data();
+    const std::complex<double>* __restrict__ yp = y.data();
+    const std::complex<double>* __restrict__ zp = z.data();
+
+#pragma omp parallel for schedule(static) if(n >= 4096)
     for (int i = 0; i < n; ++i) {
-        r[i] = b[i] - v[i];
-        rHat[i] = r[i];
+        rp[i] = bp[i] - vp[i];
+        rHatP[i] = rp[i];
     }
 
     double rNorm = std::sqrt(std::max(0.0, dotHermitianOmp(r, r).real()));
@@ -486,33 +624,33 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0Complex(
     std::complex<double> rhoPrev(1.0, 0.0), alpha(1.0, 0.0), omega(1.0, 0.0);
 
     for (int iter = 1; iter <= maxIters; ++iter) {
-        std::complex<double> rho = dotHermitianOmp(rHat, r);
+        const std::complex<double> rho = dotHermitianOmp(rHat, r);
         if (!std::isfinite(rho.real()) || !std::isfinite(rho.imag()) || std::abs(rho) < 1e-30) break;
 
-        std::complex<double> beta = (rho / rhoPrev) * (alpha / omega);
-#pragma omp parallel for schedule(static)
+        const std::complex<double> beta = (rho / rhoPrev) * (alpha / omega);
+#pragma omp parallel for schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            p[i] = r[i] + beta * (p[i] - omega * v[i]);
+            pp[i] = rp[i] + beta * (pp[i] - omega * vp[i]);
         }
 
         applyIlu0Complex(precond, p, y);
         spmvComplexOmp(A, y, v);
 
-        std::complex<double> rHatDotV = dotHermitianOmp(rHat, v);
+        const std::complex<double> rHatDotV = dotHermitianOmp(rHat, v);
         if (!std::isfinite(rHatDotV.real()) || !std::isfinite(rHatDotV.imag()) || std::abs(rHatDotV) < 1e-30) break;
         alpha = rho / rHatDotV;
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            s[i] = r[i] - alpha * v[i];
+            sp[i] = rp[i] - alpha * vp[i];
         }
 
-        double sNorm = std::sqrt(std::max(0.0, dotHermitianOmp(s, s).real()));
+        const double sNorm = std::sqrt(std::max(0.0, dotHermitianOmp(s, s).real()));
         if (!std::isfinite(sNorm)) break;
         if ((sNorm / bNorm) <= relTol) {
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(n >= 4096)
             for (int i = 0; i < n; ++i) {
-                x[i] += alpha * y[i];
+                xp[i] += alpha * yp[i];
             }
             stats.converged = true;
             stats.iterations = iter;
@@ -523,14 +661,14 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0Complex(
         applyIlu0Complex(precond, s, z);
         spmvComplexOmp(A, z, t);
 
-        double tDotT = dotHermitianOmp(t, t).real();
+        const double tDotT = dotHermitianOmp(t, t).real();
         if (!std::isfinite(tDotT) || tDotT < 1e-30) break;
         omega = dotHermitianOmp(t, s) / tDotT;
 
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if(n >= 4096)
         for (int i = 0; i < n; ++i) {
-            x[i] += alpha * y[i] + omega * z[i];
-            r[i]  = s[i] - omega * t[i];
+            xp[i] += alpha * yp[i] + omega * zp[i];
+            rp[i]  = sp[i] - omega * tp[i];
         }
 
         rNorm = std::sqrt(std::max(0.0, dotHermitianOmp(r, r).real()));
@@ -548,6 +686,4 @@ IterativeSolveStats IterativeLinearSolvers::solveBiCgStabIlu0Complex(
     }
 
     return stats;
-    
 }
-

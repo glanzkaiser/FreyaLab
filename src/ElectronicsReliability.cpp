@@ -16,8 +16,8 @@ ReliabilityConfig ElectronicsReliabilityPredictor::createPresetConfig(OperatingE
             cfg.targetServiceYears  = 5.0;
             cfg.ambientMinTempC     = 20.0;
             cfg.thermalCyclesPerDay = 1.5;
-            cfg.randomVibGrms       = 1.2;
-            cfg.dropShockG          = 800.0;
+            cfg.randomVibGrms       = 0.5;
+            cfg.dropShockG          = 250.0;
             cfg.relativeHumidityPct = 50.0;
             break;
         case OperatingEnvironmentProfile::AUTOMOTIVE_UNDERHOOD:
@@ -41,8 +41,8 @@ ReliabilityConfig ElectronicsReliabilityPredictor::createPresetConfig(OperatingE
             cfg.targetServiceYears  = 10.0;
             cfg.ambientMinTempC     = 22.0;
             cfg.thermalCyclesPerDay = 0.5;
-            cfg.randomVibGrms       = 2.2;
-            cfg.dropShockG          = 150.0;
+            cfg.randomVibGrms       = 0.25;
+            cfg.dropShockG          = 100.0;
             cfg.relativeHumidityPct = 55.0;
             break;
     }
@@ -124,17 +124,19 @@ ReliabilityReport ElectronicsReliabilityPredictor::evaluate(
     rep.minCafMigrationYears   = capYears;
 
     const double kBoltzmannEv = 8.617333e-5;
-    const double tRefK = 27.0 + 273.15;
+    const double tRefK = 55.0 + 273.15;
     const double cyclesPerYear = std::max(1.0, config.thermalCyclesPerDay * 365.25);
 
-    // PCB fundamental natural frequency & Steinberg critical displacement
+    // PCB fundamental natural frequency & Steinberg dynamic RMS deflection
     double boardLenMm = std::sqrt(std::max(100.0, pcbAreaMm2));
     double fBoardHz = std::max(45.0, mechResult.firstVibrationModeHz > 1.0
         ? mechResult.firstVibrationModeHz
         : (185.0 * (config.pcbThicknessMm / 1.6) * (40.0 / boardLenMm)));
-    double zPcbRmsMm = (9.81 * config.randomVibGrms) /
-                       std::max(1.0, std::pow(2.0 * 3.14159265 * fBoardHz, 2)) * 1e3 +
-                       mechResult.maxDisplacementMm * 0.35;
+    double zDynRmsMm = (9.81 * config.randomVibGrms) /
+                       std::max(1.0, std::pow(2.0 * 3.14159265 * fBoardHz, 2)) * 1e3;
+    // Static thermal warpage contributes a bounded pre-strain offset rather than full AC vibration amplitude
+    double staticWarpageOffsetMm = std::min(0.0015, mechResult.maxDisplacementMm * 0.02);
+    double zPcbRmsMm = zDynRmsMm + staticWarpageOffsetMm;
 
     for (const auto& comp : electricalStresses) {
         ComponentReliabilityResult cr;
@@ -143,15 +145,20 @@ ReliabilityReport ElectronicsReliabilityPredictor::evaluate(
         cr.junctionTempC = std::max(comp.junctionTempC, maxDieTempC * 0.85);
 
         // ---------------------------------------------------------------------
-        // 1. SOLDER JOINT THERMAL FATIGUE (Engelmaier / Coffin-Manson SAC305)
+        // 1. SOLDER JOINT THERMAL FATIGUE (IPC-SM-785 / Engelmaier SAC305)
+        //    N_f = 0.5 * ( (F * L_DNP * dAlpha * dT) / (h * 2 * eps_f') )^(1 / c)
         // ---------------------------------------------------------------------
         double deltaT = std::max(5.0, cr.junctionTempC - config.ambientMinTempC);
         double dnpMm = 0.5 * std::sqrt(2.0) * std::max(1.5, comp.packageLengthMm);
-        double deltaAlpha = std::abs(config.pcbCtePpmK - config.componentCtePpmK) * 1e-6;
-        double shearStrain = (dnpMm * deltaAlpha * deltaT) / std::max(0.08, comp.solderBallHeightMm);
+        // Use organic BGA substrate effective CTE (~12.5 ppm/K) when componentCtePpmK is unset/bare-Si
+        double effPkgCte = (comp.typeStr == "BGA" && config.componentCtePpmK < 8.0) ? 12.5 : config.componentCtePpmK;
+        double deltaAlpha = std::abs(config.pcbCtePpmK - effPkgCte) * 1e-6;
+        const double nonIdealityF = 0.70;  // IPC-SM-785 BGA joint geometry factor (0.5 - 1.0)
+        const double twoEpsFPrime = 0.96;  // SAC305 cyclic fatigue ductility coefficient (2 * eps_f')
+        double shearStrain = (nonIdealityF * dnpMm * deltaAlpha * deltaT) / std::max(0.08, comp.solderBallHeightMm);
         double fatigueExponent = -0.442 - 6e-4 * (0.5 * (cr.junctionTempC + config.ambientMinTempC)) +
                                  1.74e-2 * std::log(1.0 + 360.0 / std::max(5.0, 1440.0 / config.thermalCyclesPerDay));
-        double nfSolder = 0.5 * std::pow(std::max(1e-5, shearStrain) / 0.325, 1.0 / fatigueExponent);
+        double nfSolder = 0.5 * std::pow(std::max(1e-5, shearStrain) / twoEpsFPrime, 1.0 / fatigueExponent);
         cr.solderCyclesToFailure = std::clamp(nfSolder, 50.0, 5e6);
         cr.solderLifeYears = std::min(capYears, cr.solderCyclesToFailure / cyclesPerYear);
 
@@ -159,7 +166,11 @@ ReliabilityReport ElectronicsReliabilityPredictor::evaluate(
         // 2. VIBRATION & DROP SHOCK DAMAGE (Steinberg PCB Deflection + Basquin)
         // ---------------------------------------------------------------------
         double cPkgFactor = comp.isHeavyOrBga ? 1.0 : 1.35;
-        double zCritMm = (0.00022 * boardLenMm) / (cPkgFactor * config.pcbThicknessMm * std::sqrt(std::max(1.0, comp.packageLengthMm)));
+        // Steinberg empirical formula uses inches (B, h, L in inches -> Z_crit in inches); multiply by 25.4 for mm
+        double bInch = boardLenMm / 25.4;
+        double hInch = config.pcbThicknessMm / 25.4;
+        double lInch = std::max(0.04, comp.packageLengthMm / 25.4);
+        double zCritMm = 25.4 * (0.00022 * bInch) / (cPkgFactor * hInch * std::sqrt(lInch));
         double vibStressRatio = std::max(0.05, zPcbRmsMm / std::max(0.01, zCritMm));
         double nfVibCycles = 2.0e7 * std::pow(1.0 / vibStressRatio, 3.8);
         double vibYears = nfVibCycles / (std::max(10.0, fBoardHz) * 3600.0 * 1200.0); // ~1,200 operating vib hrs/yr
@@ -169,10 +180,15 @@ ReliabilityReport ElectronicsReliabilityPredictor::evaluate(
         cr.dropShockSurvivalProb = std::exp(-std::pow(std::max(0.0, shockRatio), 2.4));
 
         // ---------------------------------------------------------------------
-        // 3. PLATED THROUGH-HOLE (PTH) & COPPER TRACE CRACKING (IPC-TR-579)
+        // 3. PLATED THROUGH-HOLE (PTH) & TSV CRACKING (IPC-TR-579 Differential CTE)
         // ---------------------------------------------------------------------
-        double zCteMismatch = 55.0e-6; // FR4 Z-axis CTE (~55 ppm/K) vs Copper (~16.5 ppm/K)
-        double pthStrain = (zCteMismatch * deltaT) + (mechResult.maxVonMisesMpa / 117000.0);
+        // True differential Z-axis CTE: |alpha_substrate_Z - alpha_Cu|
+        // FR4 Z-axis (~55 ppm/K) vs Cu (~16.5 ppm/K) = 38.5 ppm/K; Silicon TSV (~2.6 ppm/K) vs Cu = 13.9 ppm/K
+        double zCteMismatch = (comp.typeStr == "VIA_ARRAY")
+            ? std::abs(2.6 - 16.5) * 1e-6
+            : std::abs(55.0 - 16.5) * 1e-6;
+        double elasticFlexStrain = std::min(0.002, mechResult.maxVonMisesMpa / 117000.0);
+        double pthStrain = (zCteMismatch * deltaT) + elasticFlexStrain;
         double nfPth = 1.2e5 * std::pow(0.004 / std::max(1e-5, pthStrain), 2.2);
         cr.pthViaCyclesToFailure = std::clamp(nfPth, 100.0, 5e6);
         cr.pthLifeYears = std::min(capYears, cr.pthViaCyclesToFailure / cyclesPerYear);
@@ -188,7 +204,7 @@ ReliabilityReport ElectronicsReliabilityPredictor::evaluate(
         double eaEv = 0.72; // Activation energy for HCI / TDDB / Electromigration (eV)
         double accelThermal = std::exp((eaEv / kBoltzmannEv) * ((1.0 / tRefK) - (1.0 / tJuncK)));
         double accelElec    = std::pow(std::max(0.25, cr.electricalDeratingRatio / 0.65), 2.8);
-        double baseMttfYrs  = 45.0;
+        double baseMttfYrs  = 65.0;
         cr.wearoutMttfYears = std::min(capYears, baseMttfYrs / std::max(0.1, accelThermal * accelElec));
 
         // ---------------------------------------------------------------------

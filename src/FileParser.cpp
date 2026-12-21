@@ -4,6 +4,7 @@
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/BSIM.h"
 #include "freyalab/TransmissionLine.h"
+#include "freyalab/EmergingDevices.h"
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -16,6 +17,17 @@
 #include <filesystem>
 #include <iomanip>
 namespace {
+bool isEmergingTwoTerminalKeyword(const std::string& upperTok) {
+    return upperTok == "MRAM" || upperTok == "STTMRAM" ||
+           upperTok == "RERAM" || upperTok == "RRAM" ||
+           upperTok == "MEMRISTOR" || upperTok == "HPMEMRISTOR";
+}
+bool isEmergingFourTerminalKeyword(const std::string& upperTok) {
+    return upperTok == "MOS2"    || upperTok == "PMOS2"    || upperTok == "NMOS2"    ||
+           upperTok == "CNTFET"  || upperTok == "PCNTFET"  || upperTok == "NCNTFET"  ||
+           upperTok == "NCFET"   || upperTok == "PNCFET"   || upperTok == "NNCFET"   ||
+           upperTok == "FEFET"   || upperTok == "PFEFET"   || upperTok == "NFEFET";
+}
 
 class SpiceExprParser {
 public:
@@ -184,19 +196,35 @@ std::string extractBracedExpr(const std::vector<std::string>& tokens, size_t& id
 }
 
 size_t findSubcktNameIdx(const std::vector<std::string>& toks) {
-        size_t idx = toks.size() - 1;
-        while (idx > 1) {
-            std::string up = toks[idx];
-            std::transform(up.begin(), up.end(), up.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-            if (up.find('=') != std::string::npos || up == "PARAMS:" || up == "PARAMS") {
-                --idx;
-            } else {
-                break;
+    size_t idx = toks.size() - 1;
+    while (idx > 1) {
+        std::string up = toks[idx];
+        std::transform(up.begin(), up.end(), up.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (up.find('=') != std::string::npos || up == "PARAMS:" || up == "PARAMS") {
+            --idx;
+        } else {
+            break;
+        }
+    }
+    return idx;
+}
+
+int extractTierOverride(const std::vector<std::string>& toks, int fallbackTier) {
+    for (size_t i = 1; i < toks.size(); ++i) {
+        std::string up = toks[i];
+        std::transform(up.begin(), up.end(), up.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (up.rfind("TIER=", 0) == 0 && up.size() > 5) {
+            try {
+                return std::max(0, std::stoi(up.substr(5)));
+            } catch (...) {
+                return fallbackTier;
             }
         }
-        return idx;
     }
+    return fallbackTier;
+}
 
 bool isPChannelKeyword(const std::string& upperTok) {
     return upperTok == "PMOS"       || upperTok == "PFET"       ||
@@ -672,7 +700,8 @@ void FileParser::flattenSubcircuitInstance(
     const std::string& subcircuitTypeName,
     const std::vector<std::string>& actualNodes,
     const std::string& hierarchicalPrefix,
-    std::vector<std::vector<std::string>>& globalFlattenedTokens
+    std::vector<std::vector<std::string>>& globalFlattenedTokens,
+    int currentTier
 ) {
     auto toUpper = [](std::string s) {
         std::transform(s.begin(), s.end(), s.begin(),
@@ -725,14 +754,14 @@ void FileParser::flattenSubcircuitInstance(
             size_t subNameIdx = findSubcktNameIdx(lineTokens);
             std::string nestedInstance = lineTokens.front();
             std::string nestedType     = lineTokens[subNameIdx];
+            int nestedTier             = extractTierOverride(lineTokens, currentTier);
 
             std::vector<std::string> nestedActualNodes;
             nestedActualNodes.reserve(subNameIdx - 1);
             for (size_t i = 1; i < subNameIdx; ++i) {
                 nestedActualNodes.push_back(resolveNode(lineTokens[i]));
             }
-
-            flattenSubcircuitInstance(nestedInstance, nestedType, nestedActualNodes, newPrefix, globalFlattenedTokens);
+            flattenSubcircuitInstance(nestedInstance, nestedType, nestedActualNodes, newPrefix, globalFlattenedTokens, nestedTier);
         } else {
             std::vector<std::string> expandedLine = lineTokens;
             expandedLine.front() = newPrefix + ":" + lineTokens.front();
@@ -825,7 +854,7 @@ void FileParser::flattenSubcircuitInstance(
                     tok = std::move(rewritten);
                 }
             }
-
+            instanceTierMap[expandedLine.front()] = currentTier;
             globalFlattenedTokens.push_back(std::move(expandedLine));
         }
     }
@@ -896,6 +925,8 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
         }
     }
 
+    instanceTierMap.clear();
+
     // -----------------------------------------------------------------
     // PASS 2: COMPUTE HIERARCHICAL FLATTENING
     // -----------------------------------------------------------------
@@ -904,7 +935,7 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
     for (const auto& tokens : primaryTokens) {
         if (tokens.empty()) continue;
         char firstChar = static_cast<char>(std::tolower(static_cast<unsigned char>(tokens.front().front())));
-	if (firstChar == 'x') {
+        if (firstChar == 'x') {
             if (tokens.size() < 3) {
                 throw std::runtime_error("Malformed subcircuit call instance (X-card) configuration.");
             }
@@ -912,6 +943,7 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
             size_t subNameIdx = findSubcktNameIdx(tokens);
             std::string instanceName       = tokens.front();
             std::string subcircuitTypeName = tokens[subNameIdx];
+            int rootTier                   = extractTierOverride(tokens, 0);
 
             std::vector<std::string> actualNodes;
             actualNodes.reserve(subNameIdx - 1);
@@ -919,8 +951,12 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 actualNodes.push_back(tokens[i]);
             }
 
-            flattenSubcircuitInstance(instanceName, subcircuitTypeName, actualNodes, "", fullyFlattenedTokens);
+            flattenSubcircuitInstance(instanceName, subcircuitTypeName, actualNodes, "", fullyFlattenedTokens, rootTier);
         } else {
+            int topTier = extractTierOverride(tokens, 0);
+            if (topTier > 0) {
+                instanceTierMap[tokens.front()] = topTier;
+            }
             fullyFlattenedTokens.push_back(tokens);
         }
     }
@@ -958,6 +994,33 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
 		    size_t tempIdx = 1;
                     double tempC = evaluateExpression(extractBracedExpr(tokens, tempIdx));
                     netlist.setTemperatureCelsius(tempC);
+		} else if (directive == ".TSV" && tokens.size() >= 3) {
+                    // Dot-prefixed vertical TSV interconnect: .TSV TierA_Net TierB_Net [R=...] [L=...] [C=...]
+                    std::vector<NetNode> endNodes = parseNodes(tokens, 2, netlist);
+                    double rTsv = 0.035, lTsv = 12e-12, cOx = 45e-15;
+                    for (size_t k = 3; k < tokens.size(); ++k) {
+                        size_t eq = tokens[k].find('=');
+                        if (eq == std::string::npos) continue;
+                        std::string key = tokens[k].substr(0, eq);
+                        std::transform(key.begin(), key.end(), key.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        double val = evaluateExpression(tokens[k].substr(eq + 1));
+                        if      (key == "R" || key == "RTSV") rTsv = std::max(1e-6, val);
+                        else if (key == "L" || key == "LTSV") lTsv = std::max(0.0,  val);
+                        else if (key == "C" || key == "COX")  cOx  = std::max(0.0,  val);
+                    }
+                    std::string tsvUid = "TSV_" + std::to_string(endNodes[0].id) + "_" + std::to_string(endNodes[1].id);
+                    NetNode midNode = getOrAssignNode(tsvUid + "_MID", netlist);
+                    netlist.addComponent(std::make_shared<Resistor>(tsvUid + "_R", std::vector<NetNode>{endNodes[0], midNode}, rTsv));
+                    if (lTsv > 0.0) {
+                        netlist.addComponent(std::make_shared<Inductor>(tsvUid + "_L", std::vector<NetNode>{midNode, endNodes[1]}, lTsv));
+                    } else {
+                        netlist.addComponent(std::make_shared<Resistor>(tsvUid + "_LSHORT", std::vector<NetNode>{midNode, endNodes[1]}, 1e-6));
+                    }
+                    if (cOx > 0.0) {
+                        netlist.addComponent(std::make_shared<Capacitor>(tsvUid + "_C1", std::vector<NetNode>{endNodes[0], NetNode{0}}, 0.5 * cOx));
+                        netlist.addComponent(std::make_shared<Capacitor>(tsvUid + "_C2", std::vector<NetNode>{endNodes[1], NetNode{0}}, 0.5 * cOx));
+                    }
 		} else if (directive == ".PSS" && tokens.size() >= 2) {
                     // Syntax: .PSS <f0_Hz> [tstab]
                     AnalysisDirective cmd;
@@ -1309,7 +1372,148 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
 
                     netlist.addMeasureDirective(m);
                 }
+            }
+            // =================================================================
+            // EMERGING 2-TERMINAL eNVM CELLS (MRAM / RERAM):
+            //   R_M1 N1 N2 MRAM [RP=2.5k TMR=1.8 IC0=45u MAG=-1]
+            //   R_R1 N1 N2 RERAM [GMIN=0.2n GMAX=1.8n VSET=0.9 VRESET=-0.85 GAP=1.5n]
+            // =================================================================
+            std::string tok3Upper = (tokens.size() >= 4) ? tokens[3] : "";
+            std::transform(tok3Upper.begin(), tok3Upper.end(), tok3Upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            std::string tok4Upper = (tokens.size() >= 5) ? tokens[4] : "";
+            std::transform(tok4Upper.begin(), tok4Upper.end(), tok4Upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
+            // Resolve .MODEL type if a model card was referenced
+            std::string resolvedModType3 = tok3Upper;
+            if (modelRegistry.count(tok3Upper)) resolvedModType3 = modelRegistry[tok3Upper].modelType;
+            std::string resolvedModType4 = tok4Upper;
+            if (modelRegistry.count(tok4Upper)) resolvedModType4 = modelRegistry[tok4Upper].modelType;
+
+            if ((compTypeIndicator == 'r' || compTypeIndicator == 'n' || compTypeIndicator == 'y') &&
+                tokens.size() >= 4 && isEmergingTwoTerminalKeyword(resolvedModType3))
+            {
+                std::vector<NetNode> endNodes = parseNodes(tokens, 2, netlist);
+                std::map<std::string, double> kvMap;
+                if (modelRegistry.count(tok3Upper)) kvMap = modelRegistry[tok3Upper].parameters;
+
+                for (size_t k = 4; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = tok.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    kvMap[key] = evaluateExpression(tok.substr(eq + 1));
+                }
+                if (resolvedModType3 == "MRAM" || resolvedModType3 == "STTMRAM") {
+                    MramParams mp;
+                    if (kvMap.count("RP"))   mp.rParallel  = std::max(10.0, kvMap["RP"]);
+                    if (kvMap.count("TMR"))  mp.tmrRatio   = std::max(0.0, kvMap["TMR"]);
+                    if (kvMap.count("VH"))   mp.vHalfTmr   = std::max(0.05, kvMap["VH"]);
+                    if (kvMap.count("IC0"))  mp.ic0        = std::max(1e-9, kvMap["IC0"]);
+                    if (kvMap.count("TAU"))  mp.tauSwitch  = std::max(1e-12, kvMap["TAU"]);
+                    if (kvMap.count("MAG"))  mp.initialMag = std::max(-1.0, std::min(1.0, kvMap["MAG"]));
+                    netlist.addComponent(std::make_shared<MramCell>(compName, endNodes, mp));
+                } else if (resolvedModType3 == "MEMRISTOR" || resolvedModType3 == "HPMEMRISTOR") {
+                    MemristorParams mp;
+                    if (kvMap.count("RON"))   mp.rOn          = std::max(1.0, kvMap["RON"]);
+                    if (kvMap.count("ROFF"))  mp.rOff         = std::max(mp.rOn, kvMap["ROFF"]);
+                    if (kvMap.count("DFILM")) mp.dFilm        = std::max(1e-9, kvMap["DFILM"]);
+                    if (kvMap.count("MUV"))   mp.muV          = std::max(1e-18, kvMap["MUV"]);
+                    if (kvMap.count("P"))     mp.windowOrderP = std::max(1, static_cast<int>(std::round(kvMap["P"])));
+                    if (kvMap.count("X0"))    mp.initialX     = std::max(0.0, std::min(1.0, kvMap["X0"]));
+                    netlist.addComponent(std::make_shared<MemristorCell>(compName, endNodes, mp));
+                } else {
+                    ReRamParams rp;
+
+                    if (kvMap.count("GMIN"))   rp.gMin       = std::max(0.05e-9, kvMap["GMIN"]);
+                    if (kvMap.count("GMAX"))   rp.gMax       = std::max(rp.gMin, kvMap["GMAX"]);
+                    if (kvMap.count("G0"))     rp.g0         = std::max(1e-11, kvMap["G0"]);
+                    if (kvMap.count("I0"))     rp.i0         = std::max(1e-9, kvMap["I0"]);
+                    if (kvMap.count("V0"))     rp.v0         = std::max(0.02, kvMap["V0"]);
+                    if (kvMap.count("VSET"))   rp.vSet       = kvMap["VSET"];
+                    if (kvMap.count("VRESET")) rp.vReset     = kvMap["VRESET"];
+                    if (kvMap.count("VEL0"))   rp.vel0       = std::max(1e-3, kvMap["VEL0"]);
+                    if (kvMap.count("GAP"))    rp.initialGap = std::max(rp.gMin, std::min(rp.gMax, kvMap["GAP"]));
+                    netlist.addComponent(std::make_shared<ReRamCell>(compName, endNodes, rp));
+                }
+            }
+            // =================================================================
+            // EMERGING 4-TERMINAL FETs & FeFETs:
+            //   Mname D G S [B] <MOS2|CNTFET|NCFET|FEFET> [W=... L=... ...]
+            // =================================================================
+            else if (compTypeIndicator == 'm' && tokens.size() >= 4 &&
+                     (isEmergingFourTerminalKeyword(resolvedModType4) ||
+                      isEmergingFourTerminalKeyword(resolvedModType3)))
+            {
+                bool hasBodyPin = isEmergingFourTerminalKeyword(resolvedModType4);
+                size_t modelTokIdx = hasBodyPin ? 4 : 3;
+                std::string rawMod = hasBodyPin ? tok4Upper : tok3Upper;
+                std::string effType = hasBodyPin ? resolvedModType4 : resolvedModType3;
+
+                std::vector<NetNode> fetNodes = parseNodes(tokens, hasBodyPin ? 4 : 3, netlist);
+                if (fetNodes.size() == 3) fetNodes.push_back(NetNode{0});
+
+                std::map<std::string, double> kvMap;
+                if (modelRegistry.count(rawMod)) kvMap = modelRegistry[rawMod].parameters;
+
+                for (size_t k = modelTokIdx + 1; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = tok.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    kvMap[key] = evaluateExpression(tok.substr(eq + 1));
+                }
+
+                bool isPChan = (!effType.empty() && effType[0] == 'P');
+
+                if (effType.find("MOS2") != std::string::npos) {
+                    Mos2FetParams p;
+                    p.isNChannel = !isPChan;
+                    if (kvMap.count("W"))    p.W        = std::max(10e-9, kvMap["W"]);
+                    if (kvMap.count("L"))    p.L        = std::max(2e-9,  kvMap["L"]);
+                    if (kvMap.count("TOX"))  p.tox      = std::max(0.4e-9, kvMap["TOX"]);
+                    if (kvMap.count("VTH0")) p.vth0     = std::abs(kvMap["VTH0"]);
+                    if (kvMap.count("MU0"))  p.mu0      = std::max(1e-5, kvMap["MU0"]);
+                    if (kvMap.count("VSAT")) p.vsat     = std::max(1e3, kvMap["VSAT"]);
+                    if (kvMap.count("RC"))   p.rContact = std::max(0.0, kvMap["RC"]);
+                    netlist.addComponent(std::make_shared<Mos2Fet>(compName, fetNodes, p));
+                } else if (effType.find("CNTFET") != std::string::npos) {
+                    CntFetParams p;
+                    p.isNChannel = !isPChan;
+                    if (kvMap.count("TUBES"))    p.tubes        = std::max(1, static_cast<int>(std::round(kvMap["TUBES"])));
+                    if (kvMap.count("NFIN"))     p.tubes        = std::max(1, static_cast<int>(std::round(kvMap["NFIN"])));
+                    if (kvMap.count("DIAMETER")) p.diameter     = std::max(0.5e-9, kvMap["DIAMETER"]);
+                    if (kvMap.count("PITCH"))    p.pitch        = std::max(1e-9, kvMap["PITCH"]);
+                    if (kvMap.count("L"))        p.L            = std::max(2e-9, kvMap["L"]);
+                    if (kvMap.count("TOX"))      p.tox          = std::max(0.4e-9, kvMap["TOX"]);
+                    if (kvMap.count("BALL"))     p.ballisticEff = std::max(0.05, std::min(1.0, kvMap["BALL"]));
+                    netlist.addComponent(std::make_shared<CntFet>(compName, fetNodes, p));
+                } else if (effType.find("NCFET") != std::string::npos) {
+                    NcFetParams p;
+                    p.isNChannel = !isPChan;
+                    if (kvMap.count("W"))     p.W       = std::max(10e-9, kvMap["W"]);
+                    if (kvMap.count("L"))     p.L       = std::max(2e-9,  kvMap["L"]);
+                    if (kvMap.count("TFE"))   p.tFe     = std::max(0.5e-9, kvMap["TFE"]);
+                    if (kvMap.count("VTH0"))  p.vth0    = std::abs(kvMap["VTH0"]);
+                    if (kvMap.count("KGAIN")) p.kGain   = std::max(1e-6, kvMap["KGAIN"]);
+                    netlist.addComponent(std::make_shared<NcFet>(compName, fetNodes, p));
+                } else { // FEFET / PFEFET / NFEFET
+                    FeFetParams p;
+                    p.isNChannel = !isPChan;
+                    if (kvMap.count("W"))     p.W            = std::max(10e-9, kvMap["W"]);
+                    if (kvMap.count("L"))     p.L            = std::max(2e-9,  kvMap["L"]);
+                    if (kvMap.count("VTH0"))  p.vthCenter    = std::abs(kvMap["VTH0"]);
+                    if (kvMap.count("MW"))    p.memoryWindow = std::max(0.05, kvMap["MW"]);
+                    if (kvMap.count("VC"))    p.vCoercive    = std::max(0.1, kvMap["VC"]);
+                    if (kvMap.count("TAU"))   p.tauPol       = std::max(1e-12, kvMap["TAU"]);
+                    if (kvMap.count("POL"))   p.initialPol   = std::max(-1.0, std::min(1.0, kvMap["POL"]));
+                    netlist.addComponent(std::make_shared<FeFetCell>(compName, fetNodes, p));
+                }
             }
 	    // =================================================================
             // RESISTOR PARSING: Rname N1 N2 Value_or_{Expr} [TC1=val_or_{Expr}]
@@ -1547,6 +1751,194 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 netlist.addComponent(vSource);
             }
             // =================================================================
+            // CURRENT SOURCE PARSING:
+            //   Iname N+ N- [DC Val] [AC Mag Phase] [PULSE|SIN|EXP|SFFM|AM|PWL(...)]
+            // =================================================================
+            else if (compTypeIndicator == 'i' && tokens.size() >= 4) {
+                std::vector<NetNode> nodes = parseNodes(tokens, 2, netlist);
+                double dcVal = 0.0;
+                double acMag = 0.0;
+                double acPhase = 0.0;
+                bool acFound = false;
+                bool dcExplicit = false;
+
+                auto extractWaveformArgs = [&](size_t& cur) -> std::vector<double> {
+                    std::string block = tokens.at(cur);
+                    ++cur;
+                    int parenDepth = 0;
+                    for (char c : block) {
+                        if (c == '(') ++parenDepth;
+                        else if (c == ')') --parenDepth;
+                    }
+                    while (parenDepth > 0 && cur < tokens.size()) {
+                        block += " " + tokens.at(cur);
+                        for (char c : tokens.at(cur)) {
+                            if (c == '(') ++parenDepth;
+                            else if (c == ')') --parenDepth;
+                        }
+                        ++cur;
+                    }
+
+                    size_t lParen = block.find('(');
+                    size_t rParen = block.rfind(')');
+                    std::string inner = (lParen != std::string::npos && rParen != std::string::npos && rParen > lParen)
+                                            ? block.substr(lParen + 1, rParen - lParen - 1)
+                                            : "";
+
+                    std::replace(inner.begin(), inner.end(), ',', ' ');
+                    std::vector<std::string> rawArgs;
+                    std::stringstream wss(inner);
+                    std::string wTok;
+                    while (wss >> wTok) {
+                        rawArgs.push_back(wTok);
+                    }
+
+                    std::vector<double> vals;
+                    size_t idx = 0;
+                    while (idx < rawArgs.size()) {
+                        vals.push_back(evaluateExpression(extractBracedExpr(rawArgs, idx)));
+                    }
+                    return vals;
+                };
+
+                auto isTransientKeyword = [](const std::string& s) {
+                    return s.rfind("pulse", 0) == 0 ||
+                           s.rfind("sin", 0)   == 0 ||
+                           s.rfind("exp", 0)   == 0 ||
+                           s.rfind("sffm", 0)  == 0 ||
+                           s.rfind("am", 0)    == 0 ||
+                           s.rfind("pwl", 0)   == 0;
+                };
+
+                size_t cursor = 3;
+                std::string tok3Lower = tokens.at(cursor);
+                std::transform(tok3Lower.begin(), tok3Lower.end(), tok3Lower.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+                if (tok3Lower == "dc") {
+                    ++cursor;
+                    if (cursor < tokens.size()) {
+                        dcVal = evaluateExpression(extractBracedExpr(tokens, cursor));
+                        dcExplicit = true;
+                    }
+                } else if (tok3Lower != "ac" && !isTransientKeyword(tok3Lower)) {
+                    dcVal = evaluateExpression(extractBracedExpr(tokens, cursor));
+                    dcExplicit = true;
+                }
+
+                enum class ParsedWave { NONE, PULSE, SIN, EXP, SFFM, AM, PWL };
+                ParsedWave waveKind = ParsedWave::NONE;
+                std::vector<double> waveArgs;
+
+                while (cursor < tokens.size()) {
+                    std::string kw = tokens.at(cursor);
+                    std::transform(kw.begin(), kw.end(), kw.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+                    if (kw == "ac") {
+                        acFound = true;
+                        ++cursor;
+                        acMag = (cursor < tokens.size())
+                                    ? evaluateExpression(extractBracedExpr(tokens, cursor))
+                                    : 1.0;
+                        acPhase = (cursor < tokens.size())
+                                      ? evaluateExpression(extractBracedExpr(tokens, cursor))
+                                      : 0.0;
+                    } else if (kw.rfind("pulse", 0) == 0) {
+                        waveKind = ParsedWave::PULSE;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else if (kw.rfind("sin", 0) == 0) {
+                        waveKind = ParsedWave::SIN;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else if (kw.rfind("exp", 0) == 0) {
+                        waveKind = ParsedWave::EXP;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else if (kw.rfind("sffm", 0) == 0) {
+                        waveKind = ParsedWave::SFFM;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else if (kw.rfind("am", 0) == 0) {
+                        waveKind = ParsedWave::AM;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else if (kw.rfind("pwl", 0) == 0) {
+                        waveKind = ParsedWave::PWL;
+                        waveArgs = extractWaveformArgs(cursor);
+                    } else {
+                        ++cursor;
+                    }
+                }
+
+                if (!dcExplicit) {
+                    if (waveKind == ParsedWave::PULSE && !waveArgs.empty()) {
+                        dcVal = waveArgs[0];
+                    } else if (waveKind == ParsedWave::SIN && !waveArgs.empty()) {
+                        double io = waveArgs[0];
+                        double ia = (waveArgs.size() >= 2) ? waveArgs[1] : 0.0;
+                        double phaseDeg = (waveArgs.size() >= 6) ? waveArgs[5] : 0.0;
+                        dcVal = io + ia * std::sin(phaseDeg * (3.14159265358979323846 / 180.0));
+                    } else if (waveKind == ParsedWave::EXP && !waveArgs.empty()) {
+                        dcVal = waveArgs[0];
+                    } else if (waveKind == ParsedWave::SFFM && !waveArgs.empty()) {
+                        dcVal = waveArgs[0];
+                    } else if (waveKind == ParsedWave::PWL && waveArgs.size() >= 2) {
+                        dcVal = waveArgs[1];
+                    }
+                }
+
+                auto iSource = std::make_shared<CurrentSource>(compName, nodes, dcVal);
+                if (acFound) {
+                    iSource->setAcParameters(acMag, acPhase);
+                }
+
+                if (waveKind == ParsedWave::PULSE) {
+                    double i1  = (waveArgs.size() >= 1) ? waveArgs[0] : 0.0;
+                    double i2  = (waveArgs.size() >= 2) ? waveArgs[1] : 1e-3;
+                    double td  = (waveArgs.size() >= 3) ? waveArgs[2] : 0.0;
+                    double tr  = (waveArgs.size() >= 4) ? std::max(1e-15, waveArgs[3]) : 1e-12;
+                    double tf  = (waveArgs.size() >= 5) ? std::max(1e-15, waveArgs[4]) : 1e-12;
+                    double pw  = (waveArgs.size() >= 6) ? waveArgs[5] : 10e-6;
+                    double per = (waveArgs.size() >= 7) ? std::max(1e-15, waveArgs[6]) : 20e-6;
+                    iSource->setPulseParameters(i1, i2, td, tr, tf, pw, per);
+                } else if (waveKind == ParsedWave::SIN) {
+                    double io    = (waveArgs.size() >= 1) ? waveArgs[0] : 0.0;
+                    double ia    = (waveArgs.size() >= 2) ? waveArgs[1] : 0.0;
+                    double freq  = (waveArgs.size() >= 3) ? waveArgs[2] : 1e3;
+                    double td    = (waveArgs.size() >= 4) ? waveArgs[3] : 0.0;
+                    double theta = (waveArgs.size() >= 5) ? waveArgs[4] : 0.0;
+                    double phase = (waveArgs.size() >= 6) ? waveArgs[5] : 0.0;
+                    iSource->setSineParameters(io, ia, freq, td, theta, phase);
+                } else if (waveKind == ParsedWave::EXP) {
+                    double i1   = (waveArgs.size() >= 1) ? waveArgs[0] : 0.0;
+                    double i2   = (waveArgs.size() >= 2) ? waveArgs[1] : 0.0;
+                    double td1  = (waveArgs.size() >= 3) ? waveArgs[2] : 0.0;
+                    double tau1 = (waveArgs.size() >= 4) ? waveArgs[3] : 1e-6;
+                    double td2  = (waveArgs.size() >= 5) ? waveArgs[4] : 1e-6;
+                    double tau2 = (waveArgs.size() >= 6) ? waveArgs[5] : 1e-6;
+                    iSource->setExpParameters(i1, i2, td1, tau1, td2, tau2);
+                } else if (waveKind == ParsedWave::SFFM) {
+                    double io  = (waveArgs.size() >= 1) ? waveArgs[0] : 0.0;
+                    double ia  = (waveArgs.size() >= 2) ? waveArgs[1] : 0.0;
+                    double fc  = (waveArgs.size() >= 3) ? waveArgs[2] : 1e6;
+                    double mdi = (waveArgs.size() >= 4) ? waveArgs[3] : 0.0;
+                    double fs  = (waveArgs.size() >= 5) ? waveArgs[4] : 0.0;
+                    iSource->setSffmParameters(io, ia, fc, mdi, fs);
+                } else if (waveKind == ParsedWave::AM) {
+                    double sa = (waveArgs.size() >= 1) ? waveArgs[0] : 0.0;
+                    double oc = (waveArgs.size() >= 2) ? waveArgs[1] : 0.0;
+                    double fm = (waveArgs.size() >= 3) ? waveArgs[2] : 1e3;
+                    double fc = (waveArgs.size() >= 4) ? waveArgs[3] : 1e6;
+                    double td = (waveArgs.size() >= 5) ? waveArgs[4] : 0.0;
+                    iSource->setAmParameters(sa, oc, fm, fc, td);
+                } else if (waveKind == ParsedWave::PWL) {
+                    std::vector<std::pair<double, double>> pts;
+		    pts.reserve(waveArgs.size() / 2);
+		    for (size_t i = 0; i + 1 < waveArgs.size(); i += 2) {
+			pts.emplace_back(waveArgs[i], waveArgs[i + 1]);
+		    }
+		    iSource->setPwlPoints(std::move(pts));
+		}
+		netlist.addComponent(iSource);
+	    }
+            // =================================================================
             // CAPACITOR PARSING: Cname N1 N2 Value_or_{Expr}
             // =================================================================
             else if (compTypeIndicator == 'c' && tokens.size() >= 4) {
@@ -1643,6 +2035,7 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     // Step B: Physical Transistor (3-node {D, G, S} or 4-node {D, G, S, B})
                     auto isKnownModelToken = [&](const std::string& tok) {
                         return tok == "NMOS" || tok == "PMOS" ||
+                               isEmergingFourTerminalKeyword(tok) ||
                                tok.find("FINFET") != std::string::npos ||
                                tok.find("RIBBON") != std::string::npos ||
                                tok.find("GAA")    != std::string::npos ||
@@ -1675,51 +2068,137 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                                                         ? modelIt->second.modelType
                                                         : modelTokenUpper;
 
-                    bool isMultiGateKeyword =
-                        (modelTokenUpper == "FINFET"     ||
-                         isNChannelKeyword(modelTokenUpper) || isPChannelKeyword(modelTokenUpper) ||
-                         isNChannelKeyword(resolvedModelType) || isPChannelKeyword(resolvedModelType) ||
-                         resolvedModelType == "BSIMCMG"  || resolvedModelType == "BSIMCMG_VA");
-
-                    // Dispatch BSIM-CMG Multi-Gate FET (or any .MODEL card with L/W/VTH0 overrides)
-                    if (isMultiGateKeyword || modelIt != modelRegistry.end()) {
-                        BsimCmgParameters bsimParams;
-                        if (modelIt != modelRegistry.end()) {
-                            bsimParams.isNChannel = !isPChannelKeyword(resolvedModelType);
-                        } else {
-                            bsimParams.isNChannel = !isPChannelKeyword(modelTokenUpper) &&
-                                                    (modelTokenUpper.front() != 'P');
+                    // Helper to parse inline KEY=VAL parameters for emerging devices
+                    auto parseKeyVals = [&](auto&& setter) {
+                        for (size_t k = modelIdx + 1; k < tokens.size(); ++k) {
+                            size_t eqPos = tokens.at(k).find('=');
+                            if (eqPos != std::string::npos) {
+                                std::string key = toUpper(tokens.at(k).substr(0, eqPos));
+                                double val = evaluateExpression(tokens.at(k).substr(eqPos + 1));
+                                setter(key, val);
+                            }
                         }
-                        ComponentType compSubType = ComponentType::FINFET;
-                        if (modelTokenUpper.find("RIBBON") != std::string::npos ||
-                            resolvedModelType.find("RIBBON") != std::string::npos) {
-                            compSubType = ComponentType::RIBBONFET;
-                            bsimParams.geomod = MultiGateGeometry::GAA_NANOSHEET;
-                        } else if (modelTokenUpper.find("GAA") != std::string::npos ||
-                                   resolvedModelType.find("GAA") != std::string::npos) {
-                            compSubType = ComponentType::GAA_FET;
-                            bsimParams.geomod = MultiGateGeometry::GAA_NANOSHEET;
-                        } else {
-                            compSubType = ComponentType::FINFET;
-                            bsimParams.geomod = MultiGateGeometry::FINFET_TRIGATE;
+                    };
+
+                    // Dispatch Emerging Post-Silicon FETs (FeFET, NCFET, CNTFET, MoS2)
+                    if (isEmergingFourTerminalKeyword(modelTokenUpper) ||
+                        isEmergingFourTerminalKeyword(resolvedModelType)) {
+                        std::string devType = isEmergingFourTerminalKeyword(resolvedModelType)
+                                                  ? resolvedModelType
+                                                  : modelTokenUpper;
+                        bool isNCh = (devType.front() != 'P');
+
+                        if (devType.find("FEFET") != std::string::npos) {
+                            FeFetParams p;
+                            p.isNChannel = isNCh;
+                            parseKeyVals([&](const std::string& k, double v) {
+                                if (k == "W") p.W = v;
+                                else if (k == "L") p.L = v;
+                                else if (k == "VTH0" || k == "VTH") p.vthCenter = v;
+                                else if (k == "MW") p.memoryWindow = v;
+                                else if (k == "VC") p.vCoercive = v;
+                                else if (k == "TAUPOL" || k == "TAU") p.tauPol = v;
+                                else if (k == "KGAIN" || k == "KP") p.kGain = v;
+                                else if (k == "LAMBDA") p.lambda = v;
+                                else if (k == "POL") p.initialPol = v;
+                            });
+                            netlist.addComponent(std::make_shared<FeFetCell>(compName, nodes, p));
                         }
-
-                        // 1. Inherit .MODEL card parameters first (if present)
-                        if (modelIt != modelRegistry.end()) {
-                            applyModelCardToBsim(modelTokenUpper, bsimParams);
+                        else if (devType.find("NCFET") != std::string::npos) {
+                            NcFetParams p;
+                            p.isNChannel = isNCh;
+                            parseKeyVals([&](const std::string& k, double v) {
+                                if (k == "W") p.W = v;
+                                else if (k == "L") p.L = v;
+                                else if (k == "TFE") p.tFe = v;
+                                else if (k == "ALPHAFE") p.alphaFe = v;
+                                else if (k == "BETAFE") p.betaFe = v;
+                                else if (k == "CMOS") p.cMos = v;
+                                else if (k == "VTH0" || k == "VTH") p.vth0 = v;
+                                else if (k == "KGAIN" || k == "KP") p.kGain = v;
+                                else if (k == "LAMBDA") p.lambda = v;
+                            });
+                            netlist.addComponent(std::make_shared<NcFet>(compName, nodes, p));
                         }
-
-                        // 2. Apply inline instance overrides (e.g., TYPE=PMOS L={L_MIN} NFIN=4)
-                        parseBsimInlineParams(tokens, modelIdx + 1, bsimParams);
-
-                        netlist.addComponent(std::make_shared<BsimCmgFet>(
-                            compName, nodes, compSubType, bsimParams
-                        ));
+                        else if (devType.find("CNTFET") != std::string::npos) {
+                            CntFetParams p;
+                            p.isNChannel = isNCh;
+                            parseKeyVals([&](const std::string& k, double v) {
+                                if (k == "TUBES") p.tubes = std::max(1, static_cast<int>(std::round(v)));
+                                else if (k == "DIAMETER" || k == "DCNT") p.diameter = v;
+                                else if (k == "PITCH") p.pitch = v;
+                                else if (k == "L") p.L = v;
+                                else if (k == "TOX") p.tox = v;
+                                else if (k == "EPSR") p.epsR = v;
+                                else if (k == "BALLISTICEFF" || k == "EFF") p.ballisticEff = v;
+                                else if (k == "LAMBDA") p.lambda = v;
+                            });
+                            netlist.addComponent(std::make_shared<CntFet>(compName, nodes, p));
+                        }
+                        else { // MOS2 / NMOS2 / PMOS2
+                            Mos2FetParams p;
+                            p.isNChannel = isNCh;
+                            parseKeyVals([&](const std::string& k, double v) {
+                                if (k == "W") p.W = v;
+                                else if (k == "L") p.L = v;
+                                else if (k == "TOX") p.tox = v;
+                                else if (k == "VTH0" || k == "VTH") p.vth0 = v;
+                                else if (k == "MU0") p.mu0 = v;
+                                else if (k == "VSAT") p.vsat = v;
+                                else if (k == "RCONTACT") p.rContact = v;
+                                else if (k == "SSFACTOR") p.ssFactor = v;
+                                else if (k == "LAMBDA") p.lambda = v;
+                            });
+                            netlist.addComponent(std::make_shared<Mos2Fet>(compName, nodes, p));
+                        }
                     }
                     else {
-                        // Dispatch Standard Level-1 Planar MOSFET (NMOS / PMOS)
-                        bool isNMOS = (modelTokenUpper != "PMOS");
-                        netlist.addComponent(std::make_shared<Mosfet>(compName, nodes, isNMOS));
+                        bool isMultiGateKeyword =
+                            (modelTokenUpper == "FINFET"     ||
+                             isNChannelKeyword(modelTokenUpper) || isPChannelKeyword(modelTokenUpper) ||
+                             isNChannelKeyword(resolvedModelType) || isPChannelKeyword(resolvedModelType) ||
+                             resolvedModelType == "BSIMCMG"  || resolvedModelType == "BSIMCMG_VA");
+
+                        // Dispatch BSIM-CMG Multi-Gate FET (or any .MODEL card with L/W/VTH0 overrides)
+                        if (isMultiGateKeyword || modelIt != modelRegistry.end()) {
+                            BsimCmgParameters bsimParams;
+                            if (modelIt != modelRegistry.end()) {
+                                bsimParams.isNChannel = !isPChannelKeyword(resolvedModelType);
+                            } else {
+                                bsimParams.isNChannel = !isPChannelKeyword(modelTokenUpper) &&
+                                                        (modelTokenUpper.front() != 'P');
+                            }
+                            ComponentType compSubType = ComponentType::FINFET;
+                            if (modelTokenUpper.find("RIBBON") != std::string::npos ||
+                                resolvedModelType.find("RIBBON") != std::string::npos) {
+                                compSubType = ComponentType::RIBBONFET;
+                                bsimParams.geomod = MultiGateGeometry::GAA_NANOSHEET;
+                            } else if (modelTokenUpper.find("GAA") != std::string::npos ||
+                                       resolvedModelType.find("GAA") != std::string::npos) {
+                                compSubType = ComponentType::GAA_FET;
+                                bsimParams.geomod = MultiGateGeometry::GAA_NANOSHEET;
+                            } else {
+                                compSubType = ComponentType::FINFET;
+                                bsimParams.geomod = MultiGateGeometry::FINFET_TRIGATE;
+                            }
+
+                            // 1. Inherit .MODEL card parameters first (if present)
+                            if (modelIt != modelRegistry.end()) {
+                                applyModelCardToBsim(modelTokenUpper, bsimParams);
+                            }
+
+                            // 2. Apply inline instance overrides (e.g., TYPE=PMOS L={L_MIN} NFIN=4)
+                            parseBsimInlineParams(tokens, modelIdx + 1, bsimParams);
+
+                            netlist.addComponent(std::make_shared<BsimCmgFet>(
+                                compName, nodes, compSubType, bsimParams
+                            ));
+                        }
+                        else {
+                            // Dispatch Standard Level-1 Planar MOSFET (NMOS / PMOS)
+                            bool isNMOS = (modelTokenUpper != "PMOS");
+                            netlist.addComponent(std::make_shared<Mosfet>(compName, nodes, isNMOS));
+                        }
                     }
                 }
             }
@@ -1830,7 +2309,54 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     compName, nodes, bMode, exprBody, paramRegistry, resolver
                 ));
             }
+            // =================================================================
+            // 3D-IC THROUGH-SILICON VIA (TSV) / HYBRID-BONDING INTERCONNECT:
+            //   TSVname TierA_Net TierB_Net [R=0.035] [L=12p] [C=45f]
+            //   .TSV    TierA_Net TierB_Net [R=0.035] [L=12p] [C=45f]
+            // =================================================================
+            else if ((leafName.size() >= 3 &&
+                      (leafName.rfind("TSV", 0) == 0 || leafName.rfind("tsv", 0) == 0 ||
+                       leafName == ".TSV" || leafName == ".tsv")) &&
+                     tokens.size() >= 3) {
+                std::vector<NetNode> endNodes = parseNodes(tokens, 2, netlist);
 
+                // Realistic default 3D-IC copper TSV parasitics (diameter ~5 um, height ~50 um)
+                double rTsv = 0.035;  // 35 mOhm
+                double lTsv = 12e-12; // 12 pH
+                double cOx  = 45e-15; // 45 fF oxide liner capacitance
+
+                for (size_t k = 3; k < tokens.size(); ++k) {
+                    std::string kv = tokens.at(k);
+                    size_t eq = kv.find('=');
+                    if (eq == std::string::npos) continue;
+
+                    std::string key = kv.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double val = evaluateExpression(kv.substr(eq + 1));
+
+                    if      (key == "R" || key == "RTSV") rTsv = std::max(1e-6, val);
+                    else if (key == "L" || key == "LTSV") lTsv = std::max(0.0,  val);
+                    else if (key == "C" || key == "COX")  cOx  = std::max(0.0,  val);
+                }
+
+                NetNode midNode = getOrAssignNode(compName + "_MID", netlist);
+                NetNode gndNode{0};
+
+                // Lumped Pi-Model RLC Vertical Interconnect:
+                //   endNodes[0] --[R_TSV]-- midNode --[L_TSV]-- endNodes[1]
+                //   plus C_ox/2 shunt capacitors at both ends to GND
+                netlist.addComponent(std::make_shared<Resistor>(compName + "_R", std::vector<NetNode>{endNodes[0], midNode}, rTsv));
+                if (lTsv > 0.0) {
+                    netlist.addComponent(std::make_shared<Inductor>(compName + "_L", std::vector<NetNode>{midNode, endNodes[1]}, lTsv));
+                } else {
+                    netlist.addComponent(std::make_shared<Resistor>(compName + "_LSHORT", std::vector<NetNode>{midNode, endNodes[1]}, 1e-6));
+                }
+                if (cOx > 0.0) {
+                    netlist.addComponent(std::make_shared<Capacitor>(compName + "_C1", std::vector<NetNode>{endNodes[0], gndNode}, 0.5 * cOx));
+                    netlist.addComponent(std::make_shared<Capacitor>(compName + "_C2", std::vector<NetNode>{endNodes[1], gndNode}, 0.5 * cOx));
+                }
+            }
         }
         catch (const std::exception& e) {
             std::cerr << "Parser Warning: Skipping malformed line entry element ["
@@ -1838,6 +2364,10 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
         }
     }
 
+    // Commit 3D-IC silicon die tier assignments to the unified Netlist
+    for (const auto& kv : instanceTierMap) {
+        netlist.setComponentTier(kv.first, kv.second);
+    }
     // Resolve deferred K-cards now that all L inductors exist in netlist
     for (const auto& kCard : deferredMutualCards) {
         Inductor* ptr1 = nullptr;
@@ -1859,11 +2389,11 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
         netlist.addComponent(std::make_shared<MutualInductance>(kCard.name, ptr1, ptr2, kCard.kVal));
     }
 
-    // Propagate global .TEMP to BSIM-CMG OSDI devices once after Pass 3 finishes
-    double globalTempC = netlist.getTemperatureCelsius();
-    netlist.inspectComponents([globalTempC](Component& comp, MnaIndex) {
+    // Propagate .TEMP (and per-tier temperature overrides) to BSIM-CMG OSDI devices
+    netlist.inspectComponents([&netlist](Component& comp, MnaIndex) {
         if (auto* finfet = dynamic_cast<BsimCmgFet*>(&comp)) {
-            finfet->setAmbientTemperature(globalTempC);
+            int tier = netlist.getComponentTier(comp.getName());
+            finfet->setAmbientTemperature(netlist.getTierTemperatureCelsius(tier));
         }
     });
 }

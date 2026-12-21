@@ -143,7 +143,7 @@ static inline void PlotScatterStyled(const char* label, const double* xs, const 
 FreyaLabVisualizer::FreyaLabVisualizer(Netlist* netlistInstance)
     : netlistPtr(netlistInstance),
       selectedCompName(""),
-      analysisTypeActive(1),
+      analysisTypeActive(0),
       zoomLevel(1.0f),
       scrollOffsetX(0.0f),
       scrollOffsetY(0.0f),
@@ -1065,11 +1065,8 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
             if (activeStimulus == StimulusType::DC_SINGLE) {
                 ss << " DC " << stimDcVolt;
             } else if (activeStimulus == StimulusType::AC_SINUSOID) {
-                if (std::abs(vc.scalarValue) > 1e-12) {
-                    ss << " DC " << vc.scalarValue << " AC " << stimAcMag << " " << stimAcPhase;
-                } else {
-                    ss << " AC " << stimAcMag << " " << stimAcPhase;
-                }
+                float safeAcMag = (stimAcMag > 0.0f) ? stimAcMag : 1.0f;
+                ss << " AC " << safeAcMag << " " << stimAcPhase;
             } else if (activeStimulus == StimulusType::PULSE_SQUARE) {
                 float edgeTime = std::max(10e-9f, (stimPulseWidth * 1e-6f) * 0.02f);
                 ss << " PULSE(" << stimPulseLow << " " << stimPulseHigh << " 0 "
@@ -1140,10 +1137,10 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
     rawNetlistBuffer = ss.str();
 }
 
-void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
+void FreyaLabVisualizer::synchronizeVisualsFromNetlist(bool reparseFromBuffer) {
     if (!netlistPtr) return;
 
-    auto populateVisualsFrom = [this](Netlist& sourceNetlist) {
+    auto populateVisualsFrom = [this, reparseFromBuffer](Netlist& sourceNetlist) {
         std::map<std::string, VisualComponent> retainedLayouts = visualComponents;
         visualComponents.clear();
         int indexOffset = 0;
@@ -1221,7 +1218,7 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
         // Sync left-panel stimulus sliders & active analysis mode from the target VoltageSource
         std::string targetSrcName = resolveTargetStimulusSource(visualComponents, selectedCompName);
         if (!targetSrcName.empty()) {
-            sourceNetlist.inspectComponents([this, &targetSrcName](Component& comp, MnaIndex) {
+            sourceNetlist.inspectComponents([this, &targetSrcName, reparseFromBuffer](Component& comp, MnaIndex) {
                 if (comp.getName() != targetSrcName) return;
                 if (const auto* vSrc = dynamic_cast<const VoltageSource*>(&comp)) {
                     stimDcVolt = static_cast<float>(vSrc->getValue());
@@ -1267,11 +1264,13 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
                     } else if (sType == SourceType::PWL) {
                         activeStimulus     = StimulusType::PWL_WAVE;
                         analysisTypeActive = 1;
-                    } else if (sType == SourceType::AC || vSrc->getAcMagnitude() > 0.0) {
+                    } else if (sType == SourceType::AC) {
                         activeStimulus     = StimulusType::AC_SINUSOID;
                         analysisTypeActive = 2;
-                        stimAcMag          = static_cast<float>(vSrc->getAcMagnitude());
-                        stimAcPhase        = static_cast<float>(vSrc->getAcPhase());
+                        if (vSrc->getAcMagnitude() > 0.0) {
+                            stimAcMag = static_cast<float>(vSrc->getAcMagnitude());
+                        }
+                        stimAcPhase = static_cast<float>(vSrc->getAcPhase());
                     } else {
                         activeStimulus     = StimulusType::DC_SINGLE;
                         analysisTypeActive = 0;
@@ -1282,7 +1281,12 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist() {
         freyalab::Pcb3DViewer::markDirty();
     };
 
-
+    if (!reparseFromBuffer) {
+        populateVisualsFrom(*netlistPtr);
+        g_netlistParseSuccess = true;
+        g_parserErrorMessage = "";
+        return;
+    }
 
     if (rawNetlistBuffer.empty() && netlistPtr->getTotalSystemSize() > 0) {
         netlistPtr->buildSparsityPattern();
@@ -1351,11 +1355,59 @@ void FreyaLabVisualizer::executeActiveSimulation() {
     NetNode outputNode{0};
     discoverGenericProbeNodes(netlistPtr, selectedCompName, inputNode, outputNode);
 
+    // Reset & compute baseline DC power (scaled by 2.0 so Tab 9's rmsP = plotActivePowerP * 0.5 equals exact DC P)
+    plotActivePowerP   = 0.0;
+    plotReactivePowerQ = 0.0;
+    plotApparentPowerS = 0.0;
+    plotPowerFactor    = 1.0;
+
+    std::string targetSrcName = resolveTargetStimulusSource(visualComponents, selectedCompName);
+    if (g_dcConverged && !targetSrcName.empty() && !g_dcOperatingState.empty()) {
+        netlistPtr->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            if (comp.getName() == targetSrcName && extraIdx.isValid() &&
+                static_cast<size_t>(extraIdx.idx) < g_dcOperatingState.size()) {
+                double vDc = comp.getValue();
+                double iDc = -g_dcOperatingState[extraIdx.idx];
+                double pDc = vDc * iDc;
+                plotActivePowerP   = 2.0 * pDc;
+                plotReactivePowerQ = 0.0;
+                plotApparentPowerS = 2.0 * std::abs(pDc);
+                plotPowerFactor    = 1.0;
+            }
+        });
+    }
+
+    // --- MODE 0: PURE DC STEADY-STATE WAVEFORM & LOGIC PROBE UPDATE ---
+    if (analysisTypeActive == 0) {
+        if (g_dcConverged && !g_dcOperatingState.empty()) {
+            double vInDc  = getSafeVoltage(g_dcOperatingState, inputNode);
+            double vOutDc = getSafeVoltage(g_dcOperatingState, outputNode);
+            int numDcSamples = 50;
+            double spanUs = 20.0;
+            for (int k = 0; k <= numDcSamples; ++k) {
+                plotTimeSteps.push_back((spanUs * k) / numDcSamples);
+                plotInputWaveform.push_back(vInDc);
+                plotOutputWaveform.push_back(vOutDc);
+            }
+        }
+    }
     // --- MODE 1: ADAPTIVE PULSE TRANSIENT SIMULATION (TR-BDF2) ---
-    if (analysisTypeActive == 1) {
+    else if (analysisTypeActive == 1) {
         try {
             PulseCircuit pulseAnalyzer(*netlistPtr);
             if (pulseAnalyzer.isPulseCircuit()) {
+                // Cari MNA extra row index dari sumber tegangan target untuk membaca arus sesaat I_src(t)
+                MnaIndex targetSrcExtraIdx{};
+                if (!targetSrcName.empty()) {
+                    netlistPtr->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+                        if (comp.getName() == targetSrcName && extraIdx.isValid()) {
+                            targetSrcExtraIdx = extraIdx;
+                        }
+                    });
+                }
+                double transientEnergyJ = 0.0;
+                double transientSpanSec = 0.0;
+
                 PulseSimulationOptions pulseOptions;
                 double periodSec = std::max(1e-7, static_cast<double>(stimPulsePeriod) * 1e-6);
                 if (activeStimulus == StimulusType::SIN_WAVE && stimSinFreqHz > 0.0f) {
@@ -1365,6 +1417,7 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                 } else if (activeStimulus == StimulusType::EXP_WAVE) {
                     periodSec = std::max(1e-8, static_cast<double>(stimExpTau1Us + stimExpTau2Us) * 1e-6);
                 }
+
                 pulseOptions.startTime = 0.0;
                 pulseOptions.stopTime  = 3.0 * periodSec;
                 pulseOptions.initialDt = periodSec / 200.0;
@@ -1452,21 +1505,37 @@ void FreyaLabVisualizer::executeActiveSimulation() {
                         }
                         
                         const auto& state = netlistPtr->getCurrentState();
+                        double vInStep  = getSafeVoltage(state, inputNode);
+                        double vOutStep = getSafeVoltage(state, outputNode);
                         plotTimeSteps.push_back((t + dt) * 1e6);
-                        plotInputWaveform.push_back(getSafeVoltage(state, inputNode));
-                        plotOutputWaveform.push_back(getSafeVoltage(state, outputNode));
+                        plotInputWaveform.push_back(vInStep);
+                        plotOutputWaveform.push_back(vOutStep);
+
+                        // Akumulasi energi sesaat E = integral( V_in(t) * I_src(t) dt ) untuk Tab 9 (P-Q-S)
+                        if (targetSrcExtraIdx.isValid() &&
+                            static_cast<size_t>(targetSrcExtraIdx.idx) < state.size()) {
+                            double iSrcStep = -state[targetSrcExtraIdx.idx];
+                            transientEnergyJ += (vInStep * iSrcStep) * dt;
+                            transientSpanSec += dt;
+                        }
                         
                         t += dt;
                         ctx.time = t; ctx.dt = dt; ctx.orderStep = 2;
                         ctx.currentIterV = &netlistPtr->getStateV();
                         netlistPtr->commitComponentHistories(ctx);
-                        netlistPtr->getHistoricV() = netlistPtr->getStateV();
-                
+                        netlistPtr->getHistoricV() = netlistPtr->getStateV();           
 
                         if (error < 0.5) {
                             double factor = 0.9 * std::pow(1.0 / (error + 1e-6), 1.0 / 3.0);
                             dt = std::min(dt * std::max(0.1, std::min(factor, 2.0)), pulseOptions.maxDt);
                         }
+                    }
+                    if (transientSpanSec > 1e-18) {
+                        double pAvg = transientEnergyJ / transientSpanSec;
+                        plotActivePowerP   = 2.0 * pAvg; // Tab 9 menghitung rmsP = plotActivePowerP * 0.5
+                        plotReactivePowerQ = 0.0;
+                        plotApparentPowerS = std::abs(plotActivePowerP);
+                        plotPowerFactor    = 1.0;
                     }
                 }
             }
@@ -2066,8 +2135,31 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
         ImGui::RadioButton("Small-Signal AC Frequency Bode", &analysisTypeActive, 2);
         
         if (analysisTypeActive != lastAnalysisType) {
+            int chosenMode = analysisTypeActive;
+            if (chosenMode == 0) {
+                activeStimulus = StimulusType::DC_SINGLE;
+            } else if (chosenMode == 1) {
+                if (activeStimulus == StimulusType::DC_SINGLE || activeStimulus == StimulusType::AC_SINUSOID) {
+                    activeStimulus = StimulusType::PULSE_SQUARE;
+                }
+            } else if (chosenMode == 2) {
+                activeStimulus = StimulusType::AC_SINUSOID;
+                if (stimAcMag <= 0.0f) stimAcMag = 1.0f;
+            }
+            StimulusType chosenStimulus = activeStimulus;
+
+            regenerateNetlistTextFromVisuals();
+            std::memset(textBuffer, 0, sizeof(textBuffer));
+            std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
+            synchronizeVisualsFromNetlist(true);
+
+            // Kunci pilihan user agar tidak ditimpa balik oleh parser netlist
+            analysisTypeActive = chosenMode;
+            activeStimulus     = chosenStimulus;
+
             if (!isSimulationPaused && g_netlistParseSuccess) executeActiveSimulation();
         }
+
 
         ImGui::Spacing();
         ImGui::SeparatorText("Input Stimulus Source Configuration");
@@ -2095,18 +2187,27 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             for (int n = 0; n < 8; n++) {
                 bool isSelected = (currentStimIdx == n);
                 if (ImGui::Selectable(stimulusNames[n], isSelected)) {
-                    activeStimulus = static_cast<StimulusType>(n);
-                    if (activeStimulus == StimulusType::DC_SINGLE) {
-                        analysisTypeActive = 0;
-                    } else if (activeStimulus == StimulusType::AC_SINUSOID) {
-                        analysisTypeActive = 2;
-                    } else {
-                        analysisTypeActive = 1; // TR-BDF2 transient for PULSE/SIN/PWL/EXP/SFFM/AM
+                    StimulusType chosenStimulus = static_cast<StimulusType>(n);
+                    int chosenMode = 1;
+                    if (chosenStimulus == StimulusType::DC_SINGLE) {
+                        chosenMode = 0;
+                    } else if (chosenStimulus == StimulusType::AC_SINUSOID) {
+                        chosenMode = 2;
+                        if (stimAcMag <= 0.0f) stimAcMag = 1.0f;
                     }
+
+                    activeStimulus     = chosenStimulus;
+                    analysisTypeActive = chosenMode;
+
                     regenerateNetlistTextFromVisuals();
                     std::memset(textBuffer, 0, sizeof(textBuffer));
                     std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
-                    synchronizeVisualsFromNetlist();
+                    synchronizeVisualsFromNetlist(true);
+
+                    // Kunci pilihan user agar tidak ditimpa balik oleh parser netlist
+                    activeStimulus     = chosenStimulus;
+                    analysisTypeActive = chosenMode;
+
                     if (!isSimulationPaused && g_netlistParseSuccess) executeActiveSimulation();
                 }
                 if (isSelected) ImGui::SetItemDefaultFocus();
@@ -2120,7 +2221,10 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             if (ImGui::DragFloat("DC Voltage (V)", &stimDcVolt, 0.1f, -100.0f, 100.0f, "%.2f V")) paramChanged = true;
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
         } else if (activeStimulus == StimulusType::AC_SINUSOID) {
-            if (ImGui::DragFloat("AC Magnitude", &stimAcMag, 0.1f, 0.0f, 100.0f, "%.2f V")) paramChanged = true;
+            if (ImGui::DragFloat("AC Magnitude", &stimAcMag, 0.1f, 0.01f, 100.0f, "%.2f V")) {
+                if (stimAcMag < 0.01f) stimAcMag = 0.01f;
+                paramChanged = true;
+            }
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
             if (ImGui::DragFloat("AC Phase (Deg)", &stimAcPhase, 1.0f, -360.0f, 360.0f, "%.1f deg")) paramChanged = true;
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();
@@ -2182,6 +2286,9 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
 
         static double lastSimTriggerTime = 0.0;
         if (paramChanged || sliderReleased) {
+            StimulusType lockedStimulus = activeStimulus;
+            int lockedAnalysisMode      = analysisTypeActive;
+
             regenerateNetlistTextFromVisuals();
             std::memset(textBuffer, 0, sizeof(textBuffer));
             std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
@@ -2190,6 +2297,11 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             if (sliderReleased || (now - lastSimTriggerTime) > 0.12) {
                 lastSimTriggerTime = now;
                 synchronizeVisualsFromNetlist();
+
+                // Kunci pilihan user agar tidak ditimpa balik oleh parser netlist
+                activeStimulus     = lockedStimulus;
+                analysisTypeActive = lockedAnalysisMode;
+
                 if (!isSimulationPaused && g_netlistParseSuccess) executeActiveSimulation();
             }
         }
@@ -2395,13 +2507,28 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             auto& activeComp = visualComponents[selectedCompName];
             float valTemp = static_cast<float>(activeComp.scalarValue);
             if (ImGui::InputFloat("Param Value", &valTemp, 0.1f, 1.0f, "%.3e")) {
-                activeComp.scalarValue = valTemp; 
+                StimulusType lockedStimulus = activeStimulus;
+                int lockedAnalysisMode      = analysisTypeActive;
+
+                activeComp.scalarValue = valTemp;
+                if (activeComp.typeStr == "V_Source" &&
+                    activeComp.name == resolveTargetStimulusSource(visualComponents, selectedCompName) &&
+                    activeStimulus == StimulusType::DC_SINGLE) {
+                    stimDcVolt = valTemp;
+                }
+
                 regenerateNetlistTextFromVisuals();
                 std::memset(textBuffer, 0, sizeof(textBuffer)); 
                 std::strncpy(textBuffer, rawNetlistBuffer.c_str(), std::min(sizeof(textBuffer) - 1, rawNetlistBuffer.length()));
-                synchronizeVisualsFromNetlist(); 
+                synchronizeVisualsFromNetlist();
+
+                // Kunci pilihan user agar tidak ditimpa balik oleh parser netlist
+                activeStimulus     = lockedStimulus;
+                analysisTypeActive = lockedAnalysisMode;
+
                 if (!isSimulationPaused && g_netlistParseSuccess) executeActiveSimulation();
             }
+
             ImGui::Spacing();
             if (ImGui::Button("Delete Selected Primitive Component", ImVec2(-1.0f, 30.0f))) {
                 visualComponents.erase(selectedCompName); 

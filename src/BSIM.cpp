@@ -72,13 +72,55 @@ namespace {
         auto** resistPtrArray = reinterpret_cast<double**>(instBuf + desc->jacobian_ptr_resist_offset);
         for (uint32_t e = 0; e < nJac; ++e) {
             const OsdiJacobianEntry& entry = *(desc->jacobian_entries + e);
-            *(resistPtrArray + e) = &resistSlots.at(e);
+            *(resistPtrArray + e) = &resistSlots[e];
             if (entry.flags & JACOBIAN_ENTRY_REACT) {
                 auto** reactSlotPtr = reinterpret_cast<double**>(instBuf + entry.react_ptr_off);
-                *reactSlotPtr = &reactSlots.at(e);
+                *reactSlotPtr = &reactSlots[e];
             }
         }
     }
+
+    // Rebinds existing pre-sized Jacobian slot buffers without reallocating
+    inline void rebindOsdiJacobianSlotsFast(const OsdiDescriptor* desc,
+                                            uint8_t* instBuf,
+                                            std::vector<double>& resistSlots,
+                                            std::vector<double>& reactSlots) {
+        const uint32_t nJac = desc->num_jacobian_entries;
+        auto** resistPtrArray = reinterpret_cast<double**>(instBuf + desc->jacobian_ptr_resist_offset);
+        for (uint32_t e = 0; e < nJac; ++e) {
+            const OsdiJacobianEntry& entry = *(desc->jacobian_entries + e);
+            resistPtrArray[e] = &resistSlots[e];
+            if (entry.flags & JACOBIAN_ENTRY_REACT) {
+                auto** reactSlotPtr = reinterpret_cast<double**>(instBuf + entry.react_ptr_off);
+                *reactSlotPtr = &reactSlots[e];
+            }
+        }
+    }
+
+    // Zero-allocation reusable workspace for BsimCmgFet::stamp & updateHistory
+    struct BsimEvalScratch {
+        std::vector<double> prevSolve;
+        std::vector<double> currentState;
+        std::vector<double> resistRhs;
+        std::vector<double> qCurr;
+        std::vector<uint8_t> trialInstBuf;
+        std::vector<MnaIndex> nodeMnaMap;
+
+        void ensureNodes(uint32_t totalNodes) {
+            if (prevSolve.size() < totalNodes) {
+                prevSolve.resize(totalNodes);
+                resistRhs.resize(totalNodes);
+                qCurr.resize(totalNodes);
+                nodeMnaMap.resize(totalNodes);
+            }
+        }
+
+        void ensureStates(uint32_t numStates) {
+            if (currentState.size() < numStates) {
+                currentState.resize(numStates);
+            }
+        }
+    };
 }
 
 // ============================================================================
@@ -340,8 +382,22 @@ void BsimCmgFet::setupOsdiBuffers() {
 
     bindOsdiJacobianSlots(osdiDesc, instanceData.data(), resistJac, reactJac);
 
+    // Pre-allocate fast-path caches once at setup (zero inner-loop heap allocations)
+    cachedNodeMap.resize(osdiDesc->num_nodes);
+    for (uint32_t n = 0; n < osdiDesc->num_nodes; ++n) {
+        cachedNodeMap[n] = resolveMnaRowIndex(n, assignedExtraRowIdx);
+    }
+    cachedMapExtraIdx = assignedExtraRowIdx;
+    lastEvalSolveV.assign(osdiDesc->num_nodes, 0.0);
+    lastEvalNextState.assign(osdiDesc->num_states, 0.0);
+    lastEvalQCurr.assign(osdiDesc->num_nodes, 0.0);
+    lastEvalTime      = -1.0;
+    lastEvalOrderStep = -1;
+    hasValidEvalCache = false;
+
     osdiReady = true;
 }
+
 
 int BsimCmgFet::getExtraRowRequirement() const {
     if (!osdiReady || !osdiDesc) return 0;
@@ -362,7 +418,16 @@ void BsimCmgFet::allocateRows(int& globalExtraRowCounter) {
         assignedExtraRowIdx = MnaIndex::fromExtraRow(globalExtraRowCounter);
         globalExtraRowCounter += req;
     }
+    if (osdiReady && osdiDesc) {
+        const uint32_t totalNodes = osdiDesc->num_nodes;
+        cachedNodeMap.resize(totalNodes);
+        for (uint32_t n = 0; n < totalNodes; ++n) {
+            cachedNodeMap[n] = resolveMnaRowIndex(n, assignedExtraRowIdx);
+        }
+        cachedMapExtraIdx = assignedExtraRowIdx;
+    }
 }
+
 
 uint32_t BsimCmgFet::resolveCollapsedOsdiNode(uint32_t osdiNodeIdx) const {
     if (!osdiDesc) return osdiNodeIdx;
@@ -379,14 +444,19 @@ uint32_t BsimCmgFet::resolveCollapsedOsdiNode(uint32_t osdiNodeIdx) const {
     const char* rawName = (osdiDesc->nodes && osdiDesc->nodes[osdiNodeIdx].name)
                               ? osdiDesc->nodes[osdiNodeIdx].name
                               : "";
-    std::string upName = toUpperStr(rawName);
+    const char c0 = static_cast<char>(std::toupper(static_cast<unsigned char>(rawName[0])));
+    if (c0 == '\0') return UINT32_MAX;
+    const char c1 = static_cast<char>(std::toupper(static_cast<unsigned char>(rawName[1])));
+    const bool len1 = (c1 == '\0');
+    const bool len2 = (!len1 && rawName[2] == '\0');
 
-    if (upName == "DI" || upName == "D") return 0; // Drain
-    if (upName == "GE" || upName == "GI" || upName == "G") return 1; // Gate
-    if (upName == "SI" || upName == "S") return 2; // Source
-    if (upName == "BI" || upName == "EI" || upName == "B" || upName == "E") return 3; // Bulk
+    if ((c0 == 'D' && len1) || (c0 == 'D' && c1 == 'I' && len2)) return 0; // Drain
+    if ((c0 == 'G' && len1) || (c0 == 'G' && (c1 == 'E' || c1 == 'I') && len2)) return 1; // Gate
+    if ((c0 == 'S' && len1) || (c0 == 'S' && c1 == 'I' && len2)) return 2; // Source
+    if (((c0 == 'B' || c0 == 'E') && len1) || ((c0 == 'B' || c0 == 'E') && c1 == 'I' && len2)) return 3; // Bulk
 
     return UINT32_MAX; // Thermal ('T') or noise nodes collapse to Ground (0 V)
+
 }
 
 MnaIndex BsimCmgFet::resolveMnaRowIndex(uint32_t osdiNodeIdx, MnaIndex extraIdx) const {
@@ -429,29 +499,34 @@ MnaIndex BsimCmgFet::resolveMnaRowIndex(uint32_t osdiNodeIdx, MnaIndex extraIdx)
 // Nonlinear DC / Transient Stamping (OSDI v0.4 + Built-in Phase-1 Fallback)
 // ============================================================================
 
-void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
-    if (nodes.size() < 3) return;
-
-    if (!osdiReady || !osdiDesc) {
-        stampPhase1(ctx);
-        return;
-    }
+void BsimCmgFet::evaluateOsdiForParallelStamp(const MnaMatrixContext& ctx) {
+    if (nodes.size() < 3 || !osdiReady || !osdiDesc) return;
 
     const uint32_t totalNodes = osdiDesc->num_nodes;
 
-    std::vector<double> prevSolve(totalNodes, 0.0);
+    // Always prioritize this component's own assignedExtraRowIdx over ctx.assignedExtraIdx
+    MnaIndex activeExtra = assignedExtraRowIdx.isValid() ? assignedExtraRowIdx : ctx.assignedExtraIdx;
+    if (cachedNodeMap.size() != totalNodes ||
+        cachedMapExtraIdx.isValid() != activeExtra.isValid() ||
+        cachedMapExtraIdx.idx != activeExtra.idx) {
+        cachedNodeMap.resize(totalNodes);
+        for (uint32_t n = 0; n < totalNodes; ++n) {
+            cachedNodeMap[n] = resolveMnaRowIndex(n, activeExtra);
+        }
+        cachedMapExtraIdx = activeExtra;
+    }
+
+    auto& prevSolve = lastEvalSolveV;
+    std::fill(prevSolve.begin(), prevSolve.end(), 0.0);
     if (ctx.currentIterV) {
         for (uint32_t n = 0; n < totalNodes; ++n) {
-            MnaIndex mnaIdx = resolveMnaRowIndex(n, ctx.assignedExtraIdx);
-            prevSolve.at(n) = getSafeExtraValue(ctx.currentIterV, mnaIdx);
+            prevSolve[n] = getSafeExtraValue(ctx.currentIterV, cachedNodeMap[n]);
         }
     }
 
-    // Prevent singular extra rows for collapsed internal nodes
-
-
-    std::vector<double> currentState = (ctx.orderStep == 2) ? stateHistNc : stateHistN;
     const std::vector<double>& prevState = (ctx.orderStep == 2) ? stateHistNc : stateHistN;
+    auto& currentState = lastEvalNextState;
+    std::copy(prevState.begin(), prevState.end(), currentState.begin());
 
     double alpha = 0.0;
     uint32_t simFlags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN;
@@ -470,8 +545,7 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     double baseAmbC = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
                       ? params.ambientTempCelsius
                       : ctx.ambientTempCelsius;
-    double localTempC = getEffectiveTempC(baseAmbC);
-    DefaultOsdiSimParas simEnv(localTempC);
+    DefaultOsdiSimParas simEnv(getEffectiveTempC(baseAmbC));
 
     OsdiSimInfo simInfo{};
     simInfo.paras      = simEnv.paras;
@@ -484,19 +558,11 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     std::fill(resistJac.begin(), resistJac.end(), 0.0);
     std::fill(reactJac.begin(), reactJac.end(), 0.0);
 
-    // Lindungi buffer instanceData utama dari penimpaan saat Armijo trial evaluation (sirkuit < 300)
-    std::vector<uint8_t> trialInstBuf;
+    // Always use the properly initialized instanceData buffer (never memcpy raw OSDI structs)
     uint8_t* activeInstPtr = instanceData.data();
-    if (ctx.isTrialEvaluation) {
-        trialInstBuf = instanceData;
-        activeInstPtr = trialInstBuf.data();
-        bindOsdiJacobianSlots(osdiDesc, activeInstPtr, resistJac, reactJac);
-    }
-
     uint32_t retFlags = osdiDesc->eval(nullptr, activeInstPtr, modelData.data(), &simInfo);
-
     if (retFlags & EVAL_RET_FLAG_FATAL) {
-        stampPhase1(ctx);
+        hasValidEvalCache = false;
         return;
     }
 
@@ -505,13 +571,47 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
         osdiDesc->load_jacobian_react(activeInstPtr, modelData.data(), alpha);
     }
 
+    std::fill(lastEvalQCurr.begin(), lastEvalQCurr.end(), 0.0);
+    if (ctx.orderStep > 0) {
+        osdiDesc->load_residual_react(activeInstPtr, modelData.data(), lastEvalQCurr.data());
+    }
 
-    for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
+    if (!ctx.isTrialEvaluation) {
+        lastEvalTime      = ctx.time;
+        lastEvalOrderStep = ctx.orderStep;
+        hasValidEvalCache = true;
+    }
+}
+
+void BsimCmgFet::scatterCachedOsdiStamp(MnaMatrixContext& ctx) {
+    if (!osdiReady || !osdiDesc) {
+        stampPhase1(ctx);
+        return;
+    }
+    if (!hasValidEvalCache && !ctx.isTrialEvaluation) {
+        stampPhase1(ctx);
+        return;
+    }
+
+    const uint32_t totalNodes = osdiDesc->num_nodes;
+    const uint32_t nJac       = osdiDesc->num_jacobian_entries;
+    const auto& nodeMap       = cachedNodeMap;
+    const auto& prevSolve     = lastEvalSolveV;
+
+    thread_local BsimEvalScratch scratch;
+    scratch.ensureNodes(totalNodes);
+    auto& resistRhs = scratch.resistRhs;
+    std::fill(resistRhs.begin(), resistRhs.begin() + totalNodes, 0.0);
+
+    uint8_t* activeInstPtr = instanceData.data();
+    osdiDesc->load_residual_resist(activeInstPtr, modelData.data(), resistRhs.data());
+
+    for (uint32_t e = 0; e < nJac; ++e) {
         const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
-        MnaIndex row = resolveMnaRowIndex(entry.nodes.node_1, ctx.assignedExtraIdx);
-        MnaIndex col = resolveMnaRowIndex(entry.nodes.node_2, ctx.assignedExtraIdx);
+        MnaIndex row = nodeMap[entry.nodes.node_1];
+        MnaIndex col = nodeMap[entry.nodes.node_2];
         if (row.isValid() && col.isValid()) {
-            double gVal = resistJac.at(e) + ((ctx.orderStep > 0) ? reactJac.at(e) : 0.0);
+            double gVal = resistJac[e] + ((ctx.orderStep > 0) ? reactJac[e] : 0.0);
             if (gVal != 0.0) {
                 ctx.G.addValue(row.idx, col.idx, gVal);
             }
@@ -519,9 +619,8 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     }
 
     // Add GMIN_FLOOR between Drain and Source so off-state FinFETs never leave floating output nodes
-    // Note: For a linear conductance GMIN_FLOOR, f_gmin(V) - G_gmin * V = 0, so RHS contribution is strictly 0.
-    MnaIndex dIdx = resolveMnaRowIndex(0, ctx.assignedExtraIdx);
-    MnaIndex sIdx = resolveMnaRowIndex(2, ctx.assignedExtraIdx);
+    MnaIndex dIdx = nodeMap[0];
+    MnaIndex sIdx = nodeMap[2];
     if (dIdx.isValid()) ctx.G.addValue(dIdx.idx, dIdx.idx, GMIN_FLOOR);
     if (sIdx.isValid()) ctx.G.addValue(sIdx.idx, sIdx.idx, GMIN_FLOOR);
     if (dIdx.isValid() && sIdx.isValid()) {
@@ -529,12 +628,12 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
         ctx.G.addValue(sIdx.idx, dIdx.idx, -GMIN_FLOOR);
     }
 
-    // Load KCL Residuals & Linearized Newton-Raphson RHS Vector into ctx.B
-    std::vector<double> resistRhs(totalNodes, 0.0);
-    std::vector<double> qCurr(totalNodes, 0.0);
-    osdiDesc->load_residual_resist(activeInstPtr, modelData.data(), resistRhs.data());
-    if (ctx.orderStep > 0) {
-        osdiDesc->load_residual_react(activeInstPtr, modelData.data(), qCurr.data());
+    double alpha = 0.0;
+    if (ctx.orderStep == 1) {
+        alpha = 2.0 / std::max(TR_GAMMA * ctx.dt, 1e-18);
+    } else if (ctx.orderStep == 2) {
+        double dt2 = std::max((1.0 - TR_GAMMA) * ctx.dt, 1e-18);
+        alpha = (2.0 - TR_GAMMA) / dt2;
     }
 
     // Step 1 (TR Midpoint): I_cap = alpha * (Q^(k) - Q_n) - I_{cap, n}
@@ -543,82 +642,131 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
     constexpr double W_N  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
 
     for (uint32_t n = 0; n < totalNodes; ++n) {
-        MnaIndex row = resolveMnaRowIndex(n, ctx.assignedExtraIdx);
+        MnaIndex row = nodeMap[n];
         if (!row.isValid()) continue;
 
         double iCap = 0.0;
         if (ctx.orderStep == 1) {
-            const double qn = (n < qHistN.size()) ? qHistN.at(n) : 0.0;
-            const double in = (n < iCapHistN.size()) ? iCapHistN.at(n) : 0.0;
-            iCap = alpha * (qCurr.at(n) - qn) - in;
+            const double qn = (n < qHistN.size()) ? qHistN[n] : 0.0;
+            const double in = (n < iCapHistN.size()) ? iCapHistN[n] : 0.0;
+            iCap = alpha * (lastEvalQCurr[n] - qn) - in;
         } else if (ctx.orderStep == 2) {
-            const double qnc = (n < qHistNc.size()) ? qHistNc.at(n) : 0.0;
-            const double qn  = (n < qHistN.size()) ? qHistN.at(n) : 0.0;
-            iCap = alpha * (qCurr.at(n) - W_NC * qnc + W_N * qn);
+            const double qnc = (n < qHistNc.size()) ? qHistNc[n] : 0.0;
+            const double qn  = (n < qHistN.size()) ? qHistN[n] : 0.0;
+            iCap = alpha * (lastEvalQCurr[n] - W_NC * qnc + W_N * qn);
         }
 
-        const double fNode = resistRhs.at(n) + iCap;
+        const double fNode = resistRhs[n] + iCap;
         addSafeRhs(ctx.B, row, -fNode);
     }
 
     // Add J * V_k linearization term to RHS (must match valid columns stamped into ctx.G)
-    for (uint32_t e = 0; e < osdiDesc->num_jacobian_entries; ++e) {
+    for (uint32_t e = 0; e < nJac; ++e) {
         const OsdiJacobianEntry& entry = *(osdiDesc->jacobian_entries + e);
-        MnaIndex row = resolveMnaRowIndex(entry.nodes.node_1, ctx.assignedExtraIdx);
-        MnaIndex col = resolveMnaRowIndex(entry.nodes.node_2, ctx.assignedExtraIdx);
+        MnaIndex row = nodeMap[entry.nodes.node_1];
+        MnaIndex col = nodeMap[entry.nodes.node_2];
         if (row.isValid() && col.isValid() && entry.nodes.node_2 < totalNodes) {
-            double gVal = resistJac.at(e) + ((ctx.orderStep > 0) ? reactJac.at(e) : 0.0);
-            addSafeRhs(ctx.B, row, gVal * prevSolve.at(entry.nodes.node_2));
+            double gVal = resistJac[e] + ((ctx.orderStep > 0) ? reactJac[e] : 0.0);
+            addSafeRhs(ctx.B, row, gVal * prevSolve[entry.nodes.node_2]);
         }
     }
+}
 
+void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
+    if (nodes.size() < 3) return;
+
+    if (!osdiReady || !osdiDesc) {
+        stampPhase1(ctx);
+        return;
+    }
+
+    evaluateOsdiForParallelStamp(ctx);
+    scatterCachedOsdiStamp(ctx);
 }
 
 void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
     if (!osdiReady || !osdiDesc || !ctx.currentIterV) return;
 
     const uint32_t totalNodes = osdiDesc->num_nodes;
-    std::vector<double> convergedV(totalNodes, 0.0);
-    for (uint32_t n = 0; n < totalNodes; ++n) {
-        MnaIndex mnaIdx = resolveMnaRowIndex(n, ctx.assignedExtraIdx);
-        convergedV.at(n) = getSafeExtraValue(ctx.currentIterV, mnaIdx);
+    const uint32_t numStates  = osdiDesc->num_states;
+
+    MnaIndex activeExtra = assignedExtraRowIdx.isValid() ? assignedExtraRowIdx : ctx.assignedExtraIdx;
+    if (cachedNodeMap.size() != totalNodes ||
+        cachedMapExtraIdx.isValid() != activeExtra.isValid() ||
+        cachedMapExtraIdx.idx != activeExtra.idx) {
+        cachedNodeMap.resize(totalNodes);
+        for (uint32_t n = 0; n < totalNodes; ++n) {
+            cachedNodeMap[n] = resolveMnaRowIndex(n, activeExtra);
+        }
+        cachedMapExtraIdx = activeExtra;
     }
 
-    // Use separate temporary buffer to avoid aliasing prev_state and next_state
-    std::vector<double> nextState(osdiDesc->num_states, 0.0);
-    double baseAmbC   = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
-                            ? params.ambientTempCelsius
-                            : ctx.ambientTempCelsius;
-    double localTempC = getEffectiveTempC(baseAmbC);
-    DefaultOsdiSimParas simEnv(localTempC);
+    thread_local BsimEvalScratch histScratch;
+    histScratch.ensureNodes(totalNodes);
+    histScratch.ensureStates(numStates);
 
-    OsdiSimInfo simInfo{};
-    simInfo.paras      = simEnv.paras;
-    simInfo.abstime    = ctx.time;
-    simInfo.prev_solve = convergedV.data();
-    simInfo.prev_state = (ctx.orderStep == 2) ? stateHistNc.data() : stateHistN.data();
-    simInfo.next_state = nextState.data();
-    simInfo.flags      = ((ctx.orderStep == 0) ? ANALYSIS_DC : ANALYSIS_TRAN) | CALC_RESIST_RESIDUAL | CALC_REACT_RESIDUAL;
+    auto& convergedV = histScratch.prevSolve;
+    for (uint32_t n = 0; n < totalNodes; ++n) {
+        convergedV[n] = getSafeExtraValue(ctx.currentIterV, cachedNodeMap[n]);
+    }
 
-    osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
+    // Fast-path: reuse converged nextState & Q(V_converged) already computed in final NR stamp()
+    bool cacheHit = hasValidEvalCache &&
+                    (ctx.orderStep > 0) &&
+                    (ctx.orderStep == lastEvalOrderStep) &&
+                    (std::abs(ctx.time - lastEvalTime) <= 1e-21);
 
-    // Evaluasi muatan Q(V_converged) untuk disimpan ke riwayat langkah berikutnya
-    std::vector<double> qConverged(totalNodes, 0.0);
-    if (osdiDesc->load_residual_react) {
-        osdiDesc->load_residual_react(instanceData.data(), modelData.data(), qConverged.data());
+    if (cacheHit) {
+        for (uint32_t n = 0; n < totalNodes; ++n) {
+            if (std::abs(convergedV[n] - lastEvalSolveV[n]) > 1e-13) {
+                cacheHit = false;
+                break;
+            }
+        }
+    }
+
+    auto& nextState  = histScratch.currentState;
+    auto& qConverged = histScratch.qCurr;
+
+    if (cacheHit) {
+        std::copy(lastEvalNextState.begin(), lastEvalNextState.end(), nextState.begin());
+        std::copy(lastEvalQCurr.begin(), lastEvalQCurr.end(), qConverged.begin());
+    } else {
+        std::fill(nextState.begin(), nextState.begin() + numStates, 0.0);
+
+        double baseAmbC   = (std::abs(params.ambientTempCelsius - 27.0) > 1e-6)
+                                ? params.ambientTempCelsius
+                                : ctx.ambientTempCelsius;
+        DefaultOsdiSimParas simEnv(getEffectiveTempC(baseAmbC));
+
+        OsdiSimInfo simInfo{};
+        simInfo.paras      = simEnv.paras;
+        simInfo.abstime    = ctx.time;
+        simInfo.prev_solve = convergedV.data();
+        simInfo.prev_state = (ctx.orderStep == 2) ? stateHistNc.data() : stateHistN.data();
+        simInfo.next_state = nextState.data();
+        simInfo.flags      = ((ctx.orderStep == 0) ? ANALYSIS_DC : ANALYSIS_TRAN) | CALC_RESIST_RESIDUAL | CALC_REACT_RESIDUAL;
+
+        osdiDesc->eval(nullptr, instanceData.data(), modelData.data(), &simInfo);
+
+        // Evaluasi muatan Q(V_converged) untuk disimpan ke riwayat langkah berikutnya
+        std::fill(qConverged.begin(), qConverged.begin() + totalNodes, 0.0);
+        if (osdiDesc->load_residual_react) {
+            osdiDesc->load_residual_react(instanceData.data(), modelData.data(), qConverged.data());
+        }
     }
 
     if (ctx.orderStep == 0) {
         // DC Operating Point: Q_0 = Q(V_dc), I_{cap, 0} = 0
-        qHistN  = qConverged;
-        qHistNc = qConverged;
+        std::copy(qConverged.begin(), qConverged.begin() + totalNodes, qHistN.begin());
+        std::copy(qConverged.begin(), qConverged.begin() + totalNodes, qHistNc.begin());
         std::fill(iCapHistN.begin(), iCapHistN.end(), 0.0);
-        stateHistN  = nextState;
-        stateHistNc = std::move(nextState);
+        std::copy(nextState.begin(), nextState.begin() + numStates, stateHistN.begin());
+        std::copy(nextState.begin(), nextState.begin() + numStates, stateHistNc.begin());
     } else if (ctx.orderStep == 1) {
         // Akhir sub-langkah 1 (TR Midpoint): simpan Q_{n+gamma} dan state_{n+gamma}
-        qHistNc     = std::move(qConverged);
-        stateHistNc = std::move(nextState);
+        std::copy(qConverged.begin(), qConverged.begin() + totalNodes, qHistNc.begin());
+        std::copy(nextState.begin(), nextState.begin() + numStates, stateHistNc.begin());
     } else {
         // Akhir sub-langkah 2 (BDF2 pada t_{n+1}): hitung I_{cap, n+1} sebelum menimpa qHistN
         const double dt2   = std::max((1.0 - TR_GAMMA) * ctx.dt, 1e-18);
@@ -626,15 +774,15 @@ void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
         constexpr double W_NC = 1.0 / (TR_GAMMA * (2.0 - TR_GAMMA));
         constexpr double W_N  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
 
-        iCapHistN.resize(totalNodes, 0.0);
+        if (iCapHistN.size() < totalNodes) iCapHistN.resize(totalNodes, 0.0);
         for (uint32_t n = 0; n < totalNodes; ++n) {
-            const double qnc = (n < qHistNc.size()) ? qHistNc.at(n) : 0.0;
-            const double qn  = (n < qHistN.size()) ? qHistN.at(n) : 0.0;
-            iCapHistN.at(n)  = alpha * (qConverged.at(n) - W_NC * qnc + W_N * qn);
+            const double qnc = (n < qHistNc.size()) ? qHistNc[n] : 0.0;
+            const double qn  = (n < qHistN.size()) ? qHistN[n] : 0.0;
+            iCapHistN[n]     = alpha * (qConverged[n] - W_NC * qnc + W_N * qn);
         }
 
-        qHistN     = std::move(qConverged);
-        stateHistN = std::move(nextState);
+        std::copy(qConverged.begin(), qConverged.begin() + totalNodes, qHistN.begin());
+        std::copy(nextState.begin(), nextState.begin() + numStates, stateHistN.begin());
     }
 }
 
@@ -923,18 +1071,22 @@ void BsimCmgFet::resetState() {
     std::fill(qHistN.begin(), qHistN.end(), 0.0);
     std::fill(qHistNc.begin(), qHistNc.end(), 0.0);
     std::fill(iCapHistN.begin(), iCapHistN.end(), 0.0);
+    lastEvalTime      = -1.0;
+    lastEvalOrderStep = -1;
+    hasValidEvalCache = false;
 }
 
 void BsimCmgFet::saveCheckpoint() {
-    stateCheckpoint     = stateHistN;
-    qHistNCheckpoint    = qHistN;
-    iCapHistNCheckpoint = iCapHistN;
+    std::copy(stateHistN.begin(), stateHistN.end(), stateCheckpoint.begin());
+    std::copy(qHistN.begin(), qHistN.end(), qHistNCheckpoint.begin());
+    std::copy(iCapHistN.begin(), iCapHistN.end(), iCapHistNCheckpoint.begin());
 }
 
 void BsimCmgFet::restoreCheckpoint() {
-    stateHistN = stateCheckpoint;
-    qHistN     = qHistNCheckpoint;
-    iCapHistN  = iCapHistNCheckpoint;
+    std::copy(stateCheckpoint.begin(), stateCheckpoint.end(), stateHistN.begin());
+    std::copy(qHistNCheckpoint.begin(), qHistNCheckpoint.end(), qHistN.begin());
+    std::copy(iCapHistNCheckpoint.begin(), iCapHistNCheckpoint.end(), iCapHistN.begin());
+    hasValidEvalCache = false;
 }
 
 void BsimCmgFet::setValue(double newVth0) {
@@ -977,7 +1129,8 @@ void BsimCmgFet::evaluatePhase1Physics(double vgs, double vds,
     const double vtTemp    = V_THERMAL_300K * tempRatio;
     const double u0Temp    = params.U0 * std::pow(tempRatio, BEX);
     const double vsatTemp  = params.VSAT * std::pow(tempRatio, VSAT_EXP);
-    const double vth0Temp  = params.VTH0 + TCV * (T - T0);
+    const double baseVth0  = params.isNChannel ? params.VTH0 : std::abs(params.VTH0);
+    const double vth0Temp  = baseVth0 + TCV * (T - T0);
 
     const double Leff = std::max(params.L, 1e-9);
     const double nVt  = std::max(params.NFACTOR, 1.0) * vtTemp;

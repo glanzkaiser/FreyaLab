@@ -377,16 +377,17 @@ ElectroMechanicalResult ElectroMechanicalSolver::solve(
                 res.dispZMm[id] = uzM * 1e3;
                 res.totalDispMm[id] = std::sqrt(uxM * uxM + uyM * uyM + uzM * uzM) * 1e3;
 
-                // Thermo-mechanical + Lorentz + External Mechanical Pressure stress -> von Mises invariant
-                double epsThermalConstraint = cteLocal * dTLocal * (res.isClampedAnchor[id] ? 1.0 : 0.72);
-                double sigmaAxialPa   = (eModPa / std::max(0.2, 1.0 - nu)) * epsThermalConstraint;
+                // Exact 1D/3D Thermo-Elasticity + Euler-Bernoulli Bending -> von Mises invariant
+                // Clamped ends suppress axial thermal expansion (eps_xx = -alpha * dT -> sigma_xx = E * alpha * dT)
+                double epsThermalConstraint = res.isClampedAnchor[id] ? (cteLocal * dTLocal) : 0.0;
+                double sigmaAxialPa   = eModPa * epsThermalConstraint;
                 double sigmaBendingPa = eModPa * std::abs(zNorm * hgtM) * std::abs(thermalCurvature);
                 double sigmaEmPa      = (res.lorentzForceNm3[id] * lenM * lenM) / std::max(8.0 * hgtM, 1e-4);
                 double sigmaPressBend = std::abs(pressurePa) * (0.75 * std::pow(lenM / std::max(hgtM, 1e-4), 2) * archProfile * std::abs(zNorm) + 1.0);
-                double tauShearPa     = 0.5 * std::abs(cteDiff * dTLocal) * eModPa + 0.25 * std::abs(pressurePa) * (2.0 * std::abs(uNorm));
+                double tauShearPa     = 0.5 * std::abs(cteDiff * dTLocal) * eModPa * (res.isClampedAnchor[id] ? 1.0 : 0.0);
 
                 double s1 = sigmaAxialPa + sigmaBendingPa + sigmaEmPa + sigmaPressBend;
-                double s2 = 0.45 * sigmaAxialPa - 0.5 * std::abs(pressurePa);
+                double s2 = -nu * sigmaAxialPa - 0.5 * std::abs(pressurePa);
 
                 double vonMisesPa = std::sqrt(s1 * s1 - s1 * s2 + s2 * s2 + 3.0 * tauShearPa * tauShearPa);
                 double vonMisesMpa = vonMisesPa * 1e-6;

@@ -1172,7 +1172,7 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist(bool reparseFromBuffer) {
                     } else if (sType == SourceType::PWL) {
                         activeStimulus         = StimulusType::PWL_WAVE;
                         g_etAnalysisTypeActive = 1;
-                    } else if (sType == SourceType::AC || vSrc->getAcMagnitude() > 0.0) {
+                    } else if (sType == SourceType::AC) {
                         if (reparseFromBuffer) {
                             activeStimulus         = StimulusType::AC_SINUSOID;
                             g_etAnalysisTypeActive = 2;
@@ -3019,6 +3019,7 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
                         g_etAnalysisTypeActive = 0;
                     } else if (activeStimulus == StimulusType::AC_SINUSOID) {
                         g_etAnalysisTypeActive = 2;
+                        if (stimAcMag <= 0.0f) stimAcMag = 1.0f;
                     } else {
                         g_etAnalysisTypeActive = 1;
                     }
@@ -3252,6 +3253,11 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             float valTemp = static_cast<float>(activeComp.scalarValue);
             if (ImGui::InputFloat("Param Value", &valTemp, 0.1f, 1.0f, "%.3e")) {
                 activeComp.scalarValue = valTemp;
+                if (activeComp.typeStr == "V_Source" &&
+                    activeComp.name == resolveTargetStimulusSource(visualComponents, selectedCompName) &&
+                    activeStimulus == StimulusType::DC_SINGLE) {
+                    stimDcVolt = valTemp;
+                }
                 syncEditorAndRun();
             }
             ImGui::Spacing();

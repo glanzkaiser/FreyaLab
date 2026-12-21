@@ -54,7 +54,7 @@ public:
     // --- Public UI Dashboard and Interaction Execution Tracks ---
     void runInterfaceWorkspace();
     void executeActiveSimulation();
-    void synchronizeVisualsFromNetlist();
+    void synchronizeVisualsFromNetlist(bool reparseFromBuffer = true);
     void regenerateNetlistTextFromVisuals();
     
     void handleCanvasInteraction(float /*mouseX*/, float /*yMouse*/, int /*viewW*/, int /*viewH*/, 
@@ -78,7 +78,8 @@ public:
             : "Direct Left-Looking CSR LU";
     }
 
-    int analysisTypeActive = 1; // 1 = Pulse (TR-BDF2), 2 = AC Sweep (Bode)
+    int analysisTypeActive = 0; // 0 = Pure DC, 1 = Pulse (TR-BDF2), 2 = AC Sweep (Bode)
+
     float zoomLevel = 1.0f;
     float scrollOffsetX = 0.0f;
     float scrollOffsetY = 0.0f;

@@ -5,7 +5,7 @@
 #include <numeric>
 #include <stack>
 #include <utility>
-
+#include <cstdint>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -20,6 +20,35 @@ struct BlockThreadScratch {
     std::vector<int> touchedEpoch;
     std::vector<int> touchedCols;
     std::vector<int> xi;
+    std::vector<int> dfsStack;
+    std::vector<int> dfsChildIdx;
+    std::vector<int> rowToStep;
+
+    // Flat CSC-like scratch pools for input block A (eliminates nested std::vector heap scatter)
+    std::vector<int> colHead;
+    std::vector<int> colCount;
+    std::vector<int> colRowIdx;
+    std::vector<double> colVal;
+    std::vector<std::complex<double>> colVal_c;
+
+    // Flat contiguous pools for L and U columns
+    std::vector<int> lColStart;
+    std::vector<int> lColLen;
+    std::vector<int> lRowPool;
+    std::vector<double> lValPool;
+    std::vector<std::complex<double>> lValPool_c;
+
+    std::vector<int> uColStart;
+    std::vector<int> uColLen;
+    std::vector<int> uRowPool;
+    std::vector<double> uValPool;
+    std::vector<std::complex<double>> uValPool_c;
+
+    // Flat counting-sort buffers for O(nnz) CSR transpose
+    std::vector<int> rowCountsL;
+    std::vector<int> rowCountsU;
+    std::vector<int> rowCursorL;
+    std::vector<int> rowCursorU;
 
     void ensureCapacity(int maxBlockSize) {
         if (static_cast<int>(workX.size()) < maxBlockSize) {
@@ -29,6 +58,30 @@ struct BlockThreadScratch {
             touchedEpoch.assign(maxBlockSize, 0);
             touchedCols.reserve(maxBlockSize);
             xi.assign(maxBlockSize, 0);
+            dfsStack.assign(maxBlockSize, 0);
+            dfsChildIdx.assign(maxBlockSize, 0);
+            rowToStep.assign(maxBlockSize, -1);
+
+            colHead.assign(maxBlockSize + 1, 0);
+            colCount.assign(maxBlockSize, 0);
+
+            lColStart.assign(maxBlockSize, 0);
+            lColLen.assign(maxBlockSize, 0);
+            uColStart.assign(maxBlockSize, 0);
+            uColLen.assign(maxBlockSize, 0);
+
+            rowCountsL.assign(maxBlockSize, 0);
+            rowCountsU.assign(maxBlockSize, 0);
+            rowCursorL.assign(maxBlockSize, 0);
+            rowCursorU.assign(maxBlockSize, 0);
+
+            size_t initPool = static_cast<size_t>(maxBlockSize) * 32;
+            lRowPool.reserve(initPool);
+            lValPool.reserve(initPool);
+            lValPool_c.reserve(initPool);
+            uRowPool.reserve(initPool);
+            uValPool.reserve(initPool);
+            uValPool_c.reserve(initPool);
             epoch = 1;
         }
     }
@@ -152,92 +205,197 @@ std::vector<int> computeBlockAmdOrdering(int blockSize, const std::vector<std::v
         return order;
     }
 
-    // Build symmetrized undirected quotient graph G(|B| + |B|^T)
-    std::vector<std::vector<int>> symAdj(blockSize);
+    // 1. Build flat CSR symmetrized graph once
+    std::vector<int> degCount(blockSize, 0);
     for (int u = 0; u < blockSize; ++u) {
         for (int v : localAdj[u]) {
             if (v != u && v >= 0 && v < blockSize) {
-                symAdj[u].push_back(v);
-                symAdj[v].push_back(u);
+                ++degCount[u];
+                ++degCount[v];
             }
         }
     }
+
+    std::vector<int> adjHead(blockSize + 1, 0);
     for (int u = 0; u < blockSize; ++u) {
-        std::sort(symAdj[u].begin(), symAdj[u].end());
-        symAdj[u].erase(std::unique(symAdj[u].begin(), symAdj[u].end()), symAdj[u].end());
+        adjHead[u + 1] = adjHead[u] + degCount[u];
+    }
+    std::vector<int> adjList(adjHead[blockSize], 0);
+    std::vector<int> cursor = adjHead;
+
+    for (int u = 0; u < blockSize; ++u) {
+        for (int v : localAdj[u]) {
+            if (v != u && v >= 0 && v < blockSize) {
+                adjList[cursor[u]++] = v;
+                adjList[cursor[v]++] = u;
+            }
+        }
     }
 
-    std::vector<bool> eliminated(blockSize, false);
-    std::vector<int> degree(blockSize, 0);
-    std::vector<int> marker(blockSize, -1);
+    std::vector<int> adjLen(blockSize, 0);
+    for (int u = 0; u < blockSize; ++u) {
+        int start = adjHead[u];
+        int end   = adjHead[u + 1];
+        std::sort(adjList.begin() + start, adjList.begin() + end);
+        auto it = std::unique(adjList.begin() + start, adjList.begin() + end);
+        adjLen[u] = static_cast<int>(it - (adjList.begin() + start));
+    }
 
-    // Bucket queue by current approximate degree for O(N) minimum-degree selection
-    std::vector<std::vector<int>> buckets(blockSize);
+    // 2. Quotient graph via pre-reserved flat pools (zero inner-loop heap allocations)
+    const size_t poolReserve = std::max<size_t>(static_cast<size_t>(blockSize) * 32,
+                                                static_cast<size_t>(adjHead[blockSize]) * 8);
+
+    std::vector<int> elemHead(blockSize, -1);
+    std::vector<int> elemLen(blockSize, 0);
+    std::vector<int> elemPool;
+    elemPool.reserve(poolReserve);
+
+    std::vector<int> varElemHead(blockSize, -1);
+    std::vector<int> linkElem;
+    std::vector<int> linkNext;
+    linkElem.reserve(poolReserve);
+    linkNext.reserve(poolReserve);
+
+    std::vector<uint8_t> isEliminated(blockSize, 0);
+    std::vector<uint8_t> elemAbsorbed(blockSize, 0);
+    std::vector<int> degree(blockSize, 0);
+    std::vector<int> marker(blockSize, 0);
+    int markTag = 1;
+
+    // Intrusive doubly-linked bucket queue
+    std::vector<int> bucketHead(blockSize, -1);
+    std::vector<int> bucketNext(blockSize, -1);
+    std::vector<int> bucketPrev(blockSize, -1);
+
+    auto bucketInsert = [&](int u, int d) {
+        bucketPrev[u] = -1;
+        bucketNext[u] = bucketHead[d];
+        if (bucketHead[d] != -1) bucketPrev[bucketHead[d]] = u;
+        bucketHead[d] = u;
+    };
+    auto bucketRemove = [&](int u, int d) {
+        int p = bucketPrev[u];
+        int nx = bucketNext[u];
+        if (p != -1) bucketNext[p] = nx;
+        else bucketHead[d] = nx;
+        if (nx != -1) bucketPrev[nx] = p;
+    };
+
     int minDeg = blockSize;
     for (int u = 0; u < blockSize; ++u) {
-        degree[u] = static_cast<int>(symAdj[u].size());
-        buckets[degree[u]].push_back(u);
-        minDeg = std::min(minDeg, degree[u]);
+        int d = std::min(blockSize - 1, adjLen[u]);
+        degree[u] = d;
+        bucketInsert(u, d);
+        minDeg = std::min(minDeg, d);
     }
 
+    std::vector<int> cliqueVars;
+    cliqueVars.reserve(blockSize);
+
     for (int step = 0; step < blockSize; ++step) {
-        int pivot = -1;
-        while (minDeg < blockSize) {
-            while (!buckets[minDeg].empty()) {
-                int cand = buckets[minDeg].back();
-                buckets[minDeg].pop_back();
-                if (!eliminated[cand] && degree[cand] == minDeg) {
-                    pivot = cand;
-                    break;
-                }
-            }
-            if (pivot != -1) break;
+        while (minDeg < blockSize && bucketHead[minDeg] == -1) {
             ++minDeg;
         }
-
+        int pivot = (minDeg < blockSize) ? bucketHead[minDeg] : -1;
         if (pivot == -1) {
             for (int u = 0; u < blockSize; ++u) {
-                if (!eliminated[u]) { pivot = u; break; }
+                if (!isEliminated[u]) { pivot = u; break; }
             }
         }
 
-        eliminated[pivot] = true;
+        bucketRemove(pivot, degree[pivot]);
+        isEliminated[pivot] = 1;
         order.push_back(pivot);
 
-        // Collect active neighbors of pivot to form fill-in clique
-        std::vector<int> neighbors;
-        for (int nb : symAdj[pivot]) {
-            if (!eliminated[nb]) {
-                neighbors.push_back(nb);
+        ++markTag;
+        cliqueVars.clear();
+
+        int pStart = adjHead[pivot];
+        int pEnd   = pStart + adjLen[pivot];
+        for (int idx = pStart; idx < pEnd; ++idx) {
+            int v = adjList[idx];
+            if (!isEliminated[v] && marker[v] != markTag) {
+                marker[v] = markTag;
+                cliqueVars.push_back(v);
             }
         }
 
-        // Update neighbor adjacency & approximate external degrees
-        for (size_t i = 0; i < neighbors.size(); ++i) {
-            int u = neighbors[i];
-            int epochTag = step * blockSize + static_cast<int>(i);
-
-            std::vector<int> newNeighbors;
-            newNeighbors.reserve(symAdj[u].size() + neighbors.size());
-
-            for (int w : symAdj[u]) {
-                if (!eliminated[w] && marker[w] != epochTag) {
-                    marker[w] = epochTag;
-                    newNeighbors.push_back(w);
+        for (int ptr = varElemHead[pivot]; ptr != -1; ptr = linkNext[ptr]) {
+            int e = linkElem[ptr];
+            if (elemAbsorbed[e]) continue;
+            elemAbsorbed[e] = 1;
+            int eStart = elemHead[e];
+            int eEnd   = eStart + elemLen[e];
+            for (int idx = eStart; idx < eEnd; ++idx) {
+                int v = elemPool[idx];
+                if (!isEliminated[v] && marker[v] != markTag) {
+                    marker[v] = markTag;
+                    cliqueVars.push_back(v);
                 }
             }
-            for (int w : neighbors) {
-                if (w != u && !eliminated[w] && marker[w] != epochTag) {
-                    marker[w] = epochTag;
-                    newNeighbors.push_back(w);
+        }
+        adjLen[pivot] = 0;
+        varElemHead[pivot] = -1;
+
+        elemHead[pivot] = static_cast<int>(elemPool.size());
+        elemLen[pivot]  = static_cast<int>(cliqueVars.size());
+        elemPool.insert(elemPool.end(), cliqueVars.begin(), cliqueVars.end());
+
+        for (int u : cliqueVars) {
+            int linkIdx = static_cast<int>(linkElem.size());
+            linkElem.push_back(pivot);
+            linkNext.push_back(varElemHead[u]);
+            varElemHead[u] = linkIdx;
+
+            ++markTag;
+            marker[u] = markTag;
+            int approxDeg = 0;
+
+            int uStart = adjHead[u];
+            int uEnd   = uStart + adjLen[u];
+            int writeIdx = uStart;
+            for (int idx = uStart; idx < uEnd; ++idx) {
+                int v = adjList[idx];
+                if (!isEliminated[v]) {
+                    adjList[writeIdx++] = v;
+                    if (marker[v] != markTag) {
+                        marker[v] = markTag;
+                        ++approxDeg;
+                    }
                 }
             }
+            adjLen[u] = writeIdx - uStart;
 
-            symAdj[u] = std::move(newNeighbors);
-            int newDeg = std::min(blockSize - 1, static_cast<int>(symAdj[u].size()));
-            degree[u] = newDeg;
-            buckets[newDeg].push_back(u);
-            if (newDeg < minDeg) minDeg = newDeg;
+            int prevPtr = -1;
+            int ptr = varElemHead[u];
+            while (ptr != -1) {
+                int e = linkElem[ptr];
+                int nextPtr = linkNext[ptr];
+                if (elemAbsorbed[e]) {
+                    if (prevPtr == -1) varElemHead[u] = nextPtr;
+                    else linkNext[prevPtr] = nextPtr;
+                } else {
+                    prevPtr = ptr;
+                    int eStart = elemHead[e];
+                    int eEnd   = eStart + elemLen[e];
+                    for (int idx = eStart; idx < eEnd; ++idx) {
+                        int v = elemPool[idx];
+                        if (!isEliminated[v] && marker[v] != markTag) {
+                            marker[v] = markTag;
+                            ++approxDeg;
+                        }
+                    }
+                }
+                ptr = nextPtr;
+            }
+
+            int newDeg = std::min(blockSize - 1, approxDeg);
+            if (newDeg != degree[u]) {
+                bucketRemove(u, degree[u]);
+                degree[u] = newDeg;
+                bucketInsert(u, newDeg);
+                if (newDeg < minDeg) minDeg = newDeg;
+            }
         }
     }
 
@@ -245,21 +403,48 @@ std::vector<int> computeBlockAmdOrdering(int blockSize, const std::vector<std::v
 }
 
 // Sparse topological DFS over previously factored L columns (column-oriented Gilbert-Peierls)
-void blockReachDfsCol(int j,
-                      const std::vector<std::vector<int>>& lRows,
-                      std::vector<int>& visitedEpoch,
-                      int epoch,
-                      std::vector<int>& xi,
-                      int& top) {
-    visitedEpoch[j] = epoch;
-    for (int row : lRows[j]) {
-        if (visitedEpoch[row] != epoch) {
-            blockReachDfsCol(row, lRows, visitedEpoch, epoch, xi, top);
+inline void blockReachIterative(int startStep,
+                                const std::vector<int>& lColStart,
+                                const std::vector<int>& lColLen,
+                                const std::vector<int>& lRowPool,
+                                const std::vector<int>& rowToStep,
+                                std::vector<int>& visitedEpoch,
+                                int epoch,
+                                std::vector<int>& dfsStack,
+                                std::vector<int>& dfsChildIdx,
+                                std::vector<int>& xi,
+                                int& top) {
+    int sp = 0;
+    visitedEpoch[startStep] = epoch;
+    dfsStack[0] = startStep;
+    dfsChildIdx[0] = 0;
+
+    while (sp >= 0) {
+        int j = dfsStack[sp];
+        int len = lColLen[j];
+        int base = lColStart[j];
+        int& p = dfsChildIdx[sp];
+
+        bool pushed = false;
+        while (p < len) {
+            int row = lRowPool[base + p];
+            ++p;
+            int nextStep = rowToStep[row];
+            if (nextStep != -1 && visitedEpoch[nextStep] != epoch) {
+                visitedEpoch[nextStep] = epoch;
+                ++sp;
+                dfsStack[sp] = nextStep;
+                dfsChildIdx[sp] = 0;
+                pushed = true;
+                break;
+            }
+        }
+        if (!pushed) {
+            xi[--top] = j;
+            --sp;
         }
     }
-    xi[--top] = j;
 }
-
 
 } // namespace
 
@@ -314,18 +499,24 @@ KluSymbolicContext KluSolver::analyzeSymbolic(const CsrMatrix& pattern) {
     int cursor = 0;
     sym.maxBlockSize = 1;
 
+    // Reusable buffers across all BTF blocks (avoids O(N) allocation per block)
+    std::vector<int> globalToLocal(n, -1);
+    std::vector<std::vector<int>> localAdj;
+
     for (const auto& scc : sccs) {
         int bSize = static_cast<int>(scc.size());
         sym.maxBlockSize = std::max(sym.maxBlockSize, bSize);
 
         // Map local block nodes to compute fill-reducing AMD ordering
-        std::vector<int> globalToLocal(n, -1);
         for (int i = 0; i < bSize; ++i) {
             globalToLocal[scc[i]] = i;
         }
 
-        std::vector<std::vector<int>> localAdj(bSize);
+        if (static_cast<int>(localAdj.size()) < bSize) {
+            localAdj.resize(bSize);
+        }
         for (int i = 0; i < bSize; ++i) {
+            localAdj[i].clear();
             int u = scc[i];
             for (int v : directedAdj[u]) {
                 int lv = globalToLocal[v];
@@ -333,6 +524,11 @@ KluSymbolicContext KluSolver::analyzeSymbolic(const CsrMatrix& pattern) {
                     localAdj[i].push_back(lv);
                 }
             }
+        }
+
+        // Reset only the entries touched by this block so globalToLocal stays all -1
+        for (int i = 0; i < bSize; ++i) {
+            globalToLocal[scc[i]] = -1;
         }
 
         // Step 3: AMD ordering inside this BTF diagonal block
@@ -379,11 +575,13 @@ KluSymbolicContext KluSolver::analyzeSymbolic(const CsrMatrix& pattern) {
     sym.offDiagUpper.colIndices.clear();
     sym.offDiagUpper.values.clear();
 
+    std::vector<int> upperCols;
     for (int btfRow = 0; btfRow < n; ++btfRow) {
         int origRow = sym.rowPerm[btfRow];
         int myBlock = vertToBlock[btfRow];
 
-        std::vector<int> upperCols;
+        upperCols.clear();
+
         int start = pattern.rowPointers[origRow];
         int end   = pattern.rowPointers[origRow + 1];
         for (int idx = start; idx < end; ++idx) {
@@ -433,17 +631,27 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
     std::fill(sym.offDiagUpper.values.begin(), sym.offDiagUpper.values.end(), 0.0);
     const int numBlocks = static_cast<int>(sym.blocks.size());
 
-    std::vector<int> vertToBlock(n, 0);
-    for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
-        const auto& blk = sym.blocks[bIdx];
-        for (int k = 0; k < blk.size; ++k) {
-            vertToBlock[blk.startIdx + k] = bIdx;
+    // Cache vertToBlock across NR iterations for the active symbolic context
+    static const KluSymbolicContext* cachedSymPtr = nullptr;
+    static int cachedN = -1;
+    static int cachedNumBlocks = -1;
+    static std::vector<int> vertToBlock;
+
+    if (cachedSymPtr != &sym || cachedN != n || cachedNumBlocks != numBlocks || static_cast<int>(vertToBlock.size()) != n) {
+        vertToBlock.resize(n);
+        for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
+            const auto& blk = sym.blocks[bIdx];
+            std::fill(vertToBlock.begin() + blk.startIdx, vertToBlock.begin() + blk.startIdx + blk.size, bIdx);
         }
+        cachedSymPtr = &sym;
+        cachedN = n;
+        cachedNumBlocks = numBlocks;
     }
 
     const int maxBlkSz = sym.maxBlockSize;
 
-    #pragma omp parallel for schedule(dynamic, 1) if(numBlocks >= 16 && n >= 300)
+    // Static OpenMP scheduling only when blocks are large enough to amortize thread overhead
+    #pragma omp parallel for schedule(static) if(numBlocks >= 64 && maxBlkSz >= 128 && n >= 4096)
     for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
         thread_local BlockThreadScratch scratch;
         scratch.ensureCapacity(maxBlkSz);
@@ -491,8 +699,40 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
 
         // General multi-node BTF block sparse column-oriented left-looking LU with Partial Pivoting
         constexpr double PIVOT_TOL = 0.1;
+        auto& rowToStep = scratch.rowToStep;
 
-        std::vector<std::vector<std::pair<int, double>>> colEntries(bSize);
+        // Pass 1: Count entries per local column in flat array
+        std::fill(scratch.colCount.begin(), scratch.colCount.begin() + bSize, 0);
+        std::fill(rowToStep.begin(), rowToStep.begin() + bSize, -1);
+
+        for (int localRow = 0; localRow < bSize; ++localRow) {
+            int btfRow = bStart + localRow;
+            int origRow = sym.rowPerm[btfRow];
+            int rStart = A.rowPointers[origRow];
+            int rEnd   = A.rowPointers[origRow + 1];
+
+            for (int idx = rStart; idx < rEnd; ++idx) {
+                int btfCol = sym.invColPerm[A.colIndices[idx]];
+                if (btfCol >= bStart && btfCol < bStart + bSize) {
+                    scratch.colCount[btfCol - bStart]++;
+                }
+            }
+        }
+
+        scratch.colHead[0] = 0;
+        for (int c = 0; c < bSize; ++c) {
+            scratch.colHead[c + 1] = scratch.colHead[c] + scratch.colCount[c];
+            scratch.colCount[c] = scratch.colHead[c];
+        }
+        int totalBlockNnz = scratch.colHead[bSize];
+        if (static_cast<int>(scratch.colRowIdx.size()) < totalBlockNnz) {
+            scratch.colRowIdx.resize(totalBlockNnz);
+        }
+        if (static_cast<int>(scratch.colVal.size()) < totalBlockNnz) {
+            scratch.colVal.resize(totalBlockNnz);
+        }
+
+        // Pass 2: Scatter block entries into contiguous flat CSC arrays + update offDiagUpper
         for (int localRow = 0; localRow < bSize; ++localRow) {
             int btfRow = bStart + localRow;
             int origRow = sym.rowPerm[btfRow];
@@ -507,8 +747,9 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                 double val = A.values[idx];
 
                 if (btfCol >= bStart && btfCol < bStart + bSize) {
-                    int localCol = btfCol - bStart;
-                    colEntries[localCol].push_back({localRow, val});
+                    int pos = scratch.colCount[btfCol - bStart]++;
+                    scratch.colRowIdx[pos] = localRow;
+                    scratch.colVal[pos] = val;
                 } else if (vertToBlock[btfCol] > bIdx) {
                     auto it = std::lower_bound(sym.offDiagUpper.colIndices.begin() + offStart,
                                                sym.offDiagUpper.colIndices.begin() + offEnd,
@@ -520,16 +761,17 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
             }
         }
 
-        std::vector<std::vector<int>> lRows(bSize), uRows(bSize);
-        std::vector<std::vector<double>> lVals(bSize), uVals(bSize);
-        std::vector<int> rowToStep(bSize, -1);
+        scratch.lRowPool.clear();
+        scratch.lValPool.clear();
+        scratch.uRowPool.clear();
+        scratch.uValPool.clear();
         blk.localPivotRow.resize(bSize);
 
         for (int k = 0; k < bSize; ++k) {
             int epoch = ++scratch.epoch;
             if (epoch >= 1000000000) {
-                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.end(), 0);
-                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.end(), 0);
+                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.begin() + bSize, 0);
+                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.begin() + bSize, 0);
                 scratch.epoch = 1;
                 epoch = 1;
             }
@@ -546,12 +788,16 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                 }
             };
 
-            for (const auto& entry : colEntries[k]) {
-                int r = entry.first;
-                markAndAccumulate(r, entry.second);
+            int cStart = scratch.colHead[k];
+            int cEnd   = scratch.colHead[k + 1];
+            for (int idx = cStart; idx < cEnd; ++idx) {
+                int r = scratch.colRowIdx[idx];
+                markAndAccumulate(r, scratch.colVal[idx]);
                 int step = rowToStep[r];
                 if (step != -1 && scratch.visitedEpoch[step] != epoch) {
-                    blockReachDfsCol(step, lRows, scratch.visitedEpoch, epoch, scratch.xi, top);
+                    blockReachIterative(step, scratch.lColStart, scratch.lColLen, scratch.lRowPool,
+                                        rowToStep, scratch.visitedEpoch, epoch,
+                                        scratch.dfsStack, scratch.dfsChildIdx, scratch.xi, top);
                 }
             }
 
@@ -561,8 +807,10 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                 double xj = (scratch.touchedEpoch[pivRow] == epoch) ? scratch.workX[pivRow] : 0.0;
 
                 if (std::abs(xj) > 1e-18) {
-                    for (size_t p = 0; p < lRows[j].size(); ++p) {
-                        markAndAccumulate(lRows[j][p], -xj * lVals[j][p]);
+                    int lBase = scratch.lColStart[j];
+                    int lEnd  = lBase + scratch.lColLen[j];
+                    for (int p = lBase; p < lEnd; ++p) {
+                        markAndAccumulate(scratch.lRowPool[p], -xj * scratch.lValPool[p]);
                     }
                 }
             }
@@ -603,64 +851,88 @@ bool KluSolver::factorizeNumeric(const CsrMatrix& A, KluSymbolicContext& sym) {
                 pivotVal = (pivotVal < 0.0) ? -1e-14 : 1e-14;
             }
             blk.diagU[k] = pivotVal;
+            const double invPivot = 1.0 / pivotVal;
+
+            int lStartPos = static_cast<int>(scratch.lRowPool.size());
+            int uStartPos = static_cast<int>(scratch.uRowPool.size());
 
             for (int r : scratch.touchedCols) {
                 double val = scratch.workX[r];
                 if (r != bestRow && std::abs(val) > 1e-18) {
                     int step = rowToStep[r];
                     if (step != -1 && step < k) {
-                        uRows[k].push_back(step);
-                        uVals[k].push_back(val);
+                        scratch.uRowPool.push_back(step);
+                        scratch.uValPool.push_back(val);
                     } else if (step == -1) {
-                        lRows[k].push_back(r);
-                        lVals[k].push_back(val / pivotVal);
+                        scratch.lRowPool.push_back(r);
+                        scratch.lValPool.push_back(val * invPivot);
                     }
                 }
                 scratch.workX[r] = 0.0;
             }
+
+            scratch.lColStart[k] = lStartPos;
+            scratch.lColLen[k]   = static_cast<int>(scratch.lRowPool.size()) - lStartPos;
+            scratch.uColStart[k] = uStartPos;
+            scratch.uColLen[k]   = static_cast<int>(scratch.uRowPool.size()) - uStartPos;
         }
 
-        std::vector<std::vector<std::pair<int, double>>> rowL(bSize), rowU(bSize);
-        for (int col = 0; col < bSize; ++col) {
-            for (size_t p = 0; p < lRows[col].size(); ++p) {
-                int pivStepRow = rowToStep[lRows[col][p]];
-                rowL[pivStepRow].push_back({col, lVals[col][p]});
-            }
-            for (size_t p = 0; p < uRows[col].size(); ++p) {
-                int pivStepRow = uRows[col][p];
-                rowU[pivStepRow].push_back({col, uVals[col][p]});
-            }
+        // Direct O(nnz) Counting-Sort Transpose into blk.L and blk.U (CsrMatrix)
+        std::fill(scratch.rowCountsL.begin(), scratch.rowCountsL.begin() + bSize, 0);
+        std::fill(scratch.rowCountsU.begin(), scratch.rowCountsU.begin() + bSize, 0);
+
+        const size_t totalBlockL = scratch.lRowPool.size();
+        for (size_t p = 0; p < totalBlockL; ++p) {
+            int pivStepRow = rowToStep[scratch.lRowPool[p]];
+            scratch.lRowPool[p] = pivStepRow;
+            scratch.rowCountsL[pivStepRow]++;
+        }
+
+        const size_t totalBlockU = scratch.uRowPool.size();
+        for (size_t p = 0; p < totalBlockU; ++p) {
+            scratch.rowCountsU[scratch.uRowPool[p]]++;
         }
 
         blk.L.numRows = bSize;
-        blk.L.rowPointers.assign(bSize + 1, 0);
-        blk.L.colIndices.clear();
-        blk.L.values.clear();
+        blk.L.rowPointers.resize(bSize + 1);
+        blk.L.rowPointers[0] = 0;
 
         blk.U.numRows = bSize;
-        blk.U.rowPointers.assign(bSize + 1, 0);
-        blk.U.colIndices.clear();
-        blk.U.values.clear();
+        blk.U.rowPointers.resize(bSize + 1);
+        blk.U.rowPointers[0] = 0;
 
         for (int i = 0; i < bSize; ++i) {
-            std::sort(rowL[i].begin(), rowL[i].end());
-            for (const auto& kv : rowL[i]) {
-                blk.L.colIndices.push_back(kv.first);
-                blk.L.values.push_back(kv.second);
-            }
-            blk.L.rowPointers[i + 1] = static_cast<int>(blk.L.colIndices.size());
+            blk.L.rowPointers[i + 1] = blk.L.rowPointers[i] + scratch.rowCountsL[i];
+            blk.U.rowPointers[i + 1] = blk.U.rowPointers[i] + scratch.rowCountsU[i];
+            scratch.rowCursorL[i] = blk.L.rowPointers[i];
+            scratch.rowCursorU[i] = blk.U.rowPointers[i];
+        }
 
-            std::sort(rowU[i].begin(), rowU[i].end());
-            for (const auto& kv : rowU[i]) {
-                blk.U.colIndices.push_back(kv.first);
-                blk.U.values.push_back(kv.second);
+        blk.L.colIndices.resize(totalBlockL);
+        blk.L.values.resize(totalBlockL);
+        blk.U.colIndices.resize(totalBlockU);
+        blk.U.values.resize(totalBlockU);
+
+        for (int col = 0; col < bSize; ++col) {
+            int lEnd = scratch.lColStart[col] + scratch.lColLen[col];
+            for (int p = scratch.lColStart[col]; p < lEnd; ++p) {
+                int dst = scratch.rowCursorL[scratch.lRowPool[p]]++;
+                blk.L.colIndices[dst] = col;
+                blk.L.values[dst]     = scratch.lValPool[p];
             }
-            blk.U.rowPointers[i + 1] = static_cast<int>(blk.U.colIndices.size());
+
+            int uEnd = scratch.uColStart[col] + scratch.uColLen[col];
+            for (int p = scratch.uColStart[col]; p < uEnd; ++p) {
+                int dst = scratch.rowCursorU[scratch.uRowPool[p]]++;
+                blk.U.colIndices[dst] = col;
+                blk.U.values[dst]     = scratch.uValPool[p];
+            }
         }
     }
 
     return true;
 }
+
 
 // ============================================================================
 // KLU REAL BLOCK SUBSTITUTION SOLVE
@@ -707,7 +979,6 @@ std::vector<double> KluSolver::solveNumeric(KluSymbolicContext& sym, const std::
             sym.btfSol[bStart + i] = sym.btfRhs[bStart + pivRow] - sum;
         }
 
-
         for (int i = bSize - 1; i >= 0; --i) {
             double sum = 0.0;
             int uStart = blk.U.rowPointers[i];
@@ -731,10 +1002,10 @@ std::vector<double> KluSolver::solveNumeric(KluSymbolicContext& sym, const std::
 // ============================================================================
 
 bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicContext& sym) {
-    int n = sym.n;
+    const int n = sym.n;
     if (!sym.isAnalyzed || n != A.numRows || n <= 0) return false;
 
-    // 1. Inisialisasi lazy workspace kompleks jika belum dialokasikan
+    // 1. Lazy initialization of complex workspaces if not yet allocated
     if (static_cast<int>(sym.offDiagUpper_c.values.size()) != static_cast<int>(sym.offDiagUpper.colIndices.size())) {
         sym.offDiagUpper_c.initializeFromPattern(sym.offDiagUpper);
         sym.workX_c.assign(sym.maxBlockSize, std::complex<double>(0.0, 0.0));
@@ -743,85 +1014,85 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
     }
 
     std::fill(sym.offDiagUpper_c.values.begin(), sym.offDiagUpper_c.values.end(), std::complex<double>(0.0, 0.0));
-
-    // Pemetaan indeks BTF global ke indeks blok BTF
-    std::vector<int> vertToBlock(n, 0);
-    for (int bIdx = 0; bIdx < static_cast<int>(sym.blocks.size()); ++bIdx) {
-        const auto& blk = sym.blocks[bIdx];
-        for (int k = 0; k < blk.size; ++k) {
-            vertToBlock[blk.startIdx + k] = bIdx;
-        }
-    }
-
-    // 2. Ekstraksi seluruh blok BTF dan off-diagonal upper secara column-oriented
-    //    Struktur per blok: blockCols[bIdx][amdCol] berisi pasangan (amdRow, val)
-    struct EntryC {
-        int row;
-        std::complex<double> val;
-    };
-    std::vector<std::vector<std::vector<EntryC>>> blockCols(sym.blocks.size());
-    for (int bIdx = 0; bIdx < static_cast<int>(sym.blocks.size()); ++bIdx) {
-        blockCols[bIdx].resize(sym.blocks[bIdx].size);
-    }
-
-    for (int origRow = 0; origRow < n; ++origRow) {
-        int btfRow = sym.invRowPerm[origRow];
-        int rBlk   = vertToBlock[btfRow];
-
-        int rStart   = A.rowPointers[origRow];
-        int rEnd     = A.rowPointers[origRow + 1];
-        int offStart = sym.offDiagUpper_c.rowPointers[btfRow];
-        int offEnd   = sym.offDiagUpper_c.rowPointers[btfRow + 1];
-
-        for (int idx = rStart; idx < rEnd; ++idx) {
-            int btfCol = sym.invColPerm[A.colIndices[idx]];
-            int cBlk   = vertToBlock[btfCol];
-            std::complex<double> val = A.values[idx];
-
-            if (rBlk == cBlk) {
-                const auto& blk = sym.blocks[rBlk];
-                int localRow = btfRow - blk.startIdx;
-                int localCol = btfCol - blk.startIdx;
-                blockCols[rBlk][localCol].push_back({localRow, val});
-            } else if (cBlk > rBlk) {
-                auto it = std::lower_bound(sym.offDiagUpper_c.colIndices.begin() + offStart,
-                                           sym.offDiagUpper_c.colIndices.begin() + offEnd,
-                                           btfCol);
-                if (it != sym.offDiagUpper_c.colIndices.begin() + offEnd && *it == btfCol) {
-                    sym.offDiagUpper_c.values[it - sym.offDiagUpper_c.colIndices.begin()] = val;
-                }
-            }
-        }
-    }
-
-    // 3. Faktorisasi LU Column-Oriented Gilbert-Peierls per Blok BTF
     const int numBlocks = static_cast<int>(sym.blocks.size());
-    const int maxBlkSz  = sym.maxBlockSize;
 
-    #pragma omp parallel for schedule(dynamic, 1) if(numBlocks >= 16 && n >= 300)
+    // Cache global BTF index -> BTF block index mapping across frequency sweeps
+    static const KluSymbolicContext* cachedSymPtrC = nullptr;
+    static int cachedNC = -1;
+    static int cachedNumBlocksC = -1;
+    static std::vector<int> vertToBlock;
+
+    if (cachedSymPtrC != &sym || cachedNC != n || cachedNumBlocksC != numBlocks || static_cast<int>(vertToBlock.size()) != n) {
+        vertToBlock.resize(n);
+        for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
+            const auto& blk = sym.blocks[bIdx];
+            std::fill(vertToBlock.begin() + blk.startIdx, vertToBlock.begin() + blk.startIdx + blk.size, bIdx);
+        }
+        cachedSymPtrC = &sym;
+        cachedNC = n;
+        cachedNumBlocksC = numBlocks;
+    }
+
+    const int maxBlkSz = sym.maxBlockSize;
+    const int* __restrict__ aRp = A.rowPointers.data();
+    const int* __restrict__ aCi = A.colIndices.data();
+    const std::complex<double>* __restrict__ aVal = A.values.data();
+
+    const int* __restrict__ offRp = sym.offDiagUpper_c.rowPointers.data();
+    const int* __restrict__ offCi = sym.offDiagUpper_c.colIndices.data();
+    std::complex<double>* __restrict__ offVal = sym.offDiagUpper_c.values.data();
+
+    const int* __restrict__ rowPerm = sym.rowPerm.data();
+    const int* __restrict__ colPerm = sym.colPerm.data();
+    const int* __restrict__ invColPerm = sym.invColPerm.data();
+    const int* __restrict__ v2b = vertToBlock.data();
+
+    // 2. Column-oriented Gilbert-Peierls LU factorization per BTF block (zero inner-loop allocations)
+    #pragma omp parallel for schedule(static) if(numBlocks >= 64 && maxBlkSz >= 128 && n >= 4096)
     for (int bIdx = 0; bIdx < numBlocks; ++bIdx) {
         thread_local BlockThreadScratch scratch;
         scratch.ensureCapacity(maxBlkSz);
 
         auto& blk = sym.blocks[bIdx];
-        int bSize = blk.size;    
+        const int bStart = blk.startIdx;
+        const int bSize  = blk.size;
 
-        blk.diagU_c.assign(bSize, std::complex<double>(1.0, 0.0));
+        blk.diagU_c.resize(bSize);
         blk.localPivotRow.resize(bSize);
-        for (int i = 0; i < bSize; ++i) {
-            blk.localPivotRow[i] = i;
-        }
 
-        // Kasus khusus blok skalar 1x1
+        // Fast O(1) path for 1x1 scalar BTF blocks
         if (bSize == 1) {
+            const int origRow = rowPerm[bStart];
+            const int targetOrigCol = colPerm[bStart];
             std::complex<double> diagVal(0.0, 0.0);
-            for (const auto& entry : blockCols[bIdx][0]) {
-                diagVal += entry.val;
+
+            const int rStart = aRp[origRow];
+            const int rEnd   = aRp[origRow + 1];
+            const int offPtr = offRp[bStart];
+            const int offEnd = offRp[bStart + 1];
+
+            for (int idx = rStart; idx < rEnd; ++idx) {
+                const int origCol = aCi[idx];
+                const std::complex<double> val = aVal[idx];
+                if (origCol == targetOrigCol) {
+                    diagVal = val;
+                } else {
+                    const int btfCol = invColPerm[origCol];
+                    if (v2b[btfCol] > bIdx) {
+                        const int* it = std::lower_bound(offCi + offPtr, offCi + offEnd, btfCol);
+                        if (it != offCi + offEnd && *it == btfCol) {
+                            offVal[it - offCi] = val;
+                        }
+                    }
+                }
             }
+
             if (std::abs(diagVal) < 1e-14) {
-                diagVal = (diagVal.real() < 0.0) ? std::complex<double>(-1e-14, 0.0) : std::complex<double>(1e-14, 0.0);
+                diagVal = (diagVal.real() < 0.0) ? std::complex<double>(-1e-14, 0.0)
+                                                 : std::complex<double>(1e-14, 0.0);
             }
             blk.diagU_c[0] = diagVal;
+            blk.localPivotRow[0] = 0;
             blk.L_c.numRows = 1;
             blk.L_c.rowPointers = {0, 0};
             blk.L_c.colIndices.clear();
@@ -833,22 +1104,80 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
             continue;
         }
 
-        // lRows[j] menyimpan indeks baris (sudah ter-pivot) untuk kolom j dari L
-        std::vector<std::vector<int>> lRows(bSize), uRows(bSize);
-        std::vector<std::vector<std::complex<double>>> lVals(bSize), uVals(bSize);
+        auto& rowToStep = scratch.rowToStep;
 
-        // Permutasi pivot dinamis: rowToStep[origAmdRow] = langkah eliminasi k
-        std::vector<int> rowToStep(bSize, -1);
+        // Pass 1: Count entries per local column in flat array
+        std::fill(scratch.colCount.begin(), scratch.colCount.begin() + bSize, 0);
+        std::fill(rowToStep.begin(), rowToStep.begin() + bSize, -1);
+
+        for (int localRow = 0; localRow < bSize; ++localRow) {
+            const int btfRow  = bStart + localRow;
+            const int origRow = rowPerm[btfRow];
+            const int rStart  = aRp[origRow];
+            const int rEnd    = aRp[origRow + 1];
+
+            for (int idx = rStart; idx < rEnd; ++idx) {
+                const int btfCol = invColPerm[aCi[idx]];
+                if (btfCol >= bStart && btfCol < bStart + bSize) {
+                    scratch.colCount[btfCol - bStart]++;
+                }
+            }
+        }
+
+        scratch.colHead[0] = 0;
+        for (int c = 0; c < bSize; ++c) {
+            scratch.colHead[c + 1] = scratch.colHead[c] + scratch.colCount[c];
+            scratch.colCount[c] = scratch.colHead[c];
+            blk.localPivotRow[c] = c;
+        }
+        const int totalBlockNnz = scratch.colHead[bSize];
+        if (static_cast<int>(scratch.colRowIdx.size()) < totalBlockNnz) {
+            scratch.colRowIdx.resize(totalBlockNnz);
+        }
+        if (static_cast<int>(scratch.colVal_c.size()) < totalBlockNnz) {
+            scratch.colVal_c.resize(totalBlockNnz);
+        }
+
+        // Pass 2: Extract local block columns and upper off-diagonal entries directly
+        for (int localRow = 0; localRow < bSize; ++localRow) {
+            const int btfRow  = bStart + localRow;
+            const int origRow = rowPerm[btfRow];
+
+            const int rStart   = aRp[origRow];
+            const int rEnd     = aRp[origRow + 1];
+            const int offStart = offRp[btfRow];
+            const int offEnd   = offRp[btfRow + 1];
+
+            for (int idx = rStart; idx < rEnd; ++idx) {
+                const int btfCol = invColPerm[aCi[idx]];
+                const std::complex<double> val = aVal[idx];
+
+                if (btfCol >= bStart && btfCol < bStart + bSize) {
+                    const int pos = scratch.colCount[btfCol - bStart]++;
+                    scratch.colRowIdx[pos] = localRow;
+                    scratch.colVal_c[pos]  = val;
+                } else if (v2b[btfCol] > bIdx) {
+                    const int* it = std::lower_bound(offCi + offStart, offCi + offEnd, btfCol);
+                    if (it != offCi + offEnd && *it == btfCol) {
+                        offVal[it - offCi] = val;
+                    }
+                }
+            }
+        }
+
+        scratch.lRowPool.clear();
+        scratch.lValPool_c.clear();
+        scratch.uRowPool.clear();
+        scratch.uValPool_c.clear();
 
         for (int k = 0; k < bSize; ++k) {
             int epoch = ++scratch.epoch;
             if (epoch >= 1000000000) {
-                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.end(), 0);
-                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.end(), 0);
+                std::fill(scratch.visitedEpoch.begin(), scratch.visitedEpoch.begin() + bSize, 0);
+                std::fill(scratch.touchedEpoch.begin(), scratch.touchedEpoch.begin() + bSize, 0);
                 scratch.epoch = 1;
                 epoch = 1;
             }
-
             int top = bSize;
             scratch.touchedCols.clear();
 
@@ -862,35 +1191,44 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
                 }
             };
 
-            // Scatter kolom ke-k dari A ke dalam workspace workX_c
-            for (const auto& entry : blockCols[bIdx][k]) {
-                int r = entry.row;
-                markAndAccumulate(r, entry.val);
+            const int cStart = scratch.colHead[k];
+            const int cEnd   = scratch.colHead[k + 1];
+            for (int idx = cStart; idx < cEnd; ++idx) {
+                const int r = scratch.colRowIdx[idx];
+                markAndAccumulate(r, scratch.colVal_c[idx]);
 
-                // Jika baris r sudah dipivot pada langkah j < k, telusuri reachability kolom L
-                int j = rowToStep[r];
+                const int j = rowToStep[r];
                 if (j != -1 && scratch.visitedEpoch[j] != epoch) {
-                    blockReachDfsCol(j, lRows, scratch.visitedEpoch, epoch, scratch.xi, top);
+                    blockReachIterative(j, scratch.lColStart, scratch.lColLen, scratch.lRowPool,
+                                        rowToStep, scratch.visitedEpoch, epoch,
+                                        scratch.dfsStack, scratch.dfsChildIdx, scratch.xi, top);
                 }
             }
 
-            // Triangular solve L * u_k = a_k sesuai urutan topologis dari stack xi
+            const int uStartPos = static_cast<int>(scratch.uRowPool.size());
+
+            // Triangular solve L * u_k = a_k following topological stack xi
             for (int idx = top; idx < bSize; ++idx) {
-                int j = scratch.xi[idx];
-                int pivOrigRow = blk.localPivotRow[j];
-                std::complex<double> u_jk = scratch.workX_c[pivOrigRow];
+                const int j = scratch.xi[idx];
+                const int pivOrigRow = blk.localPivotRow[j];
+                const std::complex<double> u_jk = scratch.workX_c[pivOrigRow];
 
                 if (std::abs(u_jk) > 1e-18) {
-                    uRows[k].push_back(j);
-                    uVals[k].push_back(u_jk);
+                    scratch.uRowPool.push_back(j);
+                    scratch.uValPool_c.push_back(u_jk);
 
-                    for (size_t p = 0; p < lRows[j].size(); ++p) {
-                        int targetOrigRow = lRows[j][p];
-                        markAndAccumulate(targetOrigRow, -lVals[j][p] * u_jk);
+                    const int lBase = scratch.lColStart[j];
+                    const int lEnd  = lBase + scratch.lColLen[j];
+                    for (int p = lBase; p < lEnd; ++p) {
+                        markAndAccumulate(scratch.lRowPool[p], -scratch.lValPool_c[p] * u_jk);
                     }
                 }
             }
-            // Threshold partial pivoting (PIVOT_TOL = 0.1) matching real KLU path
+
+            scratch.uColStart[k] = uStartPos;
+            scratch.uColLen[k]   = static_cast<int>(scratch.uRowPool.size()) - uStartPos;
+
+            // Threshold partial pivoting (PIVOT_TOL = 0.1)
             constexpr double PIVOT_TOL = 0.1;
             int bestOrigRow = -1;
             double maxAbs = 0.0;
@@ -899,7 +1237,7 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
 
             for (int r : scratch.touchedCols) {
                 if (rowToStep[r] == -1) {
-                    double mag = std::abs(scratch.workX_c[r]);
+                    const double mag = std::abs(scratch.workX_c[r]);
                     if (mag > maxAbs) {
                         maxAbs = mag;
                         bestOrigRow = r;
@@ -909,7 +1247,7 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
                         diagCandRow = r;
                     }
                 }
-            }        
+            }
 
             if (diagCandRow != -1 && diagCandAbs >= PIVOT_TOL * maxAbs && diagCandAbs > 1e-14) {
                 bestOrigRow = diagCandRow;
@@ -923,78 +1261,92 @@ bool KluSolver::factorizeNumericComplex(const CsrMatrixComplex& A, KluSymbolicCo
                 }
             }
 
-            // Record pivot for elimination step k
             blk.localPivotRow[k] = bestOrigRow;
             rowToStep[bestOrigRow] = k;
 
             std::complex<double> diagVal = (scratch.touchedEpoch[bestOrigRow] == epoch)
                                                ? scratch.workX_c[bestOrigRow]
-                                               : std::complex<double>(0.0, 0.0);            
+                                               : std::complex<double>(0.0, 0.0);
 
             if (std::abs(diagVal) < 1e-14) {
                 diagVal = (diagVal.real() < 0.0) ? std::complex<double>(-1e-14, 0.0)
                                                  : std::complex<double>(1e-14, 0.0);
             }
             blk.diagU_c[k] = diagVal;
+            const std::complex<double> invDiagVal = std::complex<double>(1.0, 0.0) / diagVal;
 
-            // Normalize column k of L (all unpivoted rows other than bestOrigRow)
+            const int lStartPos = static_cast<int>(scratch.lRowPool.size());
+
             for (int r : scratch.touchedCols) {
                 if (rowToStep[r] == -1) {
-                    std::complex<double> l_rk = scratch.workX_c[r] / diagVal;
+                    const std::complex<double> l_rk = scratch.workX_c[r] * invDiagVal;
                     if (std::abs(l_rk) > 1e-18) {
-                        lRows[k].push_back(r);
-                        lVals[k].push_back(l_rk);
+                        scratch.lRowPool.push_back(r);
+                        scratch.lValPool_c.push_back(l_rk);
                     }
                 }
                 scratch.workX_c[r] = std::complex<double>(0.0, 0.0);
             }
-        }            
 
-        // 4. Pack L_c and U_c into row-major CSR matching solveNumericComplex
-        std::vector<std::vector<std::pair<int, std::complex<double>>>> rowL(bSize), rowU(bSize);
-        for (int col = 0; col < bSize; ++col) {
-            for (size_t p = 0; p < lRows[col].size(); ++p) {
-                int pivStepRow = rowToStep[lRows[col][p]];
-                rowL[pivStepRow].push_back({col, lVals[col][p]});
-            }
-            for (size_t p = 0; p < uRows[col].size(); ++p) {
-                int pivStepRow = uRows[col][p];
-                rowU[pivStepRow].push_back({col, uVals[col][p]});
-            }
+            scratch.lColStart[k] = lStartPos;
+            scratch.lColLen[k]   = static_cast<int>(scratch.lRowPool.size()) - lStartPos;
+        }
+
+        // Direct O(nnz) Counting-Sort Transpose into row-major CsrMatrixComplex L_c and U_c
+        std::fill(scratch.rowCountsL.begin(), scratch.rowCountsL.begin() + bSize, 0);
+        std::fill(scratch.rowCountsU.begin(), scratch.rowCountsU.begin() + bSize, 0);
+
+        const size_t totalBlockL = scratch.lRowPool.size();
+        for (size_t p = 0; p < totalBlockL; ++p) {
+            const int pivStepRow = rowToStep[scratch.lRowPool[p]];
+            scratch.lRowPool[p] = pivStepRow;
+            scratch.rowCountsL[pivStepRow]++;
+        }
+
+        const size_t totalBlockU = scratch.uRowPool.size();
+        for (size_t p = 0; p < totalBlockU; ++p) {
+            scratch.rowCountsU[scratch.uRowPool[p]]++;
         }
 
         blk.L_c.numRows = bSize;
-        blk.L_c.rowPointers.assign(bSize + 1, 0);
-        blk.L_c.colIndices.clear();
-        blk.L_c.values.clear();
+        blk.L_c.rowPointers.resize(bSize + 1);
+        blk.L_c.rowPointers[0] = 0;
 
         blk.U_c.numRows = bSize;
-        blk.U_c.rowPointers.assign(bSize + 1, 0);
-        blk.U_c.colIndices.clear();
-        blk.U_c.values.clear();
+        blk.U_c.rowPointers.resize(bSize + 1);
+        blk.U_c.rowPointers[0] = 0;
 
         for (int i = 0; i < bSize; ++i) {
-            std::sort(rowL[i].begin(), rowL[i].end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& kv : rowL[i]) {
-                blk.L_c.colIndices.push_back(kv.first);
-                blk.L_c.values.push_back(kv.second);
-            }
-            blk.L_c.rowPointers[i + 1] = static_cast<int>(blk.L_c.colIndices.size());
-
-            std::sort(rowU[i].begin(), rowU[i].end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& kv : rowU[i]) {
-                blk.U_c.colIndices.push_back(kv.first);
-                blk.U_c.values.push_back(kv.second);
-            }
-            blk.U_c.rowPointers[i + 1] = static_cast<int>(blk.U_c.colIndices.size());
+            blk.L_c.rowPointers[i + 1] = blk.L_c.rowPointers[i] + scratch.rowCountsL[i];
+            blk.U_c.rowPointers[i + 1] = blk.U_c.rowPointers[i] + scratch.rowCountsU[i];
+            scratch.rowCursorL[i] = blk.L_c.rowPointers[i];
+            scratch.rowCursorU[i] = blk.U_c.rowPointers[i];
         }
+
+        blk.L_c.colIndices.resize(totalBlockL);
+        blk.L_c.values.resize(totalBlockL);
+        blk.U_c.colIndices.resize(totalBlockU);
+        blk.U_c.values.resize(totalBlockU);
+
+        for (int col = 0; col < bSize; ++col) {
+            const int lEnd = scratch.lColStart[col] + scratch.lColLen[col];
+            for (int p = scratch.lColStart[col]; p < lEnd; ++p) {
+                const int dst = scratch.rowCursorL[scratch.lRowPool[p]]++;
+                blk.L_c.colIndices[dst] = col;
+                blk.L_c.values[dst]     = scratch.lValPool_c[p];
+            }
+
+            const int uEnd = scratch.uColStart[col] + scratch.uColLen[col];
+            for (int p = scratch.uColStart[col]; p < uEnd; ++p) {
+                const int dst = scratch.rowCursorU[scratch.uRowPool[p]]++;
+                blk.U_c.colIndices[dst] = col;
+		blk.U_c.values[dst]     = scratch.uValPool_c[p];
+	    }
+	}
     }
 
     return true;
 }
-
 
 // ============================================================================
 // KLU COMPLEX BLOCK SUBSTITUTION SOLVE

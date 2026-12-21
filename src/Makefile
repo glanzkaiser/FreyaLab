@@ -9,7 +9,7 @@ SOURCES += BehavioralSource.cpp ElectroMechanical.cpp ElectronicsReliability.cpp
 SOURCES += LayoutGeometry.cpp NoiseCircuit.cpp LogicGates.cpp Netlist.cpp 
 SOURCES += IterativeLinearSolvers.cpp MeasureEvaluator.cpp SimulationWorkspace.cpp StatisticalSweep.cpp 
 SOURCES += MachineLearning.cpp ReinforcementLearning.cpp
-SOURCES += HarmonicBalance.cpp PeriodicAnalysis.cpp TransmissionLine.cpp
+SOURCES += EmergingDevices.cpp HarmonicBalance.cpp PeriodicAnalysis.cpp TransmissionLine.cpp
 OBJS = $(addsuffix .o, $(basename $(notdir $(SOURCES))))
 UNAME_S := $(shell uname -s)
 

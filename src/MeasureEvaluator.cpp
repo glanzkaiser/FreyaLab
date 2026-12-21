@@ -26,10 +26,13 @@ bool findCrossingX(const std::vector<double>& xAxis,
                    double threshold,
                    int edgeDir,      // +1 = RISE, -1 = FALL, 0 = ANY
                    int occurrence,   // 1-based
-                   double& outX)
+                   double& outX,
+                   double fromX = -1e30,
+                   double toX   =  1e30)
 {
     int count = 0;
     for (size_t i = 0; i + 1 < xAxis.size(); ++i) {
+        if (xAxis[i + 1] < fromX || xAxis[i] > toX) continue;
         double y0 = yAxis[i] - threshold;
         double y1 = yAxis[i + 1] - threshold;
 
@@ -76,8 +79,8 @@ std::vector<MeasureResult> MeasureEvaluator::evaluateTransientMeasures(
                 yTarg[i] = sampleNodeDiff(stateHistory[i], m.targPos, m.targNeg);
             }
             double t1 = 0.0, t2 = 0.0;
-            if (findCrossingX(timePoints, yTrig, m.trigVal, m.trigEdge, m.trigOccurrence, t1) &&
-                findCrossingX(timePoints, yTarg, m.targVal, m.targEdge, m.targOccurrence, t2))
+            if (findCrossingX(timePoints, yTrig, m.trigVal, m.trigEdge, m.trigOccurrence, t1, m.fromVal, m.toVal) &&
+                findCrossingX(timePoints, yTarg, m.targVal, m.targEdge, m.targOccurrence, t2, m.fromVal, m.toVal))
             {
                 r.passed = true;
                 r.trigX = t1;
@@ -118,8 +121,12 @@ std::vector<MeasureResult> MeasureEvaluator::evaluateTransientMeasures(
         }
 
         std::ostringstream oss;
-        oss << std::scientific << std::setprecision(4)
-            << r.measureName << " = " << (r.passed ? std::to_string(r.value) : "FAILED");
+        oss << r.measureName << " = ";
+        if (r.passed) {
+            oss << std::scientific << std::setprecision(4) << r.value;
+        } else {
+            oss << "FAILED";
+        }
         r.summary = oss.str();
         results.push_back(std::move(r));
     }
@@ -134,6 +141,11 @@ std::vector<MeasureResult> MeasureEvaluator::evaluateAcMeasures(
     std::vector<MeasureResult> results;
     if (freqHz.size() < 2 || freqHz.size() != nodeMagDbHistory.size()) return results;
 
+    std::vector<double> logFreq(freqHz.size());
+    for (size_t i = 0; i < freqHz.size(); ++i) {
+        logFreq[i] = std::log10(std::max(1e-12, freqHz[i]));
+    }
+
     for (const auto& m : netlist.getMeasureDirectives()) {
         if (m.domain != MeasureDirective::Domain::AC) continue;
 
@@ -146,13 +158,22 @@ std::vector<MeasureResult> MeasureEvaluator::evaluateAcMeasures(
                 size_t idx = static_cast<size_t>(m.targetPos.id);
                 if (idx < nodeMagDbHistory[i].size()) magDb[i] = nodeMagDbHistory[i][idx];
             }
-            double fCross = 0.0;
-            if (findCrossingX(freqHz, magDb, m.whenVal, 0, 1, fCross)) {
+            double logFCross = 0.0;
+            if (findCrossingX(logFreq, magDb, m.whenVal, 0, 1, logFCross)) {
                 r.passed = true;
-                r.value = fCross;
+                r.value = std::pow(10.0, logFCross);
                 r.unit = "Hz";
             }
         }
+
+        std::ostringstream oss;
+        oss << r.measureName << " = ";
+        if (r.passed) {
+            oss << std::scientific << std::setprecision(4) << r.value;
+        } else {
+            oss << "FAILED";
+        }
+        r.summary = oss.str();
         results.push_back(std::move(r));
     }
     return results;

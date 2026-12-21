@@ -59,14 +59,15 @@ std::vector<double> PeriodicAnalyzer::integrateOnePeriod(
         if (outTrajectory) outTrajectory->push_back(netlist.getCurrentState());
 
         NetlistSimulationOptions segOpts;
-        segOpts.startTime     = segStart;
-        segOpts.stopTime      = segStop;
-        segOpts.initialDt     = stepSpan * 0.5;
-        segOpts.minDt         = std::max(1e-16, stepSpan * 1e-4);
-        segOpts.maxDt         = stepSpan;
-        segOpts.relTol        = 1e-3;
-        segOpts.absTol        = 1e-6;
-        segOpts.maxIterations = 25;
+        segOpts.startTime            = segStart;
+        segOpts.stopTime             = segStop;
+        segOpts.initialDt            = stepSpan * 0.5;
+        segOpts.minDt                = std::max(1e-18, stepSpan * 1e-6);
+        segOpts.maxDt                = stepSpan;
+        segOpts.relTol               = 1e-3;
+        segOpts.absTol               = 1e-6;
+        segOpts.maxIterations        = 35;
+        segOpts.useInitialConditions = true;
 
         netlist.simulate(segOpts);
     }

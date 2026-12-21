@@ -2837,4 +2837,178 @@ double MutualInductance::calculateVoltageDrop(const std::vector<double>& state) 
     return 0.0;
 }
 
+// ============================================================================
+// 10. CURRENT SOURCE
+// ============================================================================
+CurrentSource::CurrentSource(const std::string& name, const std::vector<NetNode>& nodes, double i)
+    : Component(name, ComponentType::CURRENT_SOURCE, nodes), value(i) {}
+
+void CurrentSource::setAcParameters(double mag, double phase) {
+    acMagnitude = mag;
+    acPhase = phase;
+}
+
+void CurrentSource::setPwlPoints(std::vector<std::pair<double, double>> points) {
+    sourceType = SourceType::PWL;
+    isPulse = false;
+    std::sort(points.begin(), points.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    pwlPoints = std::move(points);
+    if (!pwlPoints.empty() && value == 0.0) {
+        value = pwlPoints.front().second;
+    }
+}
+
+double CurrentSource::evaluateCurrentAtTime(double t, bool isDcOperatingPoint) const {
+    constexpr double PI = 3.14159265358979323846;
+    if (isDcOperatingPoint || t < 0.0) {
+        return value;
+    }
+
+    SourceType activeType = getSourceType();
+    if (activeType == SourceType::DC || activeType == SourceType::AC) {
+        return value;
+    }
+
+    if (activeType == SourceType::PULSE) {
+        if (t <= pulseTd) return pulseI1;
+        double tRel = std::fmod(t - pulseTd, pulsePer);
+        if (tRel < pulseTr) {
+            return pulseI1 + (pulseI2 - pulseI1) * (tRel / pulseTr);
+        }
+        if (tRel < pulseTr + pulsePw) {
+            return pulseI2;
+        }
+        if (tRel < pulseTr + pulsePw + pulseTf) {
+            double fallElapsed = tRel - (pulseTr + pulsePw);
+            return pulseI2 + (pulseI1 - pulseI2) * (fallElapsed / pulseTf);
+        }
+        return pulseI1;
+    }
+
+    if (activeType == SourceType::SIN) {
+        if (t <= sin.td) {
+            return sin.vo + sin.va * std::sin(sin.phaseDeg * (PI / 180.0));
+        }
+        double dt = t - sin.td;
+        double env = (sin.theta != 0.0) ? std::exp(-dt * sin.theta) : 1.0;
+        return sin.vo + sin.va * env * std::sin(2.0 * PI * sin.freq * dt + sin.phaseDeg * (PI / 180.0));
+    }
+
+    if (activeType == SourceType::EXP) {
+        if (t <= exp.td1) return exp.v1;
+        double rise = (exp.v2 - exp.v1) * (1.0 - std::exp(-(t - exp.td1) / exp.tau1));
+        if (t <= exp.td2) return exp.v1 + rise;
+        double fall = (exp.v1 - exp.v2) * (1.0 - std::exp(-(t - exp.td2) / exp.tau2));
+        return exp.v1 + rise + fall;
+    }
+
+    if (activeType == SourceType::SFFM) {
+        return sffm.vo + sffm.va * std::sin(2.0 * PI * sffm.fc * t + sffm.mdi * std::sin(2.0 * PI * sffm.fs * t));
+    }
+
+    if (activeType == SourceType::AM) {
+        if (t < am.td) return 0.0;
+        double dt = t - am.td;
+        return am.sa * (am.oc + std::sin(2.0 * PI * am.fm * dt)) * std::sin(2.0 * PI * am.fc * dt);
+    }
+
+    if (activeType == SourceType::PWL && !pwlPoints.empty()) {
+        if (t <= pwlPoints.front().first) return pwlPoints.front().second;
+        if (t >= pwlPoints.back().first)  return pwlPoints.back().second;
+        for (size_t i = 0; i + 1 < pwlPoints.size(); ++i) {
+            const auto& p0 = pwlPoints[i];
+            const auto& p1 = pwlPoints[i + 1];
+            if (t >= p0.first && t <= p1.first) {
+                double span = p1.first - p0.first;
+                if (span <= 1e-30) return p1.second;
+                return p0.second + (p1.second - p0.second) * ((t - p0.first) / span);
+            }
+        }
+    }
+
+    return value;
+}
+
+double CurrentSource::getNextBreakpoint(double t) const {
+    const double eps = 1e-15;
+    SourceType activeType = getSourceType();
+
+    if (activeType == SourceType::PULSE) {
+        if (t < pulseTd - eps) return pulseTd;
+        double k = std::floor((t - pulseTd) / pulsePer);
+        if (k < 0.0) k = 0.0;
+        for (int cyc = 0; cyc < 2; ++cyc) {
+            double base = pulseTd + (k + cyc) * pulsePer;
+            double corners[4] = {
+                base,
+                base + pulseTr,
+                base + pulseTr + pulsePw,
+                base + pulseTr + pulsePw + pulseTf
+            };
+            for (double c : corners) {
+                if (c > t + eps) return c;
+            }
+        }
+    } else if (activeType == SourceType::PWL) {
+        for (const auto& pt : pwlPoints) {
+            if (pt.first > t + eps) return pt.first;
+        }
+    } else if (activeType == SourceType::EXP) {
+        if (t < exp.td1 - eps) return exp.td1;
+        if (t < exp.td2 - eps) return exp.td2;
+    } else if (activeType == SourceType::SIN && sin.td > t + eps) {
+        return sin.td;
+    } else if (activeType == SourceType::AM && am.td > t + eps) {
+        return am.td;
+    }
+
+    return std::numeric_limits<double>::infinity();
+}
+
+void CurrentSource::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
+                                       MnaIndex extraIdx) const {
+    (void)patterns;
+    (void)extraIdx;
+}
+
+void CurrentSource::stamp(MnaMatrixContext& ctx) {
+    if (nodes.size() < 2) return;
+    bool isDcOp = (ctx.orderStep == 0);
+    double curr = evaluateCurrentAtTime(ctx.time, isDcOp);
+
+    // Positive SPICE current flows from nodes[0] (N+) to nodes[1] (N-)
+    MnaIndex idxPos = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex idxNeg = MnaIndex::fromNetNode(nodes[1]);
+    addSafeRhs(ctx.B, idxPos, -curr);
+    addSafeRhs(ctx.B, idxNeg,  curr);
+}
+
+void CurrentSource::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
+                            double omega, const std::vector<double>& dcState,
+                            double ambientTempCelsius) {
+    (void)A_c; (void)omega; (void)dcState; (void)ambientTempCelsius;
+    if (nodes.size() < 2 || acMagnitude == 0.0) return;
+
+    constexpr double PI = 3.14159265358979323846;
+    double rad = acPhase * (PI / 180.0);
+    std::complex<double> phasor = std::polar(acMagnitude, rad);
+
+    MnaIndex idxPos = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex idxNeg = MnaIndex::fromNetNode(nodes[1]);
+    addSafeRhs(B_c, idxPos, -phasor);
+    addSafeRhs(B_c, idxNeg,  phasor);
+}
+
+double CurrentSource::calculateVoltageDrop(const std::vector<double>& state) const {
+    if (nodes.size() < 2) return 0.0;
+    return getSafeVoltage(state, nodes[0]) - getSafeVoltage(state, nodes[1]);
+}
+
+double CurrentSource::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
+    (void)extraIdx;
+    bool isDcOp = (simCtx.orderStep == 0);
+    return evaluateCurrentAtTime(simCtx.time, isDcOp);
+}
+
 

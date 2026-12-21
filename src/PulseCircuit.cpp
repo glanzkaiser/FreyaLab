@@ -39,6 +39,13 @@ bool PulseCircuit::isPulseCircuit() {
                    cType == ComponentType::FINFET ||
                    cType == ComponentType::RIBBONFET ||
                    cType == ComponentType::GAA_FET ||
+                   cType == ComponentType::MOS2_FET ||
+                   cType == ComponentType::CNTFET ||
+                   cType == ComponentType::NCFET ||
+                   cType == ComponentType::MRAM_CELL ||
+                   cType == ComponentType::RERAM_CELL ||
+                   cType == ComponentType::FEFET_CELL ||
+                   cType == ComponentType::MEMRISTOR_CELL ||
                    cType == ComponentType::BJT ||
                    cType == ComponentType::IGBT ||
                    cType == ComponentType::THYRISTOR_DEVICE ||
@@ -46,6 +53,7 @@ bool PulseCircuit::isPulseCircuit() {
                    cType == ComponentType::INDUCTOR) {
             hasPulseFeatures = true;
         }
+
     });
 
     return (netlist.getTotalSystemSize() > 0) && hasPulseFeatures;
@@ -79,9 +87,10 @@ void PulseCircuit::detectAndPrintCauseEffectNodes(std::vector<NetNode>& causevec
                 causeNodes.insert(nodes.back());
             }
         }
-
-        // Effect node discovery rule (reactive energy tanks + active transistor output drains)
-        if (type == ComponentType::CAPACITOR || type == ComponentType::INDUCTOR) {
+        // Effect node discovery rule (reactive energy tanks + active transistor/eNVM switching nodes)
+        if (type == ComponentType::CAPACITOR || type == ComponentType::INDUCTOR ||
+            type == ComponentType::MRAM_CELL || type == ComponentType::RERAM_CELL ||
+            type == ComponentType::MEMRISTOR_CELL) {
             for (NetNode node : nodes) {
                 if (!node.isGround()) effectNodes.insert(node);
             }
@@ -90,8 +99,12 @@ void PulseCircuit::detectAndPrintCauseEffectNodes(std::vector<NetNode>& causevec
                  type == ComponentType::FINFET ||
                  type == ComponentType::RIBBONFET ||
                  type == ComponentType::GAA_FET ||
+                 type == ComponentType::MOS2_FET ||
+                 type == ComponentType::CNTFET ||
+                 type == ComponentType::NCFET ||
+                 type == ComponentType::FEFET_CELL ||
                  type == ComponentType::BJT) {
-            // Terminal 0 is Drain (FET) or Collector (BJT)
+            // Terminal 0 is Drain (FET/FeFET) or Collector (BJT)
             if (!nodes[0].isGround()) effectNodes.insert(nodes[0]);
         }
     });
@@ -253,7 +266,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
               << std::setw(20) << slewCol << "\n"
               << std::string(columnsWidth + 1, '-') << "\n";
 
-    std::ofstream pulseCsv("pulse_transient_comprehensive_data.csv");
+    std::vector<char> csvWriteBuffer(65536);
+    std::ofstream pulseCsv;
+    pulseCsv.rdbuf()->pubsetbuf(csvWriteBuffer.data(), static_cast<std::streamsize>(csvWriteBuffer.size()));
+    pulseCsv.open("pulse_transient_comprehensive_data.csv");
     if (!pulseCsv.is_open()) {
         std::cout.flags(savedFlags);
         std::cout.precision(savedPrec);
@@ -272,8 +288,13 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
     double stopT = options.stopTime;
     const double gamma = 2.0 - std::sqrt(2.0);
 
+    const bool hasMeasureDirectives = !netlist.getMeasureDirectives().empty();
     std::vector<double> measTimePoints;
     std::vector<std::vector<double>> measStateHistory;
+    if (hasMeasureDirectives) {
+        measTimePoints.reserve(1024);
+        measStateHistory.reserve(1024);
+    }
 
     auto& G_mat = netlist.getGMatrix();
     auto& B_vec = netlist.getBVector();
@@ -283,26 +304,52 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
     MnaMatrixContext ctx{ G_mat, B_vec, &state_V, &hist_V, &mid_V, t, dt, 0, MnaIndex{}, netlist.getTemperatureCelsius(), netlist.getThermalVoltage() };
 
+    // Pre-cache komponen aktif satu kali di luar loop waktu
+    struct CachedComp {
+        Component* comp;
+        MnaIndex extraIdx;
+    };
+    std::vector<CachedComp> allComps;
+    std::vector<Component*> breakpointComps;
+    std::vector<std::pair<const Component*, MnaIndex>> bjtComps;
+    const size_t estComps = static_cast<size_t>(netlist.getTotalSystemSize());
+    allComps.reserve(estComps);
+    breakpointComps.reserve(estComps);
+
+    netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+        allComps.push_back({&comp, extraIdx});
+        ComponentType cType = comp.getType();
+        if (cType == ComponentType::VOLTAGE_SOURCE ||
+            cType == ComponentType::CURRENT_SOURCE ||
+            cType == ComponentType::PWM_CONTROLLER ||
+            cType == ComponentType::DIGITAL_IC) {
+            breakpointComps.push_back(&comp);
+        }
+        if (cType == ComponentType::BJT && comp.getNodes().size() >= 3) {
+            bjtComps.push_back({&comp, extraIdx});
+        }
+    });
+
     auto calculateVbicCurrents = [&](const std::vector<double>& targetedState, double simTime, double simDt, int stepOrder,
                                      double& ib, double& ic, double& ie) {
         ib = 0.0;
         ic = 0.0;
         ie = 0.0;
-        SimulationContext simCtx = netlist.makeSimulationContext(targetedState, simDt, stepOrder, simTime);
+        if (bjtComps.empty()) return; // Langsung keluar jika tidak ada BJT
 
-        netlist.inspectComponents([&](const Component& comp, MnaIndex extraIdx) {
-            if (comp.getType() == ComponentType::BJT && comp.getNodes().size() >= 3) {
-                ic = comp.calculateCurrent(simCtx, extraIdx);
-                if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
-                    ib = bjt->calculateBaseCurrent(simCtx);
-                }
-                ie = -(ic + ib);
+        SimulationContext simCtx = netlist.makeSimulationContext(targetedState, simDt, stepOrder, simTime);
+        for (const auto& entry : bjtComps) {
+            ic = entry.first->calculateCurrent(simCtx, entry.second);
+            if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(entry.first)) {
+                ib = bjt->calculateBaseCurrent(simCtx);
             }
-        });
+            ie = -(ic + ib);
+        }
     };
 
     std::vector<std::pair<VoltageSource*, double>> savedDcValues;
-
+    size_t acceptedSteps = 0;
+    size_t rejectedSteps = 0;
     try {
         // --- PHASE 0: INITIAL OPERATING POINT STATE ---
         // Clear any leftover node voltages or BSIM-CMG states from prior .DC / .AC analyses
@@ -356,8 +403,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             comp.updateHistory(ctx);
         });
 
-        measTimePoints.push_back(t);
-        measStateHistory.push_back(state_V);
+        if (hasMeasureDirectives) {
+            measTimePoints.push_back(t);
+            measStateHistory.push_back(state_V);
+        }
 
         double i_b = 0.0, i_c = 0.0, i_e = 0.0;
         calculateVbicCurrents(state_V, t, 0.0, 0, i_b, i_c, i_e);
@@ -396,18 +445,24 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
 
         // --- TIME INTEGRATION TRANSITION TIMELINE LOOP ---
         constexpr double TIME_SLACK = 1e-18;
-        size_t acceptedSteps = 0;
+
+        // Pre-alokasi buffer rollback SATU KALI di luar loop
+        std::vector<double> backupState     = state_V;
+        std::vector<double> backupMid       = mid_V;
         std::vector<double> backupHistoricV = hist_V;
 
+        const bool isLargeMesh   = netlist.isUsingKluBackend();
+        const double extrapRatio = (1.0 - gamma) / gamma;
+
         while (t < (stopT - TIME_SLACK)) {
-            // Fix 1a: Ignore stale breakpoints at or behind (t + TIME_SLACK)
+            // 1. Cek breakpoint hanya pada sumber sinyal aktif
             double nextTarget = stopT;
-            netlist.inspectComponents([&](const Component& comp, MnaIndex) {
-                double bp = comp.getNextBreakpoint(t + TIME_SLACK);
+            for (const Component* comp : breakpointComps) {
+                double bp = comp->getNextBreakpoint(t + TIME_SLACK);
                 if (bp > t + TIME_SLACK) {
                     nextTarget = std::min(nextTarget, bp);
                 }
-            });
+            }
 
             // Fix 2: Preserve pre-breakpoint dt so landing on a corner doesn't choke future steps
             double preBreakpointDt = dt;
@@ -421,8 +476,8 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                 }
             }
 
-            std::vector<double> backupState = state_V;
-            std::vector<double> backupMid   = mid_V;
+            backupState     = state_V;
+            backupMid       = mid_V;
             backupHistoricV = hist_V;
 
             double vOutOld = 0.0;
@@ -431,18 +486,18 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                           getSafeVoltage(state_V, monitorPairs.back().second);
             }
 
-            netlist.inspectComponents([](Component& comp, MnaIndex) {
-                comp.saveCheckpoint();
-            });
+            for (auto& entry : allComps) {
+                entry.comp->saveCheckpoint();
+            }
 
-            // Relax floor & iteration budget ONLY for large KLU+OSDI meshes during the first 5 UIC startup steps
-            const bool isUicStartup = (netlist.isUsingKluBackend() && options.useInitialConditions && acceptedSteps < 5);
+            const bool isUicStartup = (isLargeMesh && options.useInitialConditions && acceptedSteps < 5);
             const double effectiveFloor = isUicStartup
                 ? std::min(options.minDt, 1.0e-17)
                 : options.minDt;
+            // 3. Naikkan batas iterasi KLU menjadi 80 agar tidak gagal konvergen saat switching
             const int stepMaxIter = isUicStartup
                 ? std::max(options.maxIterations, 120)
-                : std::min(options.maxIterations, 45);
+                : (isLargeMesh ? std::max(options.maxIterations, 80) : std::min(options.maxIterations, 45));
             const double stepRelTol = isUicStartup
                 ? std::max(options.relTol, 5e-3)
                 : options.relTol;
@@ -455,15 +510,15 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                 if (dt <= effectiveFloor * (1.0 + 1e-9)) {
                     throw std::runtime_error(failureReason);
                 }
+                ++rejectedSteps;
                 dt = std::max(dt * (isUicStartup ? 0.25 : 0.5), effectiveFloor);
                 state_V = backupState;
                 hist_V  = backupHistoricV;
                 mid_V   = backupHistoricV;
-                netlist.inspectComponents([](Component& comp, MnaIndex) {
-                    comp.restoreCheckpoint();
-                });
+                for (auto& entry : allComps) {
+                    entry.comp->restoreCheckpoint();
+                }
             };
-
 
             // PHASE 1: TRAPEZOIDAL SUB-STEP (t -> t + gamma * dt)
             ctx.time = t + gamma * dt;
@@ -479,16 +534,15 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             }
 
             mid_V = state_V;
-            netlist.inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                ctx.assignedExtraIdx = extraIdx;
-                comp.updateHistory(ctx);
-            });
+            for (auto& entry : allComps) {
+                ctx.assignedExtraIdx = entry.extraIdx;
+                entry.comp->updateHistory(ctx);
+            }
 
             // PHASE 2: BDF2 STEP BOUNDARY (t + gamma * dt -> t + dt)
-            if (isUicStartup || netlist.isUsingKluBackend()) {
+            if (isUicStartup) {
                 state_V = mid_V;
             } else {
-                const double extrapRatio = (1.0 - gamma) / gamma;
                 for (size_t i = 0; i < state_V.size(); ++i) {
                     state_V[i] = mid_V[i] + extrapRatio * (mid_V[i] - hist_V[i]);
                 }
@@ -507,14 +561,15 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             }
 
             // LTE Validation Pass
-            const bool isLargeMesh = netlist.isUsingKluBackend(); // true only when totalSize >= 300
             bool bypassInitialUicLte = isLargeMesh
                 ? (options.useInitialConditions && acceptedSteps < 5)
                 : (options.useInitialConditions && acceptedSteps == 0);
 
             double error = 0.0;
             if (!bypassInitialUicLte) {
-                error = netlist.estimateLocalTruncationError(dt, gamma, options.relTol, options.absTol);
+                double lteRelTol = isLargeMesh ? std::max(options.relTol, 1e-2) : options.relTol;
+                double lteAbsTol = isLargeMesh ? std::max(options.absTol, 5e-4) : options.absTol;
+                error = netlist.estimateLocalTruncationError(dt, gamma, lteRelTol, lteAbsTol);
                 if (error > 1.0) {
                     // Accept step with warning if dt has reached minDt after NR already converged
                     if (dt <= options.minDt * (1.0 + 1e-9)) {
@@ -528,10 +583,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             }
 
             // Step Accepted: Commit history updates
-            netlist.inspectComponents([&ctx](Component& comp, MnaIndex extraIdx) {
-                ctx.assignedExtraIdx = extraIdx;
-                comp.updateHistory(ctx);
-            });
+            for (auto& entry : allComps) {
+                ctx.assignedExtraIdx = entry.extraIdx;
+                entry.comp->updateHistory(ctx);
+            }
             hist_V = state_V;
 
             double vOutNew = 0.0;
@@ -544,10 +599,11 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             t += dt;
             ctx.time = t;
             ++acceptedSteps;
-            measTimePoints.push_back(t);
-            measStateHistory.push_back(state_V);
+            if (hasMeasureDirectives) {
+                measTimePoints.push_back(t);
+                measStateHistory.push_back(state_V);
+            }
             calculateVbicCurrents(state_V, t, dt, 2, i_b, i_c, i_e);
-
             bool printToConsole = (acceptedSteps % 25 == 0) || (t >= (stopT - TIME_SLACK));
             if (printToConsole) {
                 std::cout << std::left << std::setw(14) << (t * timeDispMult);
@@ -565,7 +621,7 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
                 std::cout << std::setw(16) << i_b
                           << std::setw(16) << i_c
                           << std::setw(16) << i_e
-                          << std::setw(20) << fillVelocity << "\n" << std::flush;
+                          << std::setw(20) << fillVelocity << "\n";
             }
             pulseCsv << "," << i_b << "," << i_c << "," << i_e << "," << fillVelocity << "\n";
 
@@ -606,7 +662,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
             netlist.setMeasureResults(std::move(tranMeas));
         }
     }
-
+    std::cerr << "[TRAN Stats] N=" << netlist.getTotalSystemSize()
+              << " | Accepted=" << acceptedSteps
+              << " | Rejected=" << rejectedSteps << "\n";
     std::cout << "=" << std::string(columnsWidth, '=') << "\n" << std::endl;
 }
+
 

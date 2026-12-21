@@ -107,6 +107,17 @@ private:
     std::vector<double> reactJac;         // Persistent OSDI reactive Jacobian slots
     bool osdiReady = false;
 
+    // Pre-allocated OSDI fast-path caches (zero inner-loop heap allocations)
+    std::vector<MnaIndex> cachedNodeMap;
+    MnaIndex cachedMapExtraIdx{};
+    std::vector<uint8_t> trialInstBuf;
+    std::vector<double> lastEvalSolveV;
+    std::vector<double> lastEvalNextState;
+    std::vector<double> lastEvalQCurr;
+    double lastEvalTime = -1.0;
+    int lastEvalOrderStep = -1;
+    bool hasValidEvalCache = false;
+
     void setupOsdiBuffers();
     void setOsdiParamByName(const std::string& paramName, double val);
     uint32_t resolveCollapsedOsdiNode(uint32_t osdiNodeIdx) const;
@@ -147,7 +158,10 @@ public:
     void restoreCheckpoint() override;
 
     bool isUsingOsdi() const { return osdiReady; }
+    void evaluateOsdiForParallelStamp(const MnaMatrixContext& ctx);
+    void scatterCachedOsdiStamp(MnaMatrixContext& ctx);
     const BsimCmgParameters& getParameters() const { return params; }
+
     double getEffectiveWidth() const { return weff; }
 
     double getValue() const override { return params.VTH0; }

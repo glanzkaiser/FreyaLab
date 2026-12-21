@@ -6,44 +6,54 @@
 
 ## 📝 Abstract
 
-**FreyaLab** is an open-source, bare-metal **mixed-signal SPICE circuit simulator**, **interactive OpenGL schematic CAD environment**, and **electrical engineering textbook** written from scratch in modern C++17, unifying analog semiconductor physics and behavioral digital logic within a single Modified Nodal Analysis (MNA) matrix. Designed to bridge the historical divide between abstract netlist validation and bare-metal systems execution, FreyaLab implements a real-time **Left-Looking Gilbert-Peierls sparse LU factorization matrix core** coupled with an **adaptive second-order TR-BDF2 composite time-integration integration solver**. 
+**FreyaLab** is an open-source, self-contained C++17/C++20 **mixed-signal SPICE circuit simulator**, **RF/microwave steady-state and noise engine**, **5-way closed-loop 3D multiphysics simulation suite**, **AI-assisted Design-Technology Co-Optimization (DTCO) framework**, and **interactive OpenGL 3.3 Core CAD studio** written from scratch with zero external solver dependencies. Engineered as a transparent, "glass-box" alternative to proprietary black-box EDA tools, FreyaLab packages its numerical translation units into an OpenMP-accelerated shared library (`libfreyalab.so`) paired with dual hardware-accelerated OpenGL / Dear ImGui / ImPlot frontends (`VisualizationPointer` and the expanded 12+ tab *Electro-Thermal CFD Electromagnetic Simulator* studio).
 
-By mapping non-linear semiconductor analog device models (Junction Diodes, MOSFETs, VBIC BJTs) and high-level behavioral digital logic elements into a single, unified Modified Nodal Analysis (MNA) matrix space, FreyaLab achieves zero-latency mixed-signal co-simulation without the "ping-pong" latencies or interface synchronization bugs common to multi-engine architectures. 
+By mapping non-linear semiconductor models (Junction Diodes, Planar MOSFETs, VBIC BJTs, sub-10 nm **FinFET/RibbonFET/GAA-FET** via **BSIM-CMG 112.1.0 + OpenVAF/OSDI**, post-silicon **2D $\text{MoS}_2$ FET / 1D Ballistic CNTFET / Landau–Khalatnikov NCFET**, and non-volatile **STT-MRAM / ReRAM / FeFET / Memristor** cells), arbitrary Dual-Number behavioral sources, distributed transmission lines, and supply-aware behavioral digital logic into a single unified Modified Nodal Analysis (MNA) matrix, FreyaLab eliminates multi-engine "ping-pong" synchronization latencies while coupling electrical behavior directly to 3D heat transfer, fluid cooling, full-wave electromagnetics, structural warpage, and physics-of-failure lifetime prediction.
 
-The software framework features a bi-directional visual-to-text compilation loop that translates user spatial canvas configurations instantly into optimal Compressed Sparse Row (CSR) real and complex matrix footprints. This implementation allows continuous toggling between large-signal time integrations and small-signal phasor frequency response sweeps (.AC) without flushing active iteration memory rings.
-
+Tested on Intel Core i7-720QM (4 physical cores / 8 logical threads, 6 MiB L3 cache, 16 GB RAM).
 ---
 
 ## ✨ Key Capabilities
 
-* **Unified Mixed-Signal MNA Solver:** Stamps analog devices and behavioral logic gates (`NOT`, `AND`, `OR`, `XOR`, `NAND`, `NOR`, `XNOR`) into a single MNA matrix without external solver wrappers (`ngspice`, `Xyce`).
-* **Left-Looking Gilbert-Peierls Sparse LU Core:** Custom Compressed Sparse Row (CSR) engine with topological search (`gpDfs`) and partial pivoting for real transient and complex phasor systems.
-* **Adaptive TR-BDF2 Composite Time Integration:** L-stable second-order integration combining Trapezoidal and BDF2 substeps with Local Truncation Error (LTE) control and picosecond-level state rollbacks.
-* **Sub-14nm FinFET & GAA-FET Support (OSDI v0.4):** Dynamic loading of OpenVAF-compiled Verilog-A models via OSDI v0.4 for UC Berkeley **BSIM-CMG 112.1.0** with analytical multi-gate fallbacks.
-* **Bi-Directional OpenGL 3.3 CAD & 12-Tab Analysis Suite:** Drag-and-drop grid-snapped schematic editor synchronized with text netlists, featuring 11 real-time analysis views including DC Operating Point, AC Bode, TR-BDF2 transients, rotating Node Phasors, KVL chains, Z-Plane impedances, Nyquist stability, Power Quadrants, and a Digital Logic Analyzer.
+* **Unified Mixed-Signal & Post-Silicon MNA Engine (`Netlist`, `BSIM`, `EmergingDevices`, `BehavioralSource`):**
+  * Stamps analog devices, sub-10 nm multi-gate transistors (**FinFET**, **RibbonFET**, **GAA-FET** via UC Berkeley **BSIM-CMG 112.1.0** and **OpenVAF/OSDI** with built-in analytical fallbacks), post-silicon steep-slope/low-dimensional FETs (**2D $\text{MoS}_2$**, **CNTFET**, **NCFET**), and non-volatile Compute-in-Memory (**CiM**) devices (**STT-MRAM**, oxide **ReRAM**, hysteretic **FeFET**, **Memristor**) alongside supply-aware behavioral logic gates (`NOT`, `AND`, `OR`, `XOR`, `NAND`, `NOR`, `XNOR`), Dual-Number automatic-Jacobian `B`-sources, mutual inductors (`K`-cards), and 2-pole dispersive Branin transmission lines (`O`/`W`-cards).
+* **Three-Tier Hybrid Sparse Linear Solver Core (`math`, `KLU`, `IterativeLinearSolvers`):**
+  * Dynamically dispatches matrices across three zero-dependency solvers based on problem scale: left-looking **Gilbert–Peierls CSR-LU** ($<300$ unknowns), zero-allocation Tarjan **Block Triangular Form (BTF) + Approximate Minimum Degree (AMD) KLU** factorization ($\ge 300$ unknowns), and OpenMP-parallelized **ILU(0)-preconditioned BiCGSTAB** Krylov solvers ($\ge 1{,}500$ unknowns) for large 3D multiphysics meshes.
+* **Adaptive TR-BDF2 Composite Time Integration & RF/Noise Engines (`PulseCircuit`, `ACCircuit`, `HarmonicBalance`, `PeriodicAnalysis`, `NoiseCircuit`):**
+  * L-stable second-order charge-conserving **TR-BDF2** integration with Local Truncation Error (LTE) step control, exact pulse/PWL breakpoint scheduling, and transactional state checkpoints—complemented by small-signal phasor `.AC` sweeps, matrix-free Alternating Frequency-Time **Harmonic Balance** (Radix-2 FFT), Shooting-Newton **Periodic Steady-State** (`.PSS`), Floquet harmonic conversion **Periodic Phase Noise** (`.PNOISE` in $\text{dBc/Hz}$), and adjoint `.NOISE` spectral analysis.
+* **5-Way Closed-Loop 3D Multiphysics Co-Simulation (`SimulationWorkspace`):**
+  * **3D-IC & Wafer-Scale Electro-Thermal FVM (`ElectroThermalSolver`):** Steady-state and Backward-Euler transient 3D Finite Volume heat conduction across **Standard 3D-IC (TSV)**, **BSPDN + CoWoS + SoIC** Cu–Cu hybrid bonding, and $3\times 3$ reticle **System-on-Wafer (InFO-SoW)** stackups with two-way damped junction temperature feedback into SPICE device models.
+  * **3D Incompressible Navier–Stokes SIMPLE CHT (`FluidThermalCfdSolver`):** Conjugate fluid-thermal cooling (**Forced Air Heatsink**, **Water Microchannel**, **FC-72 Immersion**) with 3D velocity-temperature streamlines, pressure drop ($\Delta P$), pumping power, cool-down time constants ($\tau$), and convective $h_{\mathrm{avg}}$ coupling.
+  * **Full-Wave 3D Vector Maxwell Edge-FEM (`ElectromagneticSimulator`):** 3D Curl-Curl Nédélec edge-element solver with 3D Uniaxial PML absorbing boundaries, adaptive mesh refinement, multi-port $[S]$-parameter extraction ($S_{11}, S_{21}$), closed-surface 3D Huygens far-field radiation with phased-array beam steering, thermal ohmic loss coupling, closed-loop $S_{11} \rightarrow Y_{\mathrm{EM}}(j\omega)$ back-annotation into SPICE AC sweeps, and Touchstone (`.s1p`/`.sNp`), `.kicad_pcb`, Gerber (`.gbr`), and binary **GDSII (`.gds`)** CAD interoperability (`LayoutGeometryEngine`).
+  * **3D Coupled Electro-Thermo-Mechanical FEA (`ElectroMechanicalSolver`):** Direct conduction ($V/I$) and SPICE circuit-coupled Joule heating, electromagnetic Lorentz body forces ($\mathbf{J}\times\mathbf{B}$), clamping pressure and CTE-mismatch warpage (BGA/3D-IC bending), von Mises yield stress, safety factors, and Mode-1 natural vibration frequency ($f_1$).
+  * **Physics-of-Failure Electronics Reliability (`ElectronicsReliabilityPredictor`):** Component and board lifespan prediction across Consumer, Automotive, Aerospace, and Data Center profiles—evaluating Engelmaier/Coffin–Manson solder & micro-bump thermal fatigue, Steinberg/Basquin vibration and drop shock, IPC-TR-579 PTH/TSV via fatigue, Arrhenius semiconductor wearout derating, Conductive Anodic Filament (CAF) migration, and 25-point Weibull survival curves $R(t)$ with ODB++ and IPC-2581 layout support.
+* **Statistical Yield, Metrology & Autonomous AI Circuit Sizing (`StatisticalSweep`, `MeasureEvaluator`, `MachineLearning`, `ReinforcementLearning`):**
+  * Deterministic **Monte Carlo (`.MC`)** mismatch sweeps (`GAUSS`, `AGAUSS`, `UNIF`, `AUNIF` with $\mu, \sigma, \pm 3\sigma$ yield summaries) and process-corner (`.ALTER`) sweeps, IEEE/SPICE-compliant `.MEASURE` waveform metrology (`TRIG`/`TARG`, `AVG`, `RMS`, `MIN`, `MAX`, `PP`, `WHEN`), and native C++17/20 Z-score normalized **Surrogate-MLP** neural networks (`SurrogateMlp` with Adam optimizer) paired with OpenMP-parallelized **Reinforcement Learning** (`ParallelCircuitSizerRL`) for autonomous transistor and 3D-IC sizing.
+*   **Dual OpenGL 3.3 CAD Studios & 3D Circuit Board Viewer (`VisualizationElectroThermal`, `3DPCB`):**
+  * Bi-directional live text netlist compiler and interactive grid-snapped schematic editor with an 8-mode stimulus multiplexer (`DC`, `AC`, `PULSE`, `SIN`, `PWL`, `EXP`, `SFFM`, `AM`), 3D OpenGL circuit board viewer (`Pcb3DViewer`), and real-time analysis tabs spanning DC Operating Point, AC Bode, TR-BDF2 waveforms, rotating Node Phasors, KVL chains, Z-Plane impedances, Nyquist stability, Power Quadrants, and 3D Multiphysics studios.
 
 
 ## 🔬 Numerical Architecture
 
-* **Left-Looking Sparse LU Factorization:** Solves column-by-column over active CSR arrays using topological reachability ($\mathbf{L}_k \mathbf{u}_k = \mathbf{a}_k$).
-* **Adaptive TR-BDF2 Time Integration & Rollback:** Splits each step $\Delta t$ into a Trapezoidal midpoint ($\gamma = 2 - \sqrt{2}$) and BDF2 stage, rolling back internal states via checkpointing if LTE thresholds or Newton-Raphson iterations fail.
-* **PN-Junction Voltage Limiting (`pnjlim`):** Damps exponential semiconductor junctions and logic transitions inside the Newton-Raphson loop using logarithmic voltage limiting.
+* **Three-Tier Sparse & Krylov Linear Solver Pipeline:** Automatically transitions from column-oriented Gilbert–Peierls CSR-LU ($<300$ unknowns) to zero-allocation Tarjan BTF + AMD KLU factorization ($\ge 300$ unknowns) and OpenMP ILU(0)-BiCGSTAB ($\ge 1{,}500$ unknowns).
+* **Adaptive TR-BDF2 Time Integration & Checkpoint Rollback:** Splits each step $\Delta t$ into a Trapezoidal midpoint ($\gamma = 2 - \sqrt{2}$) and BDF2 stage, rolling back charge, flux, and non-volatile memory states via transactional checkpoints if LTE tolerances or Newton-Raphson iterations fail.
+* **PN-Junction Voltage Limiting (`pnjlim`) & Dual-Number Jacobians:** Damps exponential semiconductor junctions using logarithmic limiting while computing exact partial derivatives for arbitrary `B`-source expressions via forward-mode dual numbers.
 
-
-### 1. Left-Looking Sparse LU Core
-Rather than performing complete matrix re-ordering operations on simple schematic canvas updates, symbolic and numeric factorizations are solved column-by-column using column-oriented depth-first search (`gpDfs`) and topological sorting over the active Compressed Sparse Row (CSR) arrays:
+### 1. Three-Tier Sparse & Krylov Solver Core
+For compact schematics and live canvas edits ($N < 300$), symbolic and numeric factorizations execute column-by-column using topological reachability (`gpDfs`) over Compressed Sparse Row (CSR) arrays:
 $$\mathbf{L}_k \mathbf{u}_k = \mathbf{a}_k$$
-Where $\mathbf{a}_k$ represents the active sparse column of the global MNA matrix $\mathbf{G}$.
+Once system dimensions scale to large netlists ($N \ge 300$), `KluSolver` decomposes the matrix into Tarjan Block Triangular Form (BTF) with Approximate Minimum Degree (AMD) fill-reducing permutations for zero-allocation numeric reuse across Newton-Raphson and AC phasor sweeps. For fine 3D FVM, Navier–Stokes CFD, and Nédélec Edge-FEM meshes ($N \ge 1{,}500$), `IterativeLinearSolvers` switches seamlessly to OpenMP-parallelized $\text{ILU}(0)$-preconditioned BiCGSTAB.
 
 ### 2. Adaptive TR-BDF2 Time Integration
-Transient simulations manage non-linear dynamics through a composite time integrator combining a Trapezoidal midpoint substep ($\gamma = 2 - \sqrt{2}$) and a 2nd-order Backward Differentiation Formula step. Timestep scaling ($\Delta t$) is continuously driven by a local truncation error (LTE) divided-difference filter:
+Transient simulations manage non-linear dynamics and charge conservation across capacitors, junctions, and emerging memories through a composite time integrator combining a Trapezoidal midpoint substep ($\gamma = 2 - \sqrt{2}$) and a 2nd-order Backward Differentiation Formula step. Timestep scaling ($\Delta t$) is continuously driven by a local truncation error (LTE) divided-difference filter:
 
 $$\epsilon_{\text{LTE}} = \frac{1 - \gamma}{2 - \gamma} \left( \mathbf{v}_{n+1} - \mathbf{v}_{n+\gamma} \right) - \frac{1 - \gamma}{2 - \gamma} \left( \mathbf{v}_{n+\gamma} - \mathbf{v}_n \right)$$
 
-Steps violating user-defined relative or absolute tolerances are automatically rejected, component states are rolled back via transactional local checkpoints, and the timestep window is adaptively throttled down to ensure numerical convergence.
+Steps violating user-defined relative or absolute tolerances are automatically rejected, component charge/flux/memory states are rolled back via transactional local checkpoints, and the timestep window is adaptively throttled down to ensure convergence.
 
-### 3. Unified Mixed-Signal Stamping Space
-Digital `GateType` primitives stamp their logical states, internal voltage threshold boundaries, and transient output resistances ($R_{\text{out}}$) directly into the linear system matrix equations. Numerical stability near non-linear logic state discontinuity steps is achieved by passing digital terminal potentials through a modified SPICE PN-junction voltage limiting function (`pnjlim`) to prevent exponential divergence in the Newton-Raphson tracking loop:
+### 3. Unified Mixed-Signal Stamping & Junction Limiting
+Supply-aware `BehaviorLogicGateComponent` primitives dynamically track live rail droop (`resolveAutoLevels`) and stamp their logical states, threshold boundaries, and output resistances ($R_{\text{out}}$) directly into the global MNA matrix alongside non-linear semiconductor junctions. Exponential diode and BJT branches are stabilized inside the Newton-Raphson loop via modified SPICE PN-junction voltage limiting (`pnjlim`):
+
 $$v_{\text{new}} = v_{\text{old}} + V_T \ln \left( 1 + \frac{v_{\text{target}} - v_{\text{old}}}{V_T} \right)$$
 
 ---
@@ -139,5 +149,5 @@ Emerging Devices example:
 * [x] Multi-threaded C++17 `std::thread` pool for parallel BSIM-CMG evaluation & BTF block factorization
 * [x] `.PARAM` algebraic expression evaluator, add `.INCLUDE`, `.LIB`, `.MODEL`,`.NOISE`, and `.TEMP` 
 * [x] Monte Carlo corner sweeps
-* [ ] **Memristor & Neuromorphic Crossbar Simulation:** Nonlinear VTEAM/Yakopcic memristor models
+* [x] **Memristor & Neuromorphic Crossbar Simulation:** Nonlinear VTEAM/Yakopcic memristor models
 

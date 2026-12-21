@@ -69,12 +69,14 @@ void SimulationWorkspace::runTransientSweep(
     PulseCircuit pCircuit(*netlist);
     if (monitorPairs.empty()) {
         std::vector<std::pair<NetNode, NetNode>> autoPairs;
-        pCircuit.autoGenerateMonitorPairs(autoPairs);
+        size_t maxPairs = (netlist->getTotalSystemSize() > 250) ? 16 : 0;
+        pCircuit.autoGenerateMonitorPairs(autoPairs, maxPairs);
         pCircuit.runPulseTransientAnalysis(opts, autoPairs);
     } else {
         pCircuit.runPulseTransientAnalysis(opts, monitorPairs);
     }
 }
+
 
 void SimulationWorkspace::runAcSweep(
     double startFreqHz,
@@ -103,10 +105,13 @@ void SimulationWorkspace::executeBatchDirectives() {
     for (const auto& cmd : netlist->getAnalysisDirectives()) {
         if (cmd.kind == AnalysisDirective::Kind::TRANSIENT) {
             PulseSimulationOptions pOpts;
-            pOpts.startTime = cmd.tranStart;
-            pOpts.stopTime  = cmd.tranStop;
-            pOpts.initialDt = cmd.tranStep;
-            pOpts.maxDt     = (cmd.tranMaxDt > 0.0) ? cmd.tranMaxDt : (cmd.tranStop / 50.0);
+            pOpts.startTime            = cmd.tranStart;
+            pOpts.stopTime             = cmd.tranStop;
+            pOpts.initialDt            = cmd.tranStep;
+            pOpts.maxDt                = (cmd.tranMaxDt > 0.0)
+                                           ? cmd.tranMaxDt
+                                           : std::min(cmd.tranStop / 50.0, cmd.tranStep * 2.0);
+            pOpts.useInitialConditions = cmd.useInitialConditions;
             runTransientSweep(pOpts, {});
         } else if (cmd.kind == AnalysisDirective::Kind::AC_SWEEP) {
             runAcSweep(cmd.acStartFreq, cmd.acStopFreq, cmd.acPoints, {});
@@ -160,6 +165,66 @@ void SimulationWorkspace::executeBatchDirectives() {
         }
     }
 }
+namespace {
+
+double evaluateComponentDissipationW(
+    Netlist& netlist,
+    Component& comp,
+    MnaIndex extraIdx,
+    const std::vector<double>& state,
+    const SimulationContext& simCtx,
+    double powerGain)
+{
+    ComponentType cType = comp.getType();
+    if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE) {
+        return 0.0;
+    }
+
+    if (cType == ComponentType::BJT && comp.getNodes().size() >= 3) {
+        const auto& bjtNodes = comp.getNodes();
+        double vce = getSafeVoltage(state, bjtNodes[0]) - getSafeVoltage(state, bjtNodes[2]);
+        double vbe = getSafeVoltage(state, bjtNodes[1]) - getSafeVoltage(state, bjtNodes[2]);
+        double ic  = comp.calculateCurrent(simCtx, extraIdx);
+        double ib  = 0.0;
+        if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
+            ib = bjt->calculateBaseCurrent(simCtx);
+        }
+        return std::abs(vce * ic + vbe * ib) * powerGain;
+    }
+
+    double vDrop   = comp.calculateVoltageDrop(state);
+    double current = comp.calculateCurrent(simCtx, extraIdx);
+    double dissPower = std::abs(vDrop * current) * powerGain;
+
+    // Fallback for CMOS logic FETs settled at a rail (static leakage < 1 nW):
+    // evaluate mid-rail dynamic switching dissipation P_sw = duty * (0.5 * V_dd) * I_mid
+    bool isCmosFet = (cType == ComponentType::MOSFET || cType == ComponentType::FINFET ||
+                      cType == ComponentType::RIBBONFET || cType == ComponentType::GAA_FET ||
+                      cType == ComponentType::MOS2_FET || cType == ComponentType::CNTFET ||
+                      cType == ComponentType::NCFET);
+    if (isCmosFet && dissPower <= 1e-9 && comp.getNodes().size() >= 3) {
+        const auto& fNodes = comp.getNodes();
+        double vRail = std::max({
+            std::abs(getSafeVoltage(state, fNodes[0])),
+            std::abs(getSafeVoltage(state, fNodes[1])),
+            std::abs(getSafeVoltage(state, fNodes[2])),
+            0.85
+        });
+        std::vector<double> midState = state;
+        if (fNodes[0].id > 0 && fNodes[0].id <= static_cast<int>(midState.size()))
+            midState[fNodes[0].id - 1] = 0.5 * vRail;
+        if (fNodes[1].id > 0 && fNodes[1].id <= static_cast<int>(midState.size()))
+            midState[fNodes[1].id - 1] = 0.5 * vRail;
+        SimulationContext midCtx = netlist.makeSimulationContext(midState, 0.0, 0, 0.0);
+        double iMid = std::abs(comp.calculateCurrent(midCtx, extraIdx));
+        constexpr double switchingDutyFactor = 0.25;
+        dissPower = switchingDutyFactor * (0.5 * vRail) * iMid * powerGain;
+    }
+
+    return dissPower;
+}
+
+} // namespace
 
 void SimulationWorkspace::harvestHeatSourcesFromNetlist(
     const std::map<std::string, ComponentLayoutHint>& layoutHints,
@@ -167,7 +232,10 @@ void SimulationWorkspace::harvestHeatSourcesFromNetlist(
 {
     activeHeatSources.clear();
     totalDiePowerW = 0.0;
-    if (!netlist || netlist->getTotalSystemSize() == 0 || netlist->getCurrentState().empty()) return;
+    if (!netlist || netlist->getTotalSystemSize() == 0) return;
+    if (netlist->getCurrentState().empty()) {
+        if (!solveDcOperatingPoint() || netlist->getCurrentState().empty()) return;
+    }
 
     float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
     for (const auto& kv : layoutHints) {
@@ -183,25 +251,7 @@ void SimulationWorkspace::harvestHeatSourcesFromNetlist(
     SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
 
     netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
-        ComponentType cType = comp.getType();
-        if (cType == ComponentType::VOLTAGE_SOURCE || cType == ComponentType::AC_SOURCE_DEVICE) return;
-
-        double dissPower = 0.0;
-        if (cType == ComponentType::BJT && comp.getNodes().size() >= 3) {
-            const auto& bjtNodes = comp.getNodes();
-            double vce = getSafeVoltage(state, bjtNodes[0]) - getSafeVoltage(state, bjtNodes[2]);
-            double vbe = getSafeVoltage(state, bjtNodes[1]) - getSafeVoltage(state, bjtNodes[2]);
-            double ic  = comp.calculateCurrent(simCtx, extraIdx);
-            double ib  = 0.0;
-            if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
-                ib = bjt->calculateBaseCurrent(simCtx);
-            }
-            dissPower = std::abs(vce * ic + vbe * ib) * powerGain;
-        } else {
-            double vDrop   = comp.calculateVoltageDrop(state);
-            double current = comp.calculateCurrent(simCtx, extraIdx);
-            dissPower = std::abs(vDrop * current) * powerGain;
-        }
+        double dissPower = evaluateComponentDissipationW(*netlist, comp, extraIdx, state, simCtx, powerGain);
 
         if (dissPower > 1e-9) {
             double nx = 0.5, ny = 0.5;
@@ -210,16 +260,28 @@ void SimulationWorkspace::harvestHeatSourcesFromNetlist(
                 nx = 0.12 + 0.76 * ((it->second.posX + 60.0f - minX) / spanX);
                 ny = 0.12 + 0.76 * ((it->second.posY + 30.0f - minY) / spanY);
             }
-            activeHeatSources.push_back({ comp.getName(), nx, ny, dissPower, 0 });
+            int tier = netlist->getComponentTier(comp.getName());
+            bool hasBottomInterposer = (thermalSettings.packagingModeIdx >= 1);
+            int targetLayerIdx = hasBottomInterposer
+                ? (3 + 3 * tier)
+                : ((netlist->getMaxDieTier() >= 1) ? (3 * tier) : 0);
+            activeHeatSources.push_back({ comp.getName(), nx, ny, dissPower, targetLayerIdx });
             totalDiePowerW += dissPower;
         }
     });
+
+    // Replicate unit chiplet sources across a 3x3 reticle grid in System-on-Wafer (SoW) mode
+    if (thermalSettings.packagingModeIdx == 2 && !activeHeatSources.empty()) {
+        activeHeatSources = ThermalGridConfig::tileSourcesAcrossWaferGrid(activeHeatSources, 3, 3);
+        totalDiePowerW *= 9.0;
+    }
 }
 
 double SimulationWorkspace::computeThermalSignature() const {
     const auto& cfg = thermalSolver.getConfig();
     double sig = static_cast<double>(thermalSettings.powerScaleMultiplier) * 1e6 +
-                 static_cast<double>(cfg.nx * 1000 + cfg.ny);
+                 static_cast<double>(cfg.nx * 1000 + cfg.ny) +
+                 static_cast<double>(thermalSettings.packagingModeIdx) * 2500.0;
     if (netlist && !netlist->getCurrentState().empty()) {
         for (double v : netlist->getCurrentState()) {
             sig = sig * 1.000003 + std::abs(v);
@@ -244,6 +306,39 @@ void SimulationWorkspace::updateElectroThermal(
 
     if (!netlist || netlist->getTotalSystemSize() == 0 || netlist->getCurrentState().empty()) return;
 
+    // Auto-configure Standard 3D-IC, BSPDN+CoWoS+SoIC, or System-on-Wafer (3x3 SoW) stackup
+    thermalSettings.useBspdnSoicStackup = (thermalSettings.packagingModeIdx >= 1);
+    int maxDieTier = netlist->getMaxDieTier();
+    int activeTiers = std::max(1, maxDieTier + 1);
+    int expectedLayers = (thermalSettings.packagingModeIdx >= 1)
+        ? (activeTiers * 3 + 5)
+        : ((maxDieTier >= 1) ? (activeTiers * 3 + 2) : 6);
+
+    static int lastConfiguredPkgMode = -1;
+    if (static_cast<int>(thermalSolver.getConfig().stackup.size()) != expectedLayers ||
+        lastConfiguredPkgMode != thermalSettings.packagingModeIdx)
+    {
+        ThermalGridConfig updatedCfg = thermalSolver.getConfig();
+        if (thermalSettings.packagingModeIdx == 2) {
+            updatedCfg.stackup    = ThermalGridConfig::createSystemOnWaferStackup(activeTiers);
+            updatedCfg.dieWidthM  = 6.0e-3; // 3x3 reticle wafer-scale array footprint
+            updatedCfg.dieHeightM = 4.5e-3;
+        } else if (thermalSettings.packagingModeIdx == 1) {
+            updatedCfg.stackup    = ThermalGridConfig::createBspdnCowosSoicStackup(activeTiers);
+            updatedCfg.dieWidthM  = 2.0e-3;
+            updatedCfg.dieHeightM = 1.5e-3;
+        } else {
+            updatedCfg.stackup = (maxDieTier >= 1)
+                ? ThermalGridConfig::createStackedMultiDie3DIcStackup(activeTiers)
+                : ThermalGridConfig::createDefault3DIcStackup();
+            updatedCfg.dieWidthM  = 2.0e-3;
+            updatedCfg.dieHeightM = 1.5e-3;
+        }
+        thermalSolver.setConfig(updatedCfg);
+        lastConfiguredPkgMode = thermalSettings.packagingModeIdx;
+        lastThermalSignature = -1.0;
+    }
+
     double currentSig = computeThermalSignature();
     if (std::abs(currentSig - lastThermalSignature) <= 1e-12) return;
 
@@ -252,53 +347,76 @@ void SimulationWorkspace::updateElectroThermal(
     constexpr int maxElectroThermalIters = 4;
     constexpr double relaxAlpha = 0.7;
 
+    auto getBaseComponentName = [](const std::string& srcName) -> std::string {
+        size_t rPos = srcName.rfind("_R");
+        if (rPos != std::string::npos && srcName.find('_', rPos + 2) != std::string::npos) {
+            return srcName.substr(0, rPos);
+        }
+        return srcName;
+    };
+
     for (int etIter = 0; etIter < maxElectroThermalIters; ++etIter) {
         thermalSolver.solveSteadyStateThermal(activeHeatSources);
 
-        for (const auto& src : activeHeatSources) {
-            double solvedTempK = thermalSolver.sampleTemperatureAtK(src.normX, src.normY, 0);
-            double solvedTempC = solvedTempK - 273.15;
+        std::map<std::string, double> compTempSumC;
+        std::map<std::string, int> compTileCount;
 
-            netlist->inspectComponents([&](Component& comp, MnaIndex) {
-                if (comp.getName() == src.componentName) {
-                    double prevTempC = comp.getEffectiveTempC(netlist->getTemperatureCelsius());
-                    double dampedTempC = prevTempC + relaxAlpha * (solvedTempC - prevTempC);
-                    comp.setLocalJunctionTempC(dampedTempC);
-                }
-            });
+        for (const auto& src : activeHeatSources) {
+            double solvedTempK = thermalSolver.sampleTemperatureAtK(src.normX, src.normY, src.layerIdx);
+            double solvedTempC = solvedTempK - 273.15;
+            std::string baseName = getBaseComponentName(src.componentName);
+            compTempSumC[baseName] += solvedTempC;
+            compTileCount[baseName] += 1;
         }
+
+        std::map<int, double> tierTempSumC;
+        std::map<int, int> tierCompCount;
+
+        netlist->inspectComponents([&](Component& comp, MnaIndex) {
+            auto it = compTempSumC.find(comp.getName());
+            if (it != compTempSumC.end()) {
+                double avgSolvedTempC = it->second / std::max(1, compTileCount[comp.getName()]);
+                double prevTempC = comp.getEffectiveTempC(netlist->getTemperatureCelsius());
+                double dampedTempC = prevTempC + relaxAlpha * (avgSolvedTempC - prevTempC);
+                comp.setLocalJunctionTempC(dampedTempC);
+                if (auto* finfet = dynamic_cast<BsimCmgFet*>(&comp)) {
+                    finfet->setAmbientTemperature(dampedTempC);
+                }
+                int t = netlist->getComponentTier(comp.getName());
+                tierTempSumC[t] += dampedTempC;
+                tierCompCount[t] += 1;
+            }
+        });
+
+        for (const auto& kv : tierTempSumC) {
+            int t = kv.first;
+            double avgTempC = kv.second / std::max(1, tierCompCount[t]);
+            netlist->setTierTemperatureCelsius(t, avgTempC);
+        }
+
         solveDcOperatingPoint();
 
         const auto& updatedState = netlist->getCurrentState();
         SimulationContext updatedCtx = netlist->makeSimulationContext(updatedState, 0.0, 0, 0.0);
         double powerScale = static_cast<double>(thermalSettings.powerScaleMultiplier);
+
+        std::map<std::string, double> basePowerMap;
+        netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            if (compTempSumC.find(comp.getName()) == compTempSumC.end()) return;
+            basePowerMap[comp.getName()] = evaluateComponentDissipationW(
+                *netlist, comp, extraIdx, updatedState, updatedCtx, powerScale);
+        });
+
+
         totalDiePowerW = 0.0;
-
         for (auto& src : activeHeatSources) {
-            netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
-                if (comp.getName() == src.componentName) {
-                    double pComp = 0.0;
-                    if (comp.getType() == ComponentType::BJT && comp.getNodes().size() >= 3) {
-                        const auto& bjtNodes = comp.getNodes();
-                        double vce = getSafeVoltage(updatedState, bjtNodes[0]) - getSafeVoltage(updatedState, bjtNodes[2]);
-			double vbe = getSafeVoltage(updatedState, bjtNodes[1]) - getSafeVoltage(updatedState, bjtNodes[2]);
-                        double ic  = comp.calculateCurrent(updatedCtx, extraIdx);
-                        double ib  = 0.0;
-                        if (const auto* bjt = dynamic_cast<const VbicBjtAdvanced*>(&comp)) {
-                            ib = bjt->calculateBaseCurrent(updatedCtx);
-                        }
-                        pComp = std::abs(vce * ic + vbe * ib) * powerScale;
-                    } else {
-                        double vDrop   = comp.calculateVoltageDrop(updatedState);
-                        double current = comp.calculateCurrent(updatedCtx, extraIdx);
-                        pComp = std::abs(vDrop * current) * powerScale;
-                    }
-                    src.powerWatts = pComp;
-                    totalDiePowerW += pComp;
-                }
-            });
+            std::string baseName = getBaseComponentName(src.componentName);
+            auto it = basePowerMap.find(baseName);
+            if (it != basePowerMap.end()) {
+                src.powerWatts = it->second;
+                totalDiePowerW += it->second;
+            }
         }
-
     }
 
     const auto& cfg = thermalSolver.getConfig();
@@ -349,9 +467,11 @@ void SimulationWorkspace::updateFluidThermalCfd(
     }
     cfg.medium = static_cast<CfdCoolingMedium>(cfdSettings.mediumIdx);
     cfg.channelHeightMm = (cfdSettings.mediumIdx == 1) ? 0.35 : 1.5;
+    cfg.finDensityFactor = (cfdSettings.mediumIdx == 1) ? 1.0 : 1.4;
     cfg.inletVelocityMs = static_cast<double>(cfdSettings.inletVelocityMs);
     cfg.inletTempK = static_cast<double>(cfdSettings.inletTempC) + 273.15;
     cfdSolver.setConfig(cfg);
+
 
     latestCfdResult = cfdSolver.solveConjugateHeatTransfer(activeHeatSources);
 
@@ -635,8 +755,15 @@ void SimulationWorkspace::updateElectroMechanical(
             double pLoss = std::abs(vDrop * curr);
 
             // Link 3: Prefer Tab 1 Electro-Thermal scaled power dissipation if available
+            auto getBaseCompName = [](const std::string& srcName) -> std::string {
+                size_t rPos = srcName.rfind("_R");
+                if (rPos != std::string::npos && srcName.find('_', rPos + 2) != std::string::npos) {
+                    return srcName.substr(0, rPos);
+                }
+                return srcName;
+            };
             for (const auto& hs : activeHeatSources) {
-                if (hs.componentName == comp.getName() && hs.powerWatts > 1e-12) {
+                if (getBaseCompName(hs.componentName) == comp.getName() && hs.powerWatts > 1e-12) {
                     pLoss = hs.powerWatts;
                     break;
                 }
@@ -731,8 +858,13 @@ void SimulationWorkspace::updateReliabilityPrediction(
             if (it != layoutHints.end()) typeLabel = it->second.typeStr;
 
             if (cType == ComponentType::MOSFET || cType == ComponentType::FINFET ||
-                cType == ComponentType::RIBBONFET || cType == ComponentType::GAA_FET) {
+                cType == ComponentType::RIBBONFET || cType == ComponentType::GAA_FET ||
+                cType == ComponentType::MOS2_FET || cType == ComponentType::CNTFET ||
+                cType == ComponentType::NCFET) {
                 ratedV = 1.8; ratedP = 0.15; pkgLen = 8.0; heavyOrBga = true;
+            } else if (cType == ComponentType::MRAM_CELL || cType == ComponentType::RERAM_CELL ||
+                       cType == ComponentType::FEFET_CELL || cType == ComponentType::MEMRISTOR_CELL) {
+                ratedV = 2.0; ratedP = 0.05; pkgLen = 4.0; heavyOrBga = false;
             } else if (cType == ComponentType::BJT || cType == ComponentType::DIODE) {
                 ratedV = 12.0; ratedP = 0.35; pkgLen = 4.5;
             } else if (cType == ComponentType::INDUCTOR) {

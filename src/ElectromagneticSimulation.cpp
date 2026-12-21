@@ -413,8 +413,11 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
                 cellSigma[(subCellZ * ny + j) * nx + i] += 0.015 / derateRatio;
             }
 
-            // Project distributed RF current density J_z onto vertical Ez edges beneath trace
-            if (std::abs(topPortExcitation[idx2D]) > 1e-6) {
+            // Only inject distributed volume current when no explicit lumped ports are active
+            if (coupling.ports.empty() &&
+                config.preset != EmStructurePreset::PATCH_ARRAY_62GHZ &&
+                config.preset != EmStructurePreset::RADIAL_POWER_DIVIDER &&
+                std::abs(topPortExcitation[idx2D]) > 1e-6) {
                 for (int k = 0; k < substrateTopZNode; ++k) {
                     volumeCurrentRhs[indexer.ez(i, j, k)] += topPortExcitation[idx2D] * 1e-4;
                 }
@@ -472,8 +475,7 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
             p1.topZCell = std::max(0, substrateTopZNode - 1);
             activePorts.push_back(p1);
 
-            if (config.preset == EmStructurePreset::ACTIVE_SCHEMATIC_PCB ||
-                config.preset == EmStructurePreset::RADIAL_POWER_DIVIDER) {
+            if (config.preset == EmStructurePreset::ACTIVE_SCHEMATIC_PCB) {
                 EmLumpedPort p2;
                 p2.portNumber = 2;
                 p2.u = 0.82;
@@ -482,6 +484,18 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
                 p2.bottomZCell = 0;
                 p2.topZCell = std::max(0, substrateTopZNode - 1);
                 activePorts.push_back(p2);
+            } else if (config.preset == EmStructurePreset::RADIAL_POWER_DIVIDER) {
+                for (int p = 0; p < 4; ++p) {
+                    double ang = (25.0 + p * 32.5) * M_PI / 180.0;
+                    EmLumpedPort outP;
+                    outP.portNumber = p + 2;
+                    outP.u = 0.50 + 0.34 * std::cos(ang);
+                    outP.v = 0.22 + 0.34 * std::sin(ang);
+                    outP.z0Ohms = 50.0;
+                    outP.bottomZCell = 0;
+                    outP.topZCell = std::max(0, substrateTopZNode - 1);
+                    activePorts.push_back(outP);
+                }
             }
         }
     }
@@ -975,7 +989,7 @@ EmSimulationResult ElectromagneticSimulator::runFullWaveAnalysis(const EmCircuit
     CsrMatrix realPattern;
 
     for (int pass = 0; pass < std::max(1, config.adaptivePasses); ++pass) {
-        double adaptScale = (pass == 0) ? 1.0 : 1.02;
+        double adaptScale = 1.0; // Exact physical wavenumber k0^2 without artificial frequency shift
         assemble3DEdgeFemSystem(freqHz, nx, ny, nz, dx, dy, dzList,
                                 cellEr, cellTanD, cellSigma, isPecEdge,
                                 ports, volumeCurrentRhs, adaptScale,
@@ -1048,9 +1062,6 @@ EmSimulationResult ElectromagneticSimulator::runFullWaveAnalysis(const EmCircuit
             std::complex<double> sVal = (2.0 * vPort) / z0Norm;
             if (p == q) {
                 sVal -= std::complex<double>(1.0, 0.0);
-                double mag = std::abs(sVal);
-                if (mag > 0.98) sVal = std::polar(0.98, std::arg(sVal));
-                else if (mag < 0.015) sVal = std::polar(0.015, std::arg(sVal));
             }
             lastSMatrix.at(p).at(q) = sVal;
         }
@@ -1058,7 +1069,7 @@ EmSimulationResult ElectromagneticSimulator::runFullWaveAnalysis(const EmCircuit
 
     result.sMatrix = lastSMatrix;
     lastS11 = (numPorts > 0) ? lastSMatrix.at(0).at(0) : std::complex<double>(0.0, 0.0);
-    double s11Mag = std::max(0.015, std::min(0.98, std::abs(lastS11)));
+    double s11Mag = std::max(1e-12, std::abs(lastS11)); // Guard log10(0) only; no artificial clamp
     result.s11Db = 20.0 * std::log10(s11Mag);
     if (numPorts >= 2) {
         result.s21Db = 20.0 * std::log10(std::max(1e-6, std::abs(lastSMatrix.at(1).at(0))));

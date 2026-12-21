@@ -12,6 +12,8 @@
 #include <vector>
 #include <algorithm>
 
+class BsimCmgFet;
+
 struct EmPortBackAnnotation {
     bool enabled = false;
     NetNode portPos{0};
@@ -28,6 +30,7 @@ struct NetlistSimulationOptions {
     double relTol = 1e-3;
     double absTol = 1e-6;
     int maxIterations = 20;
+    bool useInitialConditions = false; // Preserve existing stateV/historicV without resetting DC OP
 };
 
 struct StepDirective {
@@ -183,6 +186,10 @@ private:
     std::map<std::string, int> componentTierMap;   // Maps component name -> Silicon Die Tier (0, 1, 2...)
     std::map<int, double> tierTemperatureCelsius;  // Maps Die Tier -> Solved FVM Junction Temp (C)
 
+    // Pre-partitioned component pointers for zero-allocation OpenMP stamping
+    std::vector<BsimCmgFet*> cachedOsdiFets;
+    std::vector<Component*> cachedOtherComps;
+
 public:
     Netlist() = default;
     Netlist(const Netlist&) = delete;
@@ -213,6 +220,8 @@ public:
         measureResults.clear();
         componentTierMap.clear();
         tierTemperatureCelsius.clear();
+        cachedOsdiFets.clear();
+        cachedOtherComps.clear();
     }
 
     // --- 3D-IC Multi-Die Stacking & Thermal Coupling Helpers ---
