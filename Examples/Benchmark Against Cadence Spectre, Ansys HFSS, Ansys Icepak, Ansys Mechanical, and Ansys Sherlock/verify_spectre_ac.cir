@@ -1,0 +1,8 @@
+
+* Analytical & Spectre AC Low-Pass Filter Benchmark
+VIN in 0 DC 0 AC 1.0
+R1 in out 1k
+C1 out 0 159.154943p
+.AC DEC 100 10k 100Meg
+.MEASURE AC fc_3db WHEN VDB(out)=-3.0103
+.END

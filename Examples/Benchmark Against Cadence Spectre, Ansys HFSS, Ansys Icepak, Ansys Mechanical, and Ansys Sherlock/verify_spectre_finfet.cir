@@ -1,0 +1,11 @@
+
+* Cadence Spectre BSIM-CMG 14nm FinFET Inverter FO1 Benchmark
+.TEMP 27
+VDD vdd 0 DC 0.80
+VIN in 0 PULSE(0 0.80 50p 0.1p 0.1p 200p 400p)
+MP out in vdd vdd PFINFET L=14n NFIN=4
+MN out in 0   0   NFINFET L=14n NFIN=3
+CL out 0 15f
+.TRAN 1p 300p
+.MEASURE TRAN tpd_inv TRIG V(in) VAL=0.40 RISE=1 TARG V(out) VAL=0.40 FALL=1
+.END

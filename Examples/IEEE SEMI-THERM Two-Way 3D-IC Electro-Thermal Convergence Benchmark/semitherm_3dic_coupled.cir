@@ -1,0 +1,40 @@
+* ============================================================================
+* FreyaLab 3D-IC Two-Tier Stacked Die Netlist (Logic Tier 0 + Cache Tier 1)
+* ============================================================================
+.TEMP 27
+
+* --- Power Supply & Input Stimulus on Base Package ---
+VDD_PKG Tier0_VDD 0 DC 0.85
+VIN_DRV Tier0_IN  0 PULSE(0 0.85 1n 50p 50p 2n 4n)
+
+* --- Subcircuit Blueprint for Tier 0 (Bottom 14nm FinFET Logic Driver) ---
+.SUBCKT LOGIC_DRIVER VDD IN OUT
+M_P1 OUT IN VDD VDD PFINFET L=14n NFIN=4
+M_N1 OUT IN 0   0   NFINFET L=14n NFIN=2
+.ENDS
+
+* --- Subcircuit Blueprint for Tier 1 (Top 14nm FinFET Receiver / Cache Cell) ---
+.SUBCKT CACHE_RECEIVER VDD IN OUT
+M_P2 OUT IN VDD VDD PFINFET L=14n NFIN=3
+M_N2 OUT IN 0   0   NFINFET L=14n NFIN=2
+C_LOAD OUT 0 25f
+.ENDS
+
+* --- Instantiate Vertically Stacked Silicon Dies ---
+X_DIE0 Tier0_VDD Tier0_IN  Tier0_OUT LOGIC_DRIVER   TIER=0
+X_DIE1 Tier1_VDD Tier1_IN  Tier1_OUT CACHE_RECEIVER TIER=1
+
+* Active logic & cache macro power draw (~1.44 mW base -> ~360 mW @ 250x)
+R_ACT0 Tier0_VDD 0 4
+R_ACT1 Tier1_VDD 0 4
+
+* --- Vertical Through-Silicon Vias (TSVs) Connecting Tier 0 <-> Tier 1 ---
+
+TSV_VDD Tier0_VDD Tier1_VDD R=0.00522168 L=1.71429p C=45f
+TSV_SIG Tier0_OUT Tier1_IN  R=0.0119353 L=2.57143p C=25f
+
+* --- Transient Simulation & .MEASURE Delay/Droop Metrics ---
+.TRAN 20p 10n
+.MEASURE TRAN tpd_3d_intertier TRIG V(Tier0_IN) VAL=0.425 RISE=1 TARG V(Tier1_OUT) VAL=0.425 RISE=1
+.MEASURE TRAN vdd_tier1_min    MIN  V(Tier1_VDD) FROM=1n TO=10n
+.END

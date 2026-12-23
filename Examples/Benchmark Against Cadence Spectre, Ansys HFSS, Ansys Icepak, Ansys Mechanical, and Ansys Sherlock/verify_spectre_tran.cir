@@ -1,0 +1,8 @@
+
+* Analytical & Spectre Transient RC Step Delay Benchmark
+VIN in 0 PULSE(0 1.0 10n 1p 1p 500n 1u)
+R1 in out 1k
+C1 out 0 100p
+.TRAN 100p 300n
+.MEASURE TRAN tpd_rc TRIG V(in) VAL=0.5 RISE=1 TARG V(out) VAL=0.5 RISE=1
+.END

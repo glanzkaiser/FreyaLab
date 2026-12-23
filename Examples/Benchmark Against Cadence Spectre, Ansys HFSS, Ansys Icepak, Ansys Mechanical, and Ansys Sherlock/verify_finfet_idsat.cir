@@ -1,0 +1,8 @@
+
+.TEMP 27
+VDD vdd 0 DC 0.80
+VIN in  0 DC 0.80
+MN out in 0 0 NFINFET L=14n NFIN=3
+VDS out 0 DC 0.80
+.OP
+.END

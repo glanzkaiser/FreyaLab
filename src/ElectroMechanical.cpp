@@ -1,11 +1,113 @@
-// ElectroMechanical.cpp
 #include "freyalab/ElectroMechanical.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <vector>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+namespace {
+
+// 3D Isoparametric 8-Node Hexahedral (HEX8) Element Stiffness & Thermal Load
+struct Hex8ElementData {
+    double ke[24][24];
+    double fThUnit[24]; // Thermal force per unit (alpha * dT)
+    double bCenter[6][24]; // Strain-displacement matrix at element center (xi=eta=zeta=0)
+};
+
+static Hex8ElementData buildHex8Element(double dx, double dy, double dz, double E, double nu) {
+    Hex8ElementData el{};
+    const double c1 = E / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    const double cDiag = c1 * (1.0 - nu);
+    const double cOff  = c1 * nu;
+    const double cShr  = E / (2.0 * (1.0 + nu));
+
+    double D[6][6] = {};
+    D[0][0] = D[1][1] = D[2][2] = cDiag;
+    D[0][1] = D[0][2] = D[1][0] = D[1][2] = D[2][0] = D[2][1] = cOff;
+    D[3][3] = D[4][4] = D[5][5] = cShr;
+
+    // HEX8 local node natural coordinates (-1 or +1)
+    constexpr double xiN[8]   = {-1,  1,  1, -1, -1,  1,  1, -1};
+    constexpr double etaN[8]  = {-1, -1,  1,  1, -1, -1,  1,  1};
+    constexpr double zetaN[8] = {-1, -1, -1, -1,  1,  1,  1,  1};
+
+    const double invJx = 2.0 / dx;
+    const double invJy = 2.0 / dy;
+    const double invJz = 2.0 / dz;
+    const double detJ  = (dx * dy * dz) / 8.0;
+
+    auto evalB = [&](double xi, double eta, double zeta, double B[6][24]) {
+        for (int r = 0; r < 6; ++r)
+            for (int c = 0; c < 24; ++c)
+                B[r][c] = 0.0;
+
+        for (int a = 0; a < 8; ++a) {
+            double dN_dxi   = 0.125 * xiN[a]   * (1.0 + etaN[a] * eta) * (1.0 + zetaN[a] * zeta);
+            double dN_deta  = 0.125 * etaN[a]  * (1.0 + xiN[a]  * xi)  * (1.0 + zetaN[a] * zeta);
+            double dN_dzeta = 0.125 * zetaN[a] * (1.0 + xiN[a]  * xi)  * (1.0 + etaN[a]  * eta);
+
+            double dNx = dN_dxi * invJx;
+            double dNy = dN_deta * invJy;
+            double dNz = dN_dzeta * invJz;
+
+            int col = 3 * a;
+            B[0][col]     = dNx;
+            B[1][col + 1] = dNy;
+            B[2][col + 2] = dNz;
+            B[3][col]     = dNy; B[3][col + 1] = dNx;
+            B[4][col + 1] = dNz; B[4][col + 2] = dNy;
+            B[5][col]     = dNz; B[5][col + 2] = dNx;
+        }
+    };
+
+    // Evaluate B at center for centroidal stress recovery
+    evalB(0.0, 0.0, 0.0, el.bCenter);
+
+    // 2x2x2 Gauss-Legendre quadrature points
+    const double gp = 1.0 / std::sqrt(3.0);
+    const double gPts[2] = {-gp, gp};
+
+    // D * [1, 1, 1, 0, 0, 0]^T = (cDiag + 2*cOff) * [1, 1, 1, 0, 0, 0]^T = E / (1 - 2*nu)
+    const double dTherm = E / (1.0 - 2.0 * nu);
+
+    for (double xi : gPts) {
+        for (double eta : gPts) {
+            for (double zeta : gPts) {
+                double B[6][24];
+                evalB(xi, eta, zeta, B);
+
+                // DB = D * B
+                double DB[6][24] = {};
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 24; ++c) {
+                        for (int k = 0; k < 6; ++k) {
+                            DB[r][c] += D[r][k] * B[k][c];
+                        }
+                    }
+                }
+
+                // Ke += B^T * DB * detJ (Gauss weight = 1.0)
+                for (int i = 0; i < 24; ++i) {
+                    for (int j = 0; j < 24; ++j) {
+                        double sum = 0.0;
+                        for (int k = 0; k < 6; ++k) {
+                            sum += B[k][i] * DB[k][j];
+                        }
+                        el.ke[i][j] += sum * detJ;
+                    }
+                    // Thermal load vector: B^T * D * eps_th * detJ
+                    el.fThUnit[i] += (B[0][i] + B[1][i] + B[2][i]) * dTherm * detJ;
+                }
+            }
+        }
+    }
+    return el;
+}
+
+} // namespace
 
 ElectroMechanicalSolver::ElectroMechanicalSolver(const ElectroMechanicalConfig& cfg)
     : config(cfg) {}
@@ -301,102 +403,265 @@ ElectroMechanicalResult ElectroMechanicalSolver::solve(
     res.maxTempRiseK = res.peakTempK - config.ambientTempK;
 
     // =========================================================================
-    // STAGE 3: 3D STRUCTURAL DISPLACEMENT, CTE WARPAGE, LORENTZ BENDING & VON MISES
+    // STAGE 3: GENUINE 3D HEXAHEDRAL FINITE ELEMENT SOLVER ([K]{u} = {F})
     // =========================================================================
     const double lenM = config.lengthMm * 1e-3;
     const double widM = config.widthMm  * 1e-3;
     const double hgtM = config.heightMm * 1e-3;
+    const double eCopperPa = config.copperYoungsGpa * 1e9;
+    const double momentI   = std::max(1e-16, (widM * std::pow(hgtM, 3)) / 12.0);
 
-    // Average thermal rise & CTE mismatch curvature (Timoshenko bi-material bending model)
-    double sumDeltaT = 0.0;
-    double topDeltaT = 0.0;
-    double botDeltaT = 0.0;
-    int topCount = 0, botCount = 0;
+    const int nDof = 3 * nTotal;
+    const int nElemX = nx - 1;
+    const int nElemY = ny - 1;
+    const int nElemZ = nz - 1;
 
-    for (int iz = 0; iz < nz; ++iz) {
-        for (int iy = 0; iy < ny; ++iy) {
-            for (int ix = 0; ix < nx; ++ix) {
-                double dT = res.temperatureK[idx3(ix, iy, iz)] - config.ambientTempK;
-                sumDeltaT += dT;
-                if (iz >= nz - 2) { topDeltaT += dT; topCount++; }
-                else              { botDeltaT += dT; botCount++; }
+    // Precompute element prototypes for Copper and Substrate
+    Hex8ElementData hexCu  = buildHex8Element(dx, dy, dz, config.copperYoungsGpa * 1e9, config.copperPoisson);
+    Hex8ElementData hexSub = buildHex8Element(dx, dy, dz, config.subYoungsGpa * 1e9, config.subPoisson);
+
+    // Sparse CSR Assembly for Global Stiffness Matrix [K]
+    std::vector<std::vector<std::pair<int, double>>> adj(nDof);
+    std::vector<double> F(nDof, 0.0);
+    std::vector<uint8_t> isFixedDof(nDof, 0);
+
+    // Mark Dirichlet boundary conditions (clamped anchors: ux = uy = uz = 0)
+    for (int i = 0; i < nTotal; ++i) {
+        if (res.isClampedAnchor[i]) {
+            isFixedDof[3 * i]     = 1;
+            isFixedDof[3 * i + 1] = 1;
+            isFixedDof[3 * i + 2] = 1;
+        }
+    }
+
+    auto addGlobalStiff = [&](int row, int col, double val) {
+        if (std::abs(val) < 1e-22) return;
+        for (auto& kv : adj[row]) {
+            if (kv.first == col) {
+                kv.second += val;
+                return;
+            }
+        }
+        adj[row].push_back({col, val});
+    };
+
+    const double pressurePa = config.appliedPressureMpa * 1e6;
+
+    for (int ez = 0; ez < nElemZ; ++ez) {
+        for (int ey = 0; ey < nElemY; ++ey) {
+            for (int ex = 0; ex < nElemX; ++ex) {
+                int nIds[8] = {
+                    idx3(ex,     ey,     ez),
+                    idx3(ex + 1, ey,     ez),
+                    idx3(ex + 1, ey + 1, ez),
+                    idx3(ex,     ey + 1, ez),
+                    idx3(ex,     ey,     ez + 1),
+                    idx3(ex + 1, ey,     ez + 1),
+                    idx3(ex + 1, ey + 1, ez + 1),
+                    idx3(ex,     ey + 1, ez + 1)
+                };
+
+                // Determine element material & average thermal strain + body force
+                int condVotes = 0;
+                double avgDt = 0.0;
+                double avgLorentz = 0.0;
+                for (int a = 0; a < 8; ++a) {
+                    if (res.isConductorCell[nIds[a]]) condVotes++;
+                    avgDt += (res.temperatureK[nIds[a]] - config.ambientTempK);
+                    avgLorentz += res.lorentzForceNm3[nIds[a]];
+                }
+                avgDt /= 8.0;
+                avgLorentz /= 8.0;
+
+                bool isCuElem = (condVotes >= 4);
+                const Hex8ElementData& hex = isCuElem ? hexCu : hexSub;
+                double alpha = (isCuElem ? config.copperCtePpmK : config.subCtePpmK) * 1e-6;
+                double epsTh = alpha * avgDt;
+
+                int dofs[24];
+                for (int a = 0; a < 8; ++a) {
+                    dofs[3 * a]     = 3 * nIds[a];
+                    dofs[3 * a + 1] = 3 * nIds[a] + 1;
+                    dofs[3 * a + 2] = 3 * nIds[a] + 2;
+                }
+
+                // Assemble Ke and nodal forces (Thermal + Lorentz JxB + Top Pressure)
+                double fLorentzNode = (avgLorentz * cellVol) / 8.0;
+                double fPressNode   = (ez == nElemZ - 1) ? (-pressurePa * dx * dy / 4.0) : 0.0;
+
+                for (int i = 0; i < 24; ++i) {
+                    int rDof = dofs[i];
+                    F[rDof] += hex.fThUnit[i] * epsTh;
+                    if (i % 3 == 1) F[rDof] += fLorentzNode; // Lateral Lorentz J x B_z force
+                    if (i % 3 == 2 && i >= 12) F[rDof] += fPressNode; // Top face (z+) normal pressure
+
+                    for (int j = 0; j < 24; ++j) {
+                        addGlobalStiff(rDof, dofs[j], hex.ke[i][j]);
+                    }
+                }
             }
         }
     }
-    double meanDeltaT = sumDeltaT / std::max(1, nTotal);
-    double meanTopDt  = topDeltaT / std::max(1, topCount);
-    double meanBotDt  = botDeltaT / std::max(1, botCount);
 
-    double cteDiff = (config.copperCtePpmK - config.subCtePpmK) * 1e-6;
-    double gradTempZ = (meanTopDt - meanBotDt) / std::max(hgtM * 0.5, 1e-4);
-    double thermalCurvature = (cteDiff * meanDeltaT + (config.copperCtePpmK * 1e-6) * gradTempZ * hgtM) /
-                              std::max(hgtM, 1e-4);
-
-    // Lorentz magnetic bending + Mechanical surface pressure deflection
-    double eCopperPa = config.copperYoungsGpa * 1e9;
-    double momentI = std::max(1e-16, (widM * std::pow(hgtM, 3)) / 12.0);
-    double lineForceEm = res.maxLorentzForceNm3 * (widM * hgtM * 0.25);
-    double maxEmDeflM = (5.0 * lineForceEm * std::pow(lenM, 4)) / (384.0 * eCopperPa * momentI);
-
-    double pressurePa = config.appliedPressureMpa * 1e6;
-    double lineForcePress = pressurePa * widM;
-    double maxPressDeflM = -(5.0 * lineForcePress * std::pow(lenM, 4)) / (384.0 * eCopperPa * momentI);
-
-
-    for (int iz = 0; iz < nz; ++iz) {
-        double zNorm = static_cast<double>(iz) / std::max(1, nz - 1) - 0.5;
-        for (int iy = 0; iy < ny; ++iy) {
-            double vNorm = static_cast<double>(iy) / std::max(1, ny - 1) - 0.5;
-            for (int ix = 0; ix < nx; ++ix) {
-                int id = idx3(ix, iy, iz);
-                double uNorm = static_cast<double>(ix) / std::max(1, nx - 1) - 0.5;
-                double dTLocal = res.temperatureK[id] - config.ambientTempK;
-
-                double cteLocal = (res.isConductorCell[id] ? config.copperCtePpmK : config.subCtePpmK) * 1e-6;
-                double eModPa   = (res.isConductorCell[id] ? config.copperYoungsGpa : config.subYoungsGpa) * 1e9;
-                double nu       = res.isConductorCell[id] ? config.copperPoisson : config.subPoisson;
-
-                // Clamped ends suppress axial expansion -> build compressive thermal stress
-                double anchorFactor = res.isClampedAnchor[id] ? 0.0 : (1.0 - std::pow(2.0 * uNorm, 4));
-                double uxM = cteLocal * dTLocal * (uNorm * lenM) * anchorFactor;
-                double uyM = cteLocal * dTLocal * (vNorm * widM) * (0.35 + 0.65 * anchorFactor);
-
-                // Arching warpage (Thermal CTE mismatch + Lorentz magnetic force + Mechanical Pressure)
-                double archProfile = std::max(0.0, 1.0 - 4.0 * uNorm * uNorm);
-                double uzM = (0.5 * thermalCurvature * (lenM * lenM * 0.25) * archProfile) +
-                             ((maxEmDeflM + maxPressDeflM) * archProfile) +
-                             (cteLocal * dTLocal * zNorm * hgtM) -
-                             ((pressurePa / std::max(1e6, eModPa)) * (zNorm + 0.5) * hgtM);
-
-                if (res.isClampedAnchor[id]) {
-                    uxM = 0.0; uyM = 0.0; uzM = 0.0;
+    // Enforce Dirichlet BCs symmetrically on [K] and {F}
+    for (int r = 0; r < nDof; ++r) {
+        if (isFixedDof[r]) {
+            adj[r].clear();
+            adj[r].push_back({r, 1.0});
+            F[r] = 0.0;
+        } else {
+            for (auto& kv : adj[r]) {
+                if (isFixedDof[kv.first]) {
+                    kv.second = 0.0;
                 }
-
-                res.dispXMm[id] = uxM * 1e3;
-                res.dispYMm[id] = uyM * 1e3;
-                res.dispZMm[id] = uzM * 1e3;
-                res.totalDispMm[id] = std::sqrt(uxM * uxM + uyM * uyM + uzM * uzM) * 1e3;
-
-                // Exact 1D/3D Thermo-Elasticity + Euler-Bernoulli Bending -> von Mises invariant
-                // Clamped ends suppress axial thermal expansion (eps_xx = -alpha * dT -> sigma_xx = E * alpha * dT)
-                double epsThermalConstraint = res.isClampedAnchor[id] ? (cteLocal * dTLocal) : 0.0;
-                double sigmaAxialPa   = eModPa * epsThermalConstraint;
-                double sigmaBendingPa = eModPa * std::abs(zNorm * hgtM) * std::abs(thermalCurvature);
-                double sigmaEmPa      = (res.lorentzForceNm3[id] * lenM * lenM) / std::max(8.0 * hgtM, 1e-4);
-                double sigmaPressBend = std::abs(pressurePa) * (0.75 * std::pow(lenM / std::max(hgtM, 1e-4), 2) * archProfile * std::abs(zNorm) + 1.0);
-                double tauShearPa     = 0.5 * std::abs(cteDiff * dTLocal) * eModPa * (res.isClampedAnchor[id] ? 1.0 : 0.0);
-
-                double s1 = sigmaAxialPa + sigmaBendingPa + sigmaEmPa + sigmaPressBend;
-                double s2 = -nu * sigmaAxialPa - 0.5 * std::abs(pressurePa);
-
-                double vonMisesPa = std::sqrt(s1 * s1 - s1 * s2 + s2 * s2 + 3.0 * tauShearPa * tauShearPa);
-                double vonMisesMpa = vonMisesPa * 1e-6;
-
-                res.vonMisesStressMpa[id] = vonMisesMpa;
-                res.maxDisplacementMm = std::max(res.maxDisplacementMm, res.totalDispMm[id]);
-                res.maxVonMisesMpa = std::max(res.maxVonMisesMpa, vonMisesMpa);
             }
         }
+    }
+
+    // Jacobi-Preconditioned Conjugate Gradient (PCG) Solver for [K]{u} = {F}
+    std::vector<double> u(nDof, 0.0);
+    std::vector<double> rVec = F;
+    std::vector<double> invDiag(nDof, 1.0);
+    for (int i = 0; i < nDof; ++i) {
+        for (const auto& kv : adj[i]) {
+            if (kv.first == i && std::abs(kv.second) > 1e-20) {
+                invDiag[i] = 1.0 / kv.second;
+                break;
+            }
+        }
+    }
+
+    std::vector<double> zVec(nDof), pVec(nDof), Ap(nDof);
+    double rzOld = 0.0;
+    for (int i = 0; i < nDof; ++i) {
+        zVec[i] = invDiag[i] * rVec[i];
+        pVec[i] = zVec[i];
+        rzOld += rVec[i] * zVec[i];
+    }
+
+    const double tol2 = 1e-18 * std::max(1.0, rzOld);
+    for (int iter = 0; iter < 600; ++iter) {
+        if (rzOld <= tol2) break;
+
+        for (int i = 0; i < nDof; ++i) {
+            double sum = 0.0;
+            for (const auto& kv : adj[i]) {
+                sum += kv.second * pVec[kv.first];
+            }
+            Ap[i] = sum;
+        }
+
+        double pAp = 0.0;
+        for (int i = 0; i < nDof; ++i) pAp += pVec[i] * Ap[i];
+        if (std::abs(pAp) < 1e-30) break;
+
+        double alphaCg = rzOld / pAp;
+        double rzNew = 0.0;
+        for (int i = 0; i < nDof; ++i) {
+            u[i]    += alphaCg * pVec[i];
+            rVec[i] -= alphaCg * Ap[i];
+            zVec[i]  = invDiag[i] * rVec[i];
+            rzNew   += rVec[i] * zVec[i];
+        }
+
+        double betaCg = rzNew / std::max(1e-30, rzOld);
+        for (int i = 0; i < nDof; ++i) {
+            pVec[i] = zVec[i] + betaCg * pVec[i];
+        }
+        rzOld = rzNew;
+    }
+
+    // Store Nodal Displacements
+    for (int i = 0; i < nTotal; ++i) {
+        res.dispXMm[i] = u[3 * i]     * 1e3;
+        res.dispYMm[i] = u[3 * i + 1] * 1e3;
+        res.dispZMm[i] = u[3 * i + 2] * 1e3;
+        res.totalDispMm[i] = std::sqrt(u[3 * i] * u[3 * i] +
+                                       u[3 * i + 1] * u[3 * i + 1] +
+                                       u[3 * i + 2] * u[3 * i + 2]) * 1e3;
+        res.maxDisplacementMm = std::max(res.maxDisplacementMm, res.totalDispMm[i]);
+    }
+
+    // Recover 3D Cauchy Stress Tensor sigma = [D] * ([B]{u} - {eps_th}) & Nodal Averaged von Mises
+    std::vector<double> nodalVmSum(nTotal, 0.0);
+    std::vector<int> nodalVmCount(nTotal, 0);
+
+    for (int ez = 0; ez < nElemZ; ++ez) {
+        for (int ey = 0; ey < nElemY; ++ey) {
+            for (int ex = 0; ex < nElemX; ++ex) {
+                int nIds[8] = {
+                    idx3(ex,     ey,     ez),
+                    idx3(ex + 1, ey,     ez),
+                    idx3(ex + 1, ey + 1, ez),
+                    idx3(ex,     ey + 1, ez),
+                    idx3(ex,     ey,     ez + 1),
+                    idx3(ex + 1, ey,     ez + 1),
+                    idx3(ex + 1, ey + 1, ez + 1),
+                    idx3(ex,     ey + 1, ez + 1)
+                };
+
+                int condVotes = 0;
+                double avgDt = 0.0;
+                double ue[24];
+                for (int a = 0; a < 8; ++a) {
+                    if (res.isConductorCell[nIds[a]]) condVotes++;
+                    avgDt += (res.temperatureK[nIds[a]] - config.ambientTempK);
+                    ue[3 * a]     = u[3 * nIds[a]];
+                    ue[3 * a + 1] = u[3 * nIds[a] + 1];
+                    ue[3 * a + 2] = u[3 * nIds[a] + 2];
+                }
+                avgDt /= 8.0;
+
+                bool isCuElem = (condVotes >= 4);
+                const Hex8ElementData& hex = isCuElem ? hexCu : hexSub;
+                double E  = (isCuElem ? config.copperYoungsGpa : config.subYoungsGpa) * 1e9;
+                double nu = isCuElem ? config.copperPoisson : config.subPoisson;
+                double alpha = (isCuElem ? config.copperCtePpmK : config.subCtePpmK) * 1e-6;
+                double epsTh = alpha * avgDt;
+
+                // Mechanical strain: eps_mech = B * u_e - eps_th
+                double eps[6] = {};
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 24; ++c) {
+                        eps[r] += hex.bCenter[r][c] * ue[c];
+                    }
+                }
+                eps[0] -= epsTh;
+                eps[1] -= epsTh;
+                eps[2] -= epsTh;
+
+                // 3D Isotropic Hooke's Law
+                double c1 = E / ((1.0 + nu) * (1.0 - 2.0 * nu));
+                double cDiag = c1 * (1.0 - nu);
+                double cOff  = c1 * nu;
+                double cShr  = E / (2.0 * (1.0 + nu));
+
+                double sxx = cDiag * eps[0] + cOff * (eps[1] + eps[2]);
+                double syy = cDiag * eps[1] + cOff * (eps[0] + eps[2]);
+                double szz = cDiag * eps[2] + cOff * (eps[0] + eps[1]);
+                double txy = cShr * eps[3];
+                double tyz = cShr * eps[4];
+                double txz = cShr * eps[5];
+
+                // Full 3D von Mises stress invariant
+                double vmPa = std::sqrt(0.5 * ((sxx - syy) * (sxx - syy) +
+                                               (syy - szz) * (syy - szz) +
+                                               (szz - sxx) * (szz - sxx) +
+                                               6.0 * (txy * txy + tyz * tyz + txz * txz)));
+                double vmMpa = vmPa * 1e-6;
+
+                for (int a = 0; a < 8; ++a) {
+                    nodalVmSum[nIds[a]] += vmMpa;
+                    nodalVmCount[nIds[a]]++;
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < nTotal; ++i) {
+        double vm = (nodalVmCount[i] > 0) ? (nodalVmSum[i] / nodalVmCount[i]) : 0.0;
+        res.vonMisesStressMpa[i] = vm;
+        res.maxVonMisesMpa = std::max(res.maxVonMisesMpa, vm);
     }
 
     res.safetyFactor = config.copperYieldMpa / std::max(res.maxVonMisesMpa, 1e-3);
@@ -424,7 +689,7 @@ std::vector<double> ElectroMechanicalSolver::extractLayerSlice(
     for (int iy = 0; iy < ny; ++iy) {
         for (int ix = 0; ix < nx; ++ix) {
             slice[iy * nx + ix] = field3D[(zClamped * ny + iy) * nx + ix];
-	}
+        }
     }
     return slice;
 }

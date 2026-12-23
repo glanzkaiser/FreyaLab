@@ -408,9 +408,7 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
                 isPecEdge[indexer.ey(i,     j, substrateTopZNode)] = true;
                 isPecEdge[indexer.ey(i + 1, j, substrateTopZNode)] = true;
 
-                // Map temperature-derated copper conductivity sigma(T) into ohmic loss beneath trace
-                double derateRatio = std::max(0.1, std::min(1.0, topSigmaGrid[idx2D] / 5.8e7));
-                cellSigma[(subCellZ * ny + j) * nx + i] += 0.015 / derateRatio;
+                // Keep substrate dielectric conductivity physical; conductor thermal loss is modeled via surface impedance
             }
 
             // Only inject distributed volume current when no explicit lumped ports are active
@@ -485,7 +483,7 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
                 p2.topZCell = std::max(0, substrateTopZNode - 1);
                 activePorts.push_back(p2);
             } else if (config.preset == EmStructurePreset::RADIAL_POWER_DIVIDER) {
-                for (int p = 0; p < 4; ++p) {
+                for (int p = 0; p < 5; ++p) {
                     double ang = (25.0 + p * 32.5) * M_PI / 180.0;
                     EmLumpedPort outP;
                     outP.portNumber = p + 2;
@@ -618,23 +616,22 @@ void ElectromagneticSimulator::assemble3DEdgeFemSystem(
                 double tanD  = cellTanD[cIdx];
                 double sigma = cellSigma[cIdx];
 
-                // Shift low-frequency gradient nullspace slightly into the complex plane for fast BiCGSTAB convergence
-                double regSigma = std::max(sigma, 1e-3 * omega * EPS0 * er);
+                // Minimal gradient-nullspace regularization without distorting high-Q substrate/air loss tangent
+                double regSigma = std::max(sigma, 1e-7 * omega * EPS0 * er);
                 std::complex<double> epsComplex(er, -er * tanD - regSigma / (omega * EPS0));
                 double k0Sq = (k0 * k0) * adaptScale;
 
-                std::vector<int> edges(12, 0);
-                indexer.getCellEdges(i, j, k, edges.data());
+                int edges[12] = {};
+                indexer.getCellEdges(i, j, k, edges);
 
-                std::vector<std::vector<std::complex<double>>> Ke(
-                    12, std::vector<std::complex<double>>(12, std::complex<double>(0.0, 0.0)));
+                std::complex<double> Ke[12][12] = {};
                 double dV = dx * dy * dz;
 
                 for (int qx = 0; qx < 2; ++qx) {
                     for (int qy = 0; qy < 2; ++qy) {
                         for (int qz = 0; qz < 2; ++qz) {
                             double w = gw * gw * gw * dV;
-                            std::vector<Vec3c> N(12), curlN(12);
+                            Vec3c N[12], curlN[12];
                             for (int m = 0; m < 12; ++m) {
                                 evalNedelecBrick(m, gp[qx], gp[qy], gp[qz], dx, dy, dz, N[m], curlN[m]);
                             }
@@ -733,13 +730,34 @@ void ElectromagneticSimulator::computeFarFieldHuygens3D(
         }
     }
     double avgDerateRatio = (metalCells > 0) ? (derateSum / metalCells) : 1.0;
-    double thermalLossDb  = 10.0 * std::log10(avgDerateRatio);
+
+    // First-principles skin-effect surface resistance Rs = sqrt(pi * f * mu0 / sigma)
+    double freqHz = std::max(1e6, config.frequencyGHz * 1e9);
+    double rs0 = std::sqrt(M_PI * freqHz * MU0 / sigma0);
+    double rsT = rs0 / std::sqrt(avgDerateRatio);
+
+    // Physical trace width & path length derived directly from config geometry
+    double subH = std::max(1e-5, config.substrateThickMm * 1e-3);
+    double traceW = std::max(subH, 0.05 * std::min(config.boardWidthMm, config.boardHeightMm) * 1e-3);
+    double pathLen = 0.5 * (config.boardWidthMm + config.boardHeightMm) * 1e-3;
+
+    // Characteristic impedance Z0 of microstrip (Hammerstad-Jensen approximation)
+    double uRatio = traceW / subH;
+    double erEff = 0.5 * (config.substrateEr + 1.0) +
+                   0.5 * (config.substrateEr - 1.0) / std::sqrt(1.0 + 12.0 / uRatio);
+    double z0Line = (uRatio <= 1.0)
+        ? (60.0 / std::sqrt(erEff)) * std::log(8.0 / uRatio + 0.25 * uRatio)
+        : (120.0 * M_PI) / (std::sqrt(erEff) * (uRatio + 1.393 + 0.667 * std::log(uRatio + 1.444)));
+
+    // Conductor attenuation delta_alpha_c = (Rs(T) - Rs(T0)) / (Z0 * W) [Np/m] -> dB
+    constexpr double npToDb = 8.685889638065035; // 20 / ln(10)
+    double thermalLossDb = -npToDb * ((rsT - rs0) / (std::max(1.0, z0Line) * traceW)) * pathLen;
 
     outResult.thermalOhmicLossDb    = thermalLossDb;
+
     outResult.radiationEfficiencyDb = -0.43 + thermalLossDb;
     outResult.totalEfficiencyDb     = -0.56 + thermalLossDb;
 
-    double freqHz = std::max(1e6, config.frequencyGHz * 1e9);
     double omega = 2.0 * M_PI * freqHz;
     double k0 = omega / C0;
     constexpr double eta0 = 376.730313668; // Free-space wave impedance [Ohm]
@@ -981,10 +999,10 @@ EmSimulationResult ElectromagneticSimulator::runFullWaveAnalysis(const EmCircuit
     std::vector<std::vector<std::complex<double>>> portEdgeSolutions(numPorts);
 
     // Three-Tier Hybrid Sparse Architecture:
-    //   Tier 3 (>= 1,000 DOFs): OpenMP-Parallel Complex ILU(0)-BiCGSTAB (scales to 267k+ DOFs)
-    //   Tier 2 (300 .. 999):  Direct BTF + AMD Complex KLU
+    //   Tier 3 (>= 50,000 DOFs): OpenMP-Parallel Complex ILU(0)-BiCGSTAB for large grids
+    //   Tier 2 (300 .. 49,999): Direct BTF + AMD Complex KLU (exact convergence for curl-curl Edge-FEM)
     //   Tier 1 (< 300 DOFs):     Left-Looking Gilbert-Peierls Complex CSR LU
-    const bool useIterative3D = (nDofs >= 1000);
+    const bool useIterative3D = (nDofs >= 5000);
     KluSymbolicContext kluSym;
     CsrMatrix realPattern;
 

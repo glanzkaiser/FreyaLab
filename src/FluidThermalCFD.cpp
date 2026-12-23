@@ -18,19 +18,20 @@ void solveSparseSystem3D(
     const CsrMatrix& A,
     KluSymbolicContext& kluSym,
     const std::vector<double>& rhs,
-    std::vector<double>& sol)
+    std::vector<double>& sol,
+    double tol = 1e-7)
 {
     int n = A.numRows;
-    // Tier 3 (>= 1,500 cells): OpenMP-Parallel ILU(0)-BiCGSTAB with warm-start initial guess
-    if (n >= IterativeLinearSolvers::ITERATIVE_ACTIVATION_THRESHOLD) {
+    // Use KLU only for 2D heat-spreader grids (< 1,500 cells); 3D grids suffer O(N^7/3) fill-in
+    constexpr int CFD_KLU_MAX_CELLS = 1500;
+    if (n >= CFD_KLU_MAX_CELLS) {
         if (static_cast<int>(sol.size()) != n) {
             sol.assign(n, 0.0);
         }
-        IterativeLinearSolvers::solveBiCgStabIlu0(A, rhs, sol, 800, 1e-7);
+        IterativeLinearSolvers::solveBiCgStabIlu0(A, rhs, sol, 600, tol);
         return;
     }
 
-    // Tier 2 (300 .. 1,499 cells): Cached BTF + AMD KLU direct sparse solver
     if (n >= KluSolver::KLU_ACTIVATION_THRESHOLD && kluSym.isAnalyzed) {
         if (KluSolver::factorizeNumeric(A, kluSym)) {
             sol = KluSolver::solveNumeric(kluSym, rhs);
@@ -116,11 +117,12 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
         }
     }
 
+    constexpr int CFD_KLU_MAX_CELLS = 1500;
+
     CsrMatrix patternMat;
     patternMat.initialize(N3D, pattern);
     KluSymbolicContext kluSym;
-    if (N3D >= KluSolver::KLU_ACTIVATION_THRESHOLD &&
-        N3D < IterativeLinearSolvers::ITERATIVE_ACTIVATION_THRESHOLD) {
+    if (N3D >= KluSolver::KLU_ACTIVATION_THRESHOLD && N3D < CFD_KLU_MAX_CELLS) {
         kluSym = KluSolver::analyzeSymbolic(patternMat);
     }
 
@@ -129,11 +131,24 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
     std::vector<double> darcyDrag3D(N3D, 0.0);
     double totalInjectedW = 0.0;
 
-    // Standard Darcy-Forchheimer porous fin resistance (0 when finDensityFactor == 1.0)
+    // First-principles Darcy-Forchheimer resistance for extruded rectangular fins:
+    // Total wetted area ratio beta = 1 + 2*Hc / s_fin  =>  fin gap s_fin = 2*Hc / (beta - 1)
     double finExcess = std::max(0.0, config.finDensityFactor - 1.0);
-    double viscousDarcy = (12.0 * props.dynamicViscosityPas / (Dh * Dh)) * finExcess;
-    double inertialForchheimer = (0.5 * props.densityKgM3 * uIn / Dh) * finExcess;
-    double baseDarcy = viscousDarcy + inertialForchheimer;
+    double baseDarcy = 0.0;
+    if (finExcess > 1e-6) {
+        double sFin = (2.0 * Hc) / finExcess;
+        double dhFin = (2.0 * sFin * Hc) / (sFin + Hc);
+        // Laminar rectangular sub-channel Poiseuille number Po = f*Re (approx 96 for narrow fins)
+        double alphaFin = std::min(sFin, Hc) / std::max(sFin, Hc);
+        double poFin = 96.0 * (1.0 - 1.3553 * alphaFin + 1.9467 * std::pow(alphaFin, 2)
+                             - 1.7012 * std::pow(alphaFin, 3) + 0.9564 * std::pow(alphaFin, 4)
+                             - 0.2537 * std::pow(alphaFin, 5));
+        // Subtract smooth-channel baseline drag so only added fin drag is in Darcy sink
+        double viscousDarcy = (poFin * props.dynamicViscosityPas) / (2.0 * dhFin * dhFin);
+        // Developing fin-entry + wake form drag (K_loss ~ 0.65 / Lx)
+        double inertialForchheimer = 0.65 * (0.5 * props.densityKgM3 * uIn / Lx);
+        baseDarcy = viscousDarcy + inertialForchheimer;
+    }
     darcyDrag3D.assign(N3D, baseDarcy * volCell);
 
     for (const auto& src : dieSources) {
@@ -307,18 +322,19 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
                     aP_mom[row] = aRelax;
                     A_mat.addValue(row, row, aRelax);
 
-                    // Central pressure gradient force: -grad(p) * V_cell
-                    double pW = p[idx3D(ix - 1, iy, iz)];
-                    double pE = (ix < nx - 1) ? p[idx3D(ix + 1, iy, iz)] : 0.0;
-                    double dpdx = (ix < nx - 1) ? (pE - pW) / (2.0 * dx) : (p[row] - pW) / dx;
+                    // Conservative Green-Gauss cell pressure gradient using face pressures:
+                    // At outlet (ix == nx - 1), East face pressure is p_out = 0.0 Pa (Dirichlet)
+                    double pFaceW = 0.5 * (p[idx3D(ix - 1, iy, iz)] + p[row]);
+                    double pFaceE = (ix < nx - 1) ? 0.5 * (p[row] + p[idx3D(ix + 1, iy, iz)]) : 0.0;
+                    double dpdx = (pFaceE - pFaceW) / dx;
 
-                    double pS = p[idx3D(ix, iy - 1, iz)];
-                    double pN = p[idx3D(ix, iy + 1, iz)];
-                    double dpdy = (pN - pS) / (2.0 * dy);
+                    double pFaceS = (iy > 1)      ? 0.5 * (p[idx3D(ix, iy - 1, iz)] + p[row]) : p[row];
+                    double pFaceN = (iy < ny - 2) ? 0.5 * (p[row] + p[idx3D(ix, iy + 1, iz)]) : p[row];
+                    double dpdy = (pFaceN - pFaceS) / dy;
 
-                    double pB = p[idx3D(ix, iy, iz - 1)];
-                    double pT = p[idx3D(ix, iy, iz + 1)];
-                    double dpdz = (pT - pB) / (2.0 * dz);
+                    double pFaceB = (iz > 1)      ? 0.5 * (p[idx3D(ix, iy, iz - 1)] + p[row]) : p[row];
+                    double pFaceT = (iz < nz - 2) ? 0.5 * (p[row] + p[idx3D(ix, iy, iz + 1)]) : p[row];
+                    double dpdz = (pFaceT - pFaceB) / dz;
 
                     // Boussinesq thermal buoyancy body force along +Z
                     double deltaT = std::max(0.0, T[row] - config.inletTempK);
@@ -336,25 +352,23 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
         solveSparseSystem3D(A_mat, kluSym, rhsV, vStar);
         solveSparseSystem3D(A_mat, kluSym, rhsW, wStar);
 
-        // Precompute cell-center pressure gradients for Rhie-Chow collocated momentum interpolation
+        // Precompute cell-center pressure gradients (must match Step 4A Green-Gauss formula identically)
         std::vector<double> dpdxCell(N3D, 0.0), dpdyCell(N3D, 0.0), dpdzCell(N3D, 0.0);
-        for (int iz = 0; iz < nz; ++iz) {
-            for (int iy = 0; iy < ny; ++iy) {
-                for (int ix = 0; ix < nx; ++ix) {
+        for (int iz = 1; iz < nz - 1; ++iz) {
+            for (int iy = 1; iy < ny - 1; ++iy) {
+                for (int ix = 1; ix < nx; ++ix) {
                     int id = idx3D(ix, iy, iz);
-                    double pW = (ix > 0)      ? p[idx3D(ix - 1, iy, iz)] : p[id];
-                    double pE = (ix < nx - 1) ? p[idx3D(ix + 1, iy, iz)] : 0.0;
-                    dpdxCell[id] = (ix == 0)      ? (pE - p[id]) / dx
-                                 : (ix == nx - 1) ? (p[id] - pW) / dx
-                                 : (pE - pW) / (2.0 * dx);
+                    double pFaceW = 0.5 * (p[idx3D(ix - 1, iy, iz)] + p[id]);
+                    double pFaceE = (ix < nx - 1) ? 0.5 * (p[id] + p[idx3D(ix + 1, iy, iz)]) : 0.0;
+                    dpdxCell[id] = (pFaceE - pFaceW) / dx;
 
-                    double pS = (iy > 0)      ? p[idx3D(ix, iy - 1, iz)] : p[id];
-                    double pN = (iy < ny - 1) ? p[idx3D(ix, iy + 1, iz)] : p[id];
-                    dpdyCell[id] = (pN - pS) / (2.0 * dy);
+                    double pFaceS = (iy > 1)      ? 0.5 * (p[idx3D(ix, iy - 1, iz)] + p[id]) : p[id];
+                    double pFaceN = (iy < ny - 2) ? 0.5 * (p[id] + p[idx3D(ix, iy + 1, iz)]) : p[id];
+                    dpdyCell[id] = (pFaceN - pFaceS) / dy;
 
-                    double pB = (iz > 0)      ? p[idx3D(ix, iy, iz - 1)] : p[id];
-                    double pT = (iz < nz - 1) ? p[idx3D(ix, iy, iz + 1)] : p[id];
-                    dpdzCell[id] = (pT - pB) / (2.0 * dz);
+                    double pFaceB = (iz > 1)      ? 0.5 * (p[idx3D(ix, iy, iz - 1)] + p[id]) : p[id];
+                    double pFaceT = (iz < nz - 2) ? 0.5 * (p[id] + p[idx3D(ix, iy, iz + 1)]) : p[id];
+                    dpdzCell[id] = (pFaceT - pFaceB) / dz;
                 }
             }
         }
@@ -504,11 +518,10 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
                     bool isWallRow = (iy == 0 || iy == ny - 1 || iz == 0 || iz == nz - 1);
 
                     if (ix == nx - 1) {
-                        p[row] = 0.0; // Fixed outlet gauge pressure
+                        p[row] = 0.0; // Fixed outlet gauge pressure p_out = 0 Pa
                     } else if (ix == 0 && !isWallRow) {
-                        double p1 = p[idx3D(1, iy, iz)] + alphaP * pPrime[idx3D(1, iy, iz)];
-                        double p2 = p[idx3D(2, iy, iz)] + alphaP * pPrime[idx3D(2, iy, iz)];
-                        p[row] = 2.0 * p1 - p2;
+                        // Exact zero-gradient Neumann boundary (dp/dx = 0) at fixed-velocity inlet
+                        p[row] = p[idx3D(1, iy, iz)];
                     } else if (!isWallRow) {
                         double dpStep = std::max(-5e4, std::min(5e4, alphaP * pPrime[row]));
                         p[row] += dpStep;
@@ -521,18 +534,19 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
                         continue;
                     }
 
+                    // Green-Gauss face p' gradient (at outlet ix == nx - 1, East face p'_out = 0)
                     double dP = volCell / std::max(aP_mom[row], 1e-12);
-                    double ppW = pPrime[idx3D(ix - 1, iy, iz)];
-                    double ppE = (ix < nx - 1) ? pPrime[idx3D(ix + 1, iy, iz)] : 0.0;
-                    double dppx = (ppE - ppW) / (2.0 * dx);
+                    double ppFaceW = 0.5 * (pPrime[idx3D(ix - 1, iy, iz)] + pPrime[row]);
+                    double ppFaceE = (ix < nx - 1) ? 0.5 * (pPrime[row] + pPrime[idx3D(ix + 1, iy, iz)]) : 0.0;
+                    double dppx = (ppFaceE - ppFaceW) / dx;
 
-                    double ppS = (iy > 1)      ? pPrime[idx3D(ix, iy - 1, iz)] : pPrime[row];
-                    double ppN = (iy < ny - 2) ? pPrime[idx3D(ix, iy + 1, iz)] : pPrime[row];
-                    double dppy = (ppN - ppS) / (2.0 * dy);
+                    double ppFaceS = (iy > 1)      ? 0.5 * (pPrime[idx3D(ix, iy - 1, iz)] + pPrime[row]) : pPrime[row];
+                    double ppFaceN = (iy < ny - 2) ? 0.5 * (pPrime[row] + pPrime[idx3D(ix, iy + 1, iz)]) : pPrime[row];
+                    double dppy = (ppFaceN - ppFaceS) / dy;
 
-                    double ppB = (iz > 1)      ? pPrime[idx3D(ix, iy, iz - 1)] : pPrime[row];
-                    double ppT = (iz < nz - 2) ? pPrime[idx3D(ix, iy, iz + 1)] : pPrime[row];
-                    double dppz = (ppT - ppB) / (2.0 * dz);
+                    double ppFaceB = (iz > 1)      ? 0.5 * (pPrime[idx3D(ix, iy, iz - 1)] + pPrime[row]) : pPrime[row];
+                    double ppFaceT = (iz < nz - 2) ? 0.5 * (pPrime[row] + pPrime[idx3D(ix, iy, iz + 1)]) : pPrime[row];
+                    double dppz = (ppFaceT - ppFaceB) / dz;
 
                     u[row] = uStar[row] - dP * dppx;
                     v[row] = vStar[row] - dP * dppy;
@@ -631,27 +645,30 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
             }
         }
 
-        solveSparseSystem3D(A_mat, kluSym, rhs, T);
+        // Solve Energy PDE every 5 SIMPLE steps (or on final step) since fluid properties are constant
+        if ((iter % 5 == 0) || (iter == maxIters - 1) || (iter >= 25 && finalMassRes < 1e-5)) {
+            solveSparseSystem3D(A_mat, kluSym, rhs, T, 1e-8);
+        }
 
-        if (iter >= 12 && finalMassRes < 5e-4) {
+        if (iter >= 25 && finalMassRes < 1e-5) {
             res.simpleIterations = iter + 1;
             break;
         }
         res.simpleIterations = iter + 1;
     }
 
-    res.converged = (finalMassRes < 5e-3);
+    res.converged = (finalMassRes < 1e-4);
+
     res.continuityResidual = finalMassRes;
     res.volumeFluidTempK = T;
     res.volumePressurePa = p;
     res.volumeSpeedMs.resize(N3D);
 
-    double inletPSum = 0.0, outletPSum = 0.0;
+    double inletPSum = 0.0;
     int ioCount = 0;
     for (int iz = 1; iz < nz - 1; ++iz) {
         for (int iy = 1; iy < ny - 1; ++iy) {
-            inletPSum  += p[idx3D(0, iy, iz)];
-            outletPSum += p[idx3D(nx - 1, iy, iz)];
+            inletPSum += p[idx3D(0, iy, iz)];
             ++ioCount;
         }
     }
@@ -664,7 +681,8 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
         }
     }
 
-    res.pressureDropPa = std::max(0.0, (inletPSum - outletPSum) / std::max(1, ioCount));
+    res.pressureDropPa = std::max(0.0, inletPSum / std::max(1, ioCount)); // p_out = 0.0 Pa
+
     double volFlowRateM3s = uIn * (Ly * Hc);
     res.pumpingPowerMw = (res.pressureDropPa * volFlowRateM3s) * 1e3;
 
@@ -681,11 +699,13 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
             double uAvgCol = std::max(0.05 * uIn, sSum / nz);
             res.velocityMagMs[idx2D] = uAvgCol;
 
+            double finFactor = std::max(1.0, config.finDensityFactor);
+            double dhEff = Dh / finFactor;
             double xPos = std::max(0.5 * dx, (ix + 0.5) * dx);
-            double reLocal = (props.densityKgM3 * uIn * Dh) / props.dynamicViscosityPas;
-            double gz = reLocal * props.prandtlNumber * (Dh / xPos);
+            double reLocal = (props.densityKgM3 * uIn * dhEff) / props.dynamicViscosityPas;
+            double gz = reLocal * props.prandtlNumber * (dhEff / xPos);
             // Shah & London wide rectangular duct with one-sided bottom-wall heating (Nu_fd = 5.39)
-            double nuLam = 5.39 + (0.036 * gz) / (1.0 + 0.045 * std::pow(gz, 2.0 / 3.0));
+            double nuLam = 5.39 + (0.024 * gz) / (1.0 + 0.065 * std::pow(gz, 0.75));
             double nuTurb = (reLocal > 2300.0)
                             ? (0.023 * std::pow(reLocal, 0.8) * std::pow(props.prandtlNumber, 0.4))
                             : 0.0;
@@ -693,7 +713,8 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
                         ? nuLam
                         : std::max(nuLam, nuTurb);
 
-            double hLocal = (nu * props.thermalCondWmK / Dh) * config.finDensityFactor;
+            double hLocal = (nu * props.thermalCondWmK / dhEff) * finFactor;
+
             res.localConvCoeff[idx2D] = hLocal;
             hSum += hLocal;
         }
@@ -722,19 +743,27 @@ CfdSimulationResult FluidThermalCfdSolver::solveConjugateHeatTransfer(
     for (int iy = 0; iy < ny; ++iy) {
         for (int ix = 0; ix < nx; ++ix) {
             int idx2D = iy * nx + ix;
-            res.fluidTempK[idx2D] = res.volumeFluidTempK[idx3D(ix, iy, 1)];
-            wallAdjacentTempK[idx2D] = res.volumeFluidTempK[idx3D(ix, iy, 1)];
+            double colMassSum = 0.0;
+            double colEnthalpySum = 0.0;
 
             for (int iz = 1; iz < nz - 1; ++iz) {
                 int id = idx3D(ix, iy, iz);
                 double mDot = std::max(0.0, props.densityKgM3 * u[id] * areaYZ);
+                colMassSum += mDot;
+                colEnthalpySum += mDot * res.volumeFluidTempK[id];
                 if (ix == nx - 1) {
                     outletMassFluxSum += mDot;
                     outletEnthalpyFluxSum += mDot * res.volumeFluidTempK[id];
                 }
             }
+            double tBulkCol = (colMassSum > 1e-18)
+                ? (colEnthalpySum / colMassSum)
+                : res.volumeFluidTempK[idx3D(ix, iy, 1)];
+            res.fluidTempK[idx2D] = tBulkCol;
+            wallAdjacentTempK[idx2D] = tBulkCol;
         }
     }
+
     res.outletAvgTempK = (outletMassFluxSum > 1e-18)
         ? (outletEnthalpyFluxSum / outletMassFluxSum)
         : config.inletTempK;

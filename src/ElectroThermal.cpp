@@ -278,20 +278,9 @@ std::vector<double> ElectroThermalSolver::assembleAndSolveFvm(
         }
     }
 
-    // 3. Inject Localized Component Joule Power (bilinearly distributed onto a 2x2 footprint)
+    // 3. Inject Functional-Block Joule Power over a physical footprint (mesh-independent heat flux q'')
     for (const auto& src : sources) {
         if (src.powerWatts <= 0.0) continue;
-
-        double u = std::max(0.0, std::min(src.normX, 1.0)) * (nx - 1);
-        double v = std::max(0.0, std::min(src.normY, 1.0)) * (ny - 1);
-
-        int ix0 = static_cast<int>(std::floor(u));
-        int iy0 = static_cast<int>(std::floor(v));
-        int ix1 = std::min(ix0 + 1, nx - 1);
-        int iy1 = std::min(iy0 + 1, ny - 1);
-
-        double fx = u - ix0;
-        double fy = v - iy0;
 
         int iz = 0;
         if (!config.stackup.empty() && src.layerIdx >= 0 &&
@@ -301,10 +290,43 @@ std::vector<double> ElectroThermalSolver::assembleAndSolveFvm(
             iz = std::max(0, std::min(src.layerIdx, nz - 1));
         }
 
-        rhsPower[cellIndex(ix0, iy0, iz)] += src.powerWatts * (1.0 - fx) * (1.0 - fy);
-        rhsPower[cellIndex(ix1, iy0, iz)] += src.powerWatts * fx * (1.0 - fy);
-        rhsPower[cellIndex(ix0, iy1, iz)] += src.powerWatts * (1.0 - fx) * fy;
-        rhsPower[cellIndex(ix1, iy1, iz)] += src.powerWatts * fx * fy;
+        // Physical macro-block half-width (scales cleanly from 2 mm GUI chiplet to 10+ mm 3D-IC die)
+        double blockHalfW = std::max(dx, std::min(1.5e-3, 0.15 * config.dieWidthM));
+        double blockHalfH = std::max(dy, std::min(1.5e-3, 0.15 * config.dieHeightM));
+        double cx = std::max(0.0, std::min(src.normX, 1.0)) * config.dieWidthM;
+        double cy = std::max(0.0, std::min(src.normY, 1.0)) * config.dieHeightM;
+
+        double xMin = std::max(0.0, cx - blockHalfW);
+        double xMax = std::min(config.dieWidthM, cx + blockHalfW);
+        double yMin = std::max(0.0, cy - blockHalfH);
+        double yMax = std::min(config.dieHeightM, cy + blockHalfH);
+
+        // Compute exact overlap area between each FVM cell [x0,x1]x[y0,y1] and the physical block
+        double totalOverlapArea = 0.0;
+        std::vector<std::pair<int, double>> cellOverlaps;
+        for (int iy = 0; iy < ny; ++iy) {
+            double cy0 = iy * dy;
+            double cy1 = (iy + 1) * dy;
+            double oy = std::max(0.0, std::min(cy1, yMax) - std::max(cy0, yMin));
+            if (oy <= 0.0) continue;
+
+            for (int ix = 0; ix < nx; ++ix) {
+                double cx0 = ix * dx;
+                double cx1 = (ix + 1) * dx;
+                double ox = std::max(0.0, std::min(cx1, xMax) - std::max(cx0, xMin));
+                if (ox <= 0.0) continue;
+
+                double area = ox * oy;
+                cellOverlaps.emplace_back(cellIndex(ix, iy, iz), area);
+                totalOverlapArea += area;
+            }
+        }
+
+        if (totalOverlapArea > 0.0) {
+            for (const auto& kv : cellOverlaps) {
+                rhsPower[kv.first] += src.powerWatts * (kv.second / totalOverlapArea);
+            }
+        }
     }
     // 4. Solve Sparse FVM System G_th * dT = P
     // Three-Tier Hybrid Sparse Architecture:
