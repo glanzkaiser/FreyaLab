@@ -137,6 +137,9 @@ Emerging Devices example:
 
 <img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/EmergingDevices3.gif" width="60%">
 
+Multiphysics Optics Photonics, Plasma Physics, STOP Optics, ElectroChemical, Smart Materials Coupling, Multibody Dynamics example:
+
+<img src="https://github.com/glanzkaiser/FreyaLab/blob/main/images/FreyaLabMultiphysicsFull.gif" width="60%">
 
 ## 🗺️ Roadmap
 

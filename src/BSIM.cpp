@@ -560,10 +560,27 @@ void BsimCmgFet::evaluateOsdiForParallelStamp(const MnaMatrixContext& ctx) {
 
     // Always use the properly initialized instanceData buffer (never memcpy raw OSDI structs)
     uint8_t* activeInstPtr = instanceData.data();
+
+    // Reset Verilog-A $bound_step / @(timer) / @(cross) step-limit slot prior to eval()
+    double* boundStepPtr = nullptr;
+    if (osdiDesc->bound_step_offset + sizeof(double) <= osdiDesc->instance_size) {
+        boundStepPtr = reinterpret_cast<double*>(activeInstPtr + osdiDesc->bound_step_offset);
+        *boundStepPtr = std::numeric_limits<double>::infinity();
+    }
+
     uint32_t retFlags = osdiDesc->eval(nullptr, activeInstPtr, modelData.data(), &simInfo);
     if (retFlags & EVAL_RET_FLAG_FATAL) {
         hasValidEvalCache = false;
         return;
+    }
+
+    if (!ctx.isTrialEvaluation && boundStepPtr) {
+        double reqStep = *boundStepPtr;
+        if (std::isfinite(reqStep) && reqStep > 0.0) {
+            lastOsdiBoundStep = reqStep;
+        } else {
+            lastOsdiBoundStep = std::numeric_limits<double>::infinity();
+        }
     }
 
     osdiDesc->load_jacobian_resist(activeInstPtr, modelData.data());
@@ -685,7 +702,43 @@ void BsimCmgFet::stamp(MnaMatrixContext& ctx) {
 }
 
 void BsimCmgFet::updateHistory(const MnaMatrixContext& ctx) {
-    if (!osdiReady || !osdiDesc || !ctx.currentIterV) return;
+    if (!ctx.currentIterV) return;
+
+    if (!osdiReady || !osdiDesc) {
+        if (nodes.size() >= 4 && (params.CJD > 0.0 || params.CJS > 0.0 || params.CJSW > 0.0)) {
+            const double pol = params.isNChannel ? 1.0 : -1.0;
+            double vB = getSafeVoltage(ctx.currentIterV, nodes.at(3));
+            double vbd = pol * (vB - getSafeVoltage(ctx.currentIterV, nodes.at(0)));
+            double vbs = pol * (vB - getSafeVoltage(ctx.currentIterV, nodes.at(2)));
+
+            double cDum = 0.0, qBdB = 0.0, qBdS = 0.0, qBsB = 0.0, qBsS = 0.0;
+            evaluateSpiceDepletionCap(vbd, params.CJD,  params.PB, params.MJ,   params.FC, cDum, qBdB);
+            evaluateSpiceDepletionCap(vbd, params.CJSW, params.PB, params.MJSW, params.FC, cDum, qBdS);
+            evaluateSpiceDepletionCap(vbs, params.CJS,  params.PB, params.MJ,   params.FC, cDum, qBsB);
+            evaluateSpiceDepletionCap(vbs, params.CJSW, params.PB, params.MJSW, params.FC, cDum, qBsS);
+            double qBdTot = qBdB + qBdS;
+            double qBsTot = qBsB + qBsS;
+
+            if (ctx.orderStep == 0 || ctx.dt <= 1e-18) {
+                juncQbdN = juncQbdNc = qBdTot;
+                juncQbsN = juncQbsNc = qBsTot;
+                juncIbdN = juncIbsN = 0.0;
+            } else if (ctx.orderStep == 1) {
+                juncQbdNc = qBdTot;
+                juncQbsNc = qBsTot;
+            } else if (ctx.orderStep == 2) {
+                const double dt2   = std::max((1.0 - TR_GAMMA) * ctx.dt, 1e-18);
+                const double alpha = (2.0 - TR_GAMMA) / dt2;
+                constexpr double W_NC = 1.0 / (TR_GAMMA * (2.0 - TR_GAMMA));
+                constexpr double W_N  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
+                juncIbdN = alpha * (qBdTot - W_NC * juncQbdNc + W_N * juncQbdN);
+                juncIbsN = alpha * (qBsTot - W_NC * juncQbsNc + W_N * juncQbsN);
+                juncQbdN = qBdTot;
+                juncQbsN = qBsTot;
+            }
+        }
+        return;
+    }
 
     const uint32_t totalNodes = osdiDesc->num_nodes;
     const uint32_t numStates  = osdiDesc->num_states;
@@ -898,7 +951,19 @@ void BsimCmgFet::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& 
             }
         }
     }
+
+    if (nodes.size() >= 4 && (params.CJD > 0.0 || params.CJS > 0.0 || params.CJSW > 0.0)) {
+        MnaIndex mD = MnaIndex::fromNetNode(nodes.at(0));
+        MnaIndex mS = MnaIndex::fromNetNode(nodes.at(2));
+        MnaIndex mB = MnaIndex::fromNetNode(nodes.at(3));
+        if (mB.isValid()) {
+            patterns.push_back({mB, mB});
+            if (mD.isValid()) { patterns.push_back({mB, mD}); patterns.push_back({mD, mB}); }
+            if (mS.isValid()) { patterns.push_back({mB, mS}); patterns.push_back({mS, mB}); }
+        }
+    }
 }
+
 
 double BsimCmgFet::calculateVoltageDrop(const std::vector<double>& state) const {
     if (nodes.size() < 3) return 0.0;
@@ -1065,29 +1130,46 @@ double BsimCmgFet::calculateCurrent(const SimulationContext& simCtx, MnaIndex ex
 
 }
 
+double BsimCmgFet::getNextBreakpoint(double t) const {
+    if (!osdiReady || !std::isfinite(lastOsdiBoundStep) || lastOsdiBoundStep <= 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return t + lastOsdiBoundStep;
+}
+
 void BsimCmgFet::resetState() {
     std::fill(stateHistN.begin(), stateHistN.end(), 0.0);
     std::fill(stateHistNc.begin(), stateHistNc.end(), 0.0);
     std::fill(qHistN.begin(), qHistN.end(), 0.0);
     std::fill(qHistNc.begin(), qHistNc.end(), 0.0);
     std::fill(iCapHistN.begin(), iCapHistN.end(), 0.0);
+    juncQbdN = juncQbdNc = juncIbdN = 0.0;
+    juncQbsN = juncQbsNc = juncIbsN = 0.0;
+    ckJuncQbdN = ckJuncQbsN = ckJuncIbdN = ckJuncIbsN = 0.0;
     lastEvalTime      = -1.0;
     lastEvalOrderStep = -1;
     hasValidEvalCache = false;
+    lastOsdiBoundStep = std::numeric_limits<double>::infinity();
 }
+
 
 void BsimCmgFet::saveCheckpoint() {
     std::copy(stateHistN.begin(), stateHistN.end(), stateCheckpoint.begin());
     std::copy(qHistN.begin(), qHistN.end(), qHistNCheckpoint.begin());
     std::copy(iCapHistN.begin(), iCapHistN.end(), iCapHistNCheckpoint.begin());
+    ckJuncQbdN = juncQbdN; ckJuncQbsN = juncQbsN;
+    ckJuncIbdN = juncIbdN; ckJuncIbsN = juncIbsN;
 }
 
 void BsimCmgFet::restoreCheckpoint() {
     std::copy(stateCheckpoint.begin(), stateCheckpoint.end(), stateHistN.begin());
     std::copy(qHistNCheckpoint.begin(), qHistNCheckpoint.end(), qHistN.begin());
     std::copy(iCapHistNCheckpoint.begin(), iCapHistNCheckpoint.end(), iCapHistN.begin());
+    juncQbdN = ckJuncQbdN; juncQbsN = ckJuncQbsN;
+    juncIbdN = ckJuncIbdN; juncIbsN = ckJuncIbsN;
     hasValidEvalCache = false;
 }
+
 
 void BsimCmgFet::setValue(double newVth0) {
     params.VTH0 = newVth0;
@@ -1235,7 +1317,58 @@ void BsimCmgFet::stampPhase1(MnaMatrixContext& ctx) {
         if (mG.isValid()) ctx.G.addValue(mS.idx, mG.idx, -gm);
         addSafeRhs(ctx.B, mS, ieq);
     }
+
+    // Nonlinear Bulk Junction Depletion Capacitances (CJD, CJS, CJSW)
+    if (ctx.dt > 1e-18 && ctx.orderStep > 0 && nodes.size() >= 4 &&
+        (params.CJD > 0.0 || params.CJS > 0.0 || params.CJSW > 0.0)) {
+        const NetNode pDNode = nodes.at(0);
+        const NetNode pSNode = nodes.at(2);
+        const NetNode pBNode = nodes.at(3);
+        const MnaIndex pD = MnaIndex::fromNetNode(pDNode);
+        const MnaIndex pS = MnaIndex::fromNetNode(pSNode);
+        const MnaIndex pB = MnaIndex::fromNetNode(pBNode);
+
+        auto stampBsimJunc = [&](NetNode nT, MnaIndex pT, double cBot0, double cSw0,
+                                 double qN, double qNc, double iN) {
+            if ((cBot0 <= 0.0 && cSw0 <= 0.0) || (!pT.isValid() && !pB.isValid())) return;
+            double vT = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, nT) : 0.0;
+            double vB = ctx.currentIterV ? getSafeVoltage(ctx.currentIterV, pBNode) : 0.0;
+            double vJ = pol * (vB - vT);
+
+            double cB = 0.0, qB = 0.0, cS = 0.0, qS = 0.0;
+            evaluateSpiceDepletionCap(vJ, cBot0, params.PB, params.MJ,   params.FC, cB, qB);
+            evaluateSpiceDepletionCap(vJ, cSw0,  params.PB, params.MJSW, params.FC, cS, qS);
+
+            double cTot = cB + cS;
+            double qTot = qB + qS;
+            double alpha = 0.0, iCap = 0.0;
+            if (ctx.orderStep == 1) {
+                alpha = 2.0 / (TR_GAMMA * ctx.dt);
+                iCap  = alpha * (qTot - qN) - iN;
+            } else {
+                constexpr double c1   = (2.0 - TR_GAMMA) / (1.0 - TR_GAMMA);
+                constexpr double w_nc = 1.0 / (TR_GAMMA * (2.0 - TR_GAMMA));
+                constexpr double w_n  = ((1.0 - TR_GAMMA) * (1.0 - TR_GAMMA)) / (TR_GAMMA * (2.0 - TR_GAMMA));
+                alpha = c1 / ctx.dt;
+                iCap  = alpha * (qTot - w_nc * qNc + w_n * qN);
+            }
+            double geq = alpha * cTot;
+            double jIeq = pol * iCap - geq * (vB - vT);
+            if (pB.isValid()) ctx.G.addValue(pB.idx, pB.idx,  geq);
+            if (pT.isValid()) ctx.G.addValue(pT.idx, pT.idx,  geq);
+            if (pB.isValid() && pT.isValid()) {
+                ctx.G.addValue(pB.idx, pT.idx, -geq);
+                ctx.G.addValue(pT.idx, pB.idx, -geq);
+            }
+            addSafeRhs(ctx.B, pB, -jIeq);
+            addSafeRhs(ctx.B, pT,  jIeq);
+        };
+
+        stampBsimJunc(pDNode, pD, params.CJD, params.CJSW, juncQbdN, juncQbdNc, juncIbdN);
+        stampBsimJunc(pSNode, pS, params.CJS, params.CJSW, juncQbsN, juncQbsNc, juncIbsN);
+    }
 }
+
 void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::vector<double>& dcState,
                                double ambientTempCelsius) {
     if (nodes.size() < 3) return;
@@ -1287,6 +1420,28 @@ void BsimCmgFet::stampACPhase1(CsrMatrixComplex& A_c, double omega, const std::v
         if (mD.isValid()) A_c.addValue(mS.idx, mD.idx, std::complex<double>(-gds, 0.0));
         if (mG.isValid()) A_c.addValue(mS.idx, mG.idx, std::complex<double>(-gm, 0.0) - y_gs);
     }
-}
 
+    if (nodes.size() >= 4 && (params.CJD > 0.0 || params.CJS > 0.0 || params.CJSW > 0.0)) {
+        const MnaIndex pD = MnaIndex::fromNetNode(nodes.at(0));
+        const MnaIndex pS = MnaIndex::fromNetNode(nodes.at(2));
+        const MnaIndex pB = MnaIndex::fromNetNode(nodes.at(3));
+        double vB_raw = getSafeVoltage(dcState, nodes.at(3));
+        double vbd = pol * (vB_raw - getSafeVoltage(dcState, nodes.at(0)));
+        double vbs = pol * (vB_raw - getSafeVoltage(dcState, nodes.at(2)));
+
+        double cBdB = 0.0, cBdS = 0.0, cBsB = 0.0, cBsS = 0.0, qDum = 0.0;
+        evaluateSpiceDepletionCap(vbd, params.CJD,  params.PB, params.MJ,   params.FC, cBdB, qDum);
+        evaluateSpiceDepletionCap(vbd, params.CJSW, params.PB, params.MJSW, params.FC, cBdS, qDum);
+        evaluateSpiceDepletionCap(vbs, params.CJS,  params.PB, params.MJ,   params.FC, cBsB, qDum);
+        evaluateSpiceDepletionCap(vbs, params.CJSW, params.PB, params.MJSW, params.FC, cBsS, qDum);
+
+        std::complex<double> y_bd(0.0, omega * (cBdB + cBdS));
+        std::complex<double> y_bs(0.0, omega * (cBsB + cBsS));
+        if (pB.isValid()) A_c.addValue(pB.idx, pB.idx, y_bd + y_bs);
+        if (pD.isValid()) A_c.addValue(pD.idx, pD.idx, y_bd);
+        if (pS.isValid()) A_c.addValue(pS.idx, pS.idx, y_bs);
+        if (pB.isValid() && pD.isValid()) { A_c.addValue(pB.idx, pD.idx, -y_bd); A_c.addValue(pD.idx, pB.idx, -y_bd); }
+        if (pB.isValid() && pS.isValid()) { A_c.addValue(pB.idx, pS.idx, -y_bs); A_c.addValue(pS.idx, pB.idx, -y_bs); }
+    }
+}
 

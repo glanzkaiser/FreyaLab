@@ -109,7 +109,12 @@ std::vector<PinPos2D> computePinPositions(const VisualComponent& vc, float block
 
     if (vc.typeStr == "AND" || vc.typeStr == "NAND" || vc.typeStr == "OR" ||
         vc.typeStr == "NOR" || vc.typeStr == "XOR" || vc.typeStr == "XNOR") {
-        return { toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f), toWorld(60.0f, 0.0f) };
+        // SPICE order: Pin 0 = Out Y (60, 0), Pin 1 = In A (-60, -12), Pin 2 = In B (-60, 12)
+        return { toWorld(60.0f, 0.0f), toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f) };
+    }
+    if (vc.typeStr == "NOT") {
+        // SPICE order: Pin 0 = Out Y (60, 0), Pin 1 = In A (-60, 0)
+        return { toWorld(60.0f, 0.0f), toWorld(-60.0f, 0.0f) };
     }
     if (vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
         vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
@@ -117,8 +122,13 @@ std::vector<PinPos2D> computePinPositions(const VisualComponent& vc, float block
         vc.typeStr == "NCFET"  || vc.typeStr == "FeFET" || vc.typeStr == "BJT") {
         return { toWorld(25.0f, -24.0f), toWorld(-60.0f, 0.0f), toWorld(25.0f, 24.0f) };
     }
-    if (vc.typeStr == "TransmissionLine") {
+    if (vc.typeStr == "TransmissionLine" || vc.typeStr == "Switch" ||
+        vc.typeStr == "Transformer"      || vc.typeStr == "Touchstone" ||
+        vc.typeStr == "EOM") {
         return { toWorld(-60.0f, -12.0f), toWorld(-60.0f, 12.0f), toWorld(60.0f, -12.0f), toWorld(60.0f, 12.0f) };
+    }
+    if (vc.typeStr == "Photodiode") {
+        return { toWorld(25.0f, -24.0f), toWorld(25.0f, 24.0f), toWorld(-60.0f, 0.0f) };
     }
     return { toWorld(-60.0f, 0.0f), toWorld(60.0f, 0.0f) };
 }
@@ -422,12 +432,14 @@ void rebuildMesh(const std::map<std::string, VisualComponent>& visualComponents,
         float rotRad = -vc.rotationAngle * static_cast<float>(M_PI) / 180.0f;
         float c = std::cos(rotRad), s = std::sin(rotRad);
 
-        float labelLocalZ = (vc.typeStr == "MOSFET" || vc.typeStr == "FinFET" ||
-                             vc.typeStr == "GAAFET" || vc.typeStr == "RibbonFET" ||
-                             vc.typeStr == "MoS2"   || vc.typeStr == "CNTFET" ||
-                             vc.typeStr == "NCFET"  || vc.typeStr == "FeFET" ||
-                             vc.typeStr == "BJT"    || vc.typeStr == "Capacitor")
+        float labelLocalZ = (vc.typeStr == "MOSFET"     || vc.typeStr == "FinFET" ||
+                             vc.typeStr == "GAAFET"     || vc.typeStr == "RibbonFET" ||
+                             vc.typeStr == "MoS2"       || vc.typeStr == "CNTFET" ||
+                             vc.typeStr == "NCFET"      || vc.typeStr == "FeFET" ||
+                             vc.typeStr == "BJT"        || vc.typeStr == "Capacitor" ||
+                             vc.typeStr == "Photodiode" || vc.typeStr == "Transformer")
                             ? 0.36f : 0.27f;
+
         float labelWorldX = wx - 0.18f * c + labelLocalZ * s;
         float labelWorldZ = wz + 0.18f * s + labelLocalZ * c;
         appendSilkscreenText3D(verts, vc.name, labelWorldX, labelWorldZ, 0.14f, rotRad);
@@ -558,6 +570,73 @@ void rebuildMesh(const std::map<std::string, VisualComponent>& visualComponents,
         } else if (vc.typeStr == "TransmissionLine") {
             appendBox3D(verts, wx, 0.18f, wz, 0.52f, 0.34f, 0.38f, 0.85f, 0.70f, 0.24f, rotRad);
             appendCylinder3D(verts, wx, 0.20f, wz, 0.14f, 0.85f, 0.88f, 0.73f, 0.26f, 18, true, rotRad);
+        } else if (vc.typeStr == "I_Source") {
+            // 2-Pin Current Source Shrouded Header (Blue-Teal Housing + Gold Pins + Current Direction Bar)
+            appendBox3D(verts, wx, 0.20f, wz, 0.55f, 0.38f, 0.34f, 0.12f, 0.32f, 0.44f, rotRad);
+            appendBox3D(verts, wx - 0.12f * c, 0.32f, wz + 0.12f * s,
+                        0.05f, 0.42f, 0.05f, 0.90f, 0.74f, 0.22f, rotRad);
+            appendBox3D(verts, wx + 0.12f * c, 0.32f, wz - 0.12f * s,
+                        0.05f, 0.42f, 0.05f, 0.90f, 0.74f, 0.22f, rotRad);
+            appendBox3D(verts, wx, 0.40f, wz, 0.34f, 0.03f, 0.08f, 0.25f, 0.90f, 1.0f, rotRad, 0.25f);
+            appendSilkscreenText3D(verts, "I+", wx + (-0.46f * c - 0.16f * s), wz + (0.46f * s - 0.16f * c), 0.11f, rotRad);
+            appendSilkscreenText3D(verts, "-",  wx + ( 0.36f * c - 0.16f * s), wz + (-0.36f * s - 0.16f * c), 0.11f, rotRad);
+        } else if (vc.typeStr == "Switch") {
+            // 4-Terminal Solid-State Relay / Analog Switch SOIC-4 Package + Copper Contact Bridge
+            appendBox3D(verts, wx, 0.13f, wz, 0.72f, 0.22f, 0.44f, 0.16f, 0.17f, 0.20f, rotRad);
+            for (float lx : { -0.44f, 0.44f }) {
+                for (float lz : { -0.144f, 0.144f }) {
+                    appendBox3D(verts, wx + (lx * c + lz * s), 0.05f, wz + (-lx * s + lz * c),
+                                0.18f, 0.08f, 0.05f, 0.84f, 0.86f, 0.90f, rotRad);
+                }
+            }
+            appendBox3D(verts, wx, 0.245f, wz - 0.09f * c, 0.46f, 0.02f, 0.07f, 1.0f, 0.65f, 0.20f, rotRad, 0.25f);
+            appendBox3D(verts, wx, 0.245f, wz + 0.09f * c, 0.46f, 0.02f, 0.05f, 0.30f, 0.85f, 1.0f, rotRad);
+        } else if (vc.typeStr == "Transformer") {
+            // Toroidal / E-Core Magnetic Power Transformer (Ferrite Bobbin + Dual Copper Windings + 4 Pins)
+            appendBox3D(verts, wx, 0.05f, wz, 0.82f, 0.08f, 0.52f, 0.15f, 0.16f, 0.18f, rotRad);
+            appendBox3D(verts, wx, 0.26f, wz, 0.56f, 0.34f, 0.36f, 0.22f, 0.24f, 0.27f, rotRad);
+            appendCylinder3D(verts, wx - 0.15f * c, 0.26f, wz + 0.15f * s, 0.16f, 0.26f, 0.86f, 0.48f, 0.18f, 20, false, rotRad);
+            appendCylinder3D(verts, wx + 0.15f * c, 0.26f, wz - 0.15f * s, 0.16f, 0.26f, 0.94f, 0.64f, 0.22f, 20, false, rotRad);
+            for (float lx : { -0.46f, 0.46f }) {
+                for (float lz : { -0.144f, 0.144f }) {
+                    appendBox3D(verts, wx + (lx * c + lz * s), 0.05f, wz + (-lx * s + lz * c),
+                                0.20f, 0.06f, 0.05f, 0.88f, 0.72f, 0.22f, rotRad);
+                }
+            }
+            appendSilkscreenText3D(verts, "P", wx + (-0.54f * c - 0.22f * s), wz + (0.54f * s - 0.22f * c), 0.10f, rotRad);
+            appendSilkscreenText3D(verts, "S", wx + ( 0.46f * c - 0.22f * s), wz + (-0.46f * s - 0.22f * c), 0.10f, rotRad);
+        } else if (vc.typeStr == "Crystal") {
+            // HC-49S / SMD Quartz Crystal & FBAR Piezoelectric Resonator Can
+            appendCylinder3D(verts, wx, 0.08f, wz, 0.028f, 1.38f, 0.82f, 0.84f, 0.88f, 12, true, rotRad);
+            appendBox3D(verts, wx, 0.04f, wz, 0.74f, 0.05f, 0.34f, 0.72f, 0.75f, 0.80f, rotRad);
+            appendBox3D(verts, wx, 0.19f, wz, 0.64f, 0.26f, 0.26f, 0.84f, 0.87f, 0.92f, rotRad);
+            appendBox3D(verts, wx, 0.325f, wz, 0.44f, 0.015f, 0.10f, 0.30f, 0.90f, 0.95f, rotRad, 0.22f);
+        } else if (vc.typeStr == "EOM") {
+            // Silicon Photonics Mach-Zehnder Electro-Optic Modulator (SiPh Chip + Optical Fibers + RF Electrodes)
+            appendBox3D(verts, wx, 0.08f, wz, 0.76f, 0.14f, 0.46f, 0.14f, 0.16f, 0.22f, rotRad);
+            appendBox3D(verts, wx, 0.16f, wz + 0.08f * c, 0.68f, 0.025f, 0.04f, 0.20f, 0.95f, 1.0f, rotRad, 0.55f);
+            appendBox3D(verts, wx, 0.16f, wz + 0.18f * c, 0.68f, 0.025f, 0.04f, 0.20f, 0.95f, 1.0f, rotRad, 0.55f);
+            appendBox3D(verts, wx, 0.17f, wz - 0.12f * c, 0.58f, 0.04f, 0.10f, 0.92f, 0.74f, 0.22f, rotRad);
+            appendCylinder3D(verts, wx - 0.52f * c + 0.144f * s, 0.12f, wz + 0.52f * s + 0.144f * c,
+                             0.032f, 0.36f, 0.25f, 0.92f, 1.0f, 14, true, rotRad, 0.35f);
+            appendCylinder3D(verts, wx + 0.52f * c + 0.144f * s, 0.12f, wz - 0.52f * s + 0.144f * c,
+                             0.032f, 0.36f, 0.25f, 0.92f, 1.0f, 14, true, rotRad, 0.35f);
+        } else if (vc.typeStr == "Photodiode") {
+            // TO-Can High-Speed Photodiode with Optical Window Lens + 3 Leads
+            appendCylinder3D(verts, wx, 0.14f, wz, 0.24f, 0.26f, 0.78f, 0.80f, 0.85f, 22, false, rotRad);
+            appendCylinder3D(verts, wx, 0.285f, wz, 0.15f, 0.04f, 0.20f, 0.95f, 0.85f, 22, false, rotRad, 0.65f);
+            appendCylinder3D(verts, wx - 0.46f * c, 0.14f, wz + 0.46f * s,
+                             0.032f, 0.48f, 0.25f, 0.92f, 1.0f, 14, true, rotRad, 0.35f);
+            appendBox3D(verts, wx + (0.30f * c - 0.288f * s), 0.06f, wz + (-0.30f * s - 0.288f * c),
+                        0.05f, 0.12f, 0.05f, 0.90f, 0.74f, 0.22f, rotRad);
+            appendBox3D(verts, wx + (0.30f * c + 0.288f * s), 0.06f, wz + (-0.30f * s + 0.288f * c),
+                        0.05f, 0.12f, 0.05f, 0.90f, 0.74f, 0.22f, rotRad);
+        } else if (vc.typeStr == "PlasmaSheath") {
+            // Miniaturized RF Micro-Plasma Chamber / Discharge Cell (Electrodes + Violet Ionized Core)
+            appendCylinder3D(verts, wx, 0.08f, wz, 0.03f, 1.38f, 0.82f, 0.84f, 0.88f, 12, true, rotRad);
+            appendCylinder3D(verts, wx - 0.26f * c, 0.22f, wz + 0.26f * s, 0.24f, 0.08f, 0.76f, 0.78f, 0.84f, 20, true, rotRad);
+            appendCylinder3D(verts, wx + 0.26f * c, 0.22f, wz - 0.26f * s, 0.24f, 0.08f, 0.76f, 0.78f, 0.84f, 20, true, rotRad);
+            appendCylinder3D(verts, wx, 0.22f, wz, 0.19f, 0.42f, 0.85f, 0.28f, 1.0f, 20, true, rotRad, 0.75f);
         } else {
             appendBox3D(verts, wx, 0.12f, wz, 0.62f, 0.20f, 0.62f, 0.15f, 0.16f, 0.18f, rotRad);
             for (int p = -2; p <= 2; ++p) {

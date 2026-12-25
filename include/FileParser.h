@@ -29,16 +29,32 @@ private:
     // Stores global variables from .PARAM directives (e.g., VDD -> 1.8, WMIN -> 0.42e-6)
     std::map<std::string, double> paramRegistry;
 
-    // Stores .MODEL card definitions (e.g., "NFET_01V8" -> ModelCardBlueprint)
-    std::map<std::string, ModelCardBlueprint> modelRegistry;
+    // Stores .MODEL card definitions (vector per name supports BSIM4 LMIN/LMAX/WMIN/WMAX binning)
+    std::map<std::string, std::vector<ModelCardBlueprint>> modelRegistry;
 
     // Parses .PARAM and .MODEL directives
     void parseParamDirective(const std::vector<std::string>& tokens);
     void parseModelDirective(const std::vector<std::string>& tokens);
 
+    // Evaluates boolean SPICE .IF / .ELSEIF conditions (==, !=, <, <=, >, >=, &&, ||)
+    bool evaluateCondition(const std::string& condExpr) const;
+
+    // Selects the matching geometry-binned .MODEL card for instance (L, W)
+    const ModelCardBlueprint* resolveModelBin(const std::string& modelName,
+                                              double instL = -1.0,
+                                              double instW = -1.0) const;
 
     // Applies inherited .MODEL parameters prior to overriding with inline instance parameters
-    void applyModelCardToBsim(const std::string& modelName, BsimCmgParameters& params) const;
+    void applyModelCardToBsim(const ModelCardBlueprint& card, BsimCmgParameters& params) const;
+
+    // Opt-in parasitic terminal resistance node-splitter (RD, RS, RG, RB, RC, RE)
+    NetNode splitTerminalNode(Netlist& netlist,
+                              const std::string& instanceName,
+                              const std::string& suffix,
+                              NetNode externalNode,
+                              const std::string& modelName,
+                              const std::string& paramKey,
+                              const std::map<std::string, double>& inlineOverrides = {});
 
         // Recursively expands .INCLUDE and .LIB <file> <corner> directives while merging '+' continuations
     void collectExpandedLines(const std::string& filepath,

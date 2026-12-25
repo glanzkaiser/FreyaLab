@@ -96,8 +96,11 @@ enum class ComponentType {
     VCVS, MUTUAL_INDUCTANCE,
     VCCS,
     BEHAVIORAL_SOURCE,
-    TRANSMISSION_LINE
+    TRANSMISSION_LINE,
+    VOLTAGE_CONTROLLED_SWITCH,
+    IDEAL_TRANSFORMER
 };
+
 
 
 // Specialized Groupings for physics and behavioral dispatch
@@ -328,6 +331,53 @@ public:
 };
 
 
+// Shared SPICE Nonlinear PN-Junction Depletion Charge & Capacitance Evaluator
+// Evaluates Cj(Vj) and Qj(Vj) with C1-continuous forward-bias linearization above fc * pb
+inline void evaluateSpiceDepletionCap(double vj,
+                                      double cj0,
+                                      double pb,
+                                      double mj,
+                                      double fc,
+                                      double& capOut,
+                                      double& chargeOut) {
+    if (cj0 <= 0.0) {
+        capOut = 0.0;
+        chargeOut = 0.0;
+        return;
+    }
+    const double safePb = std::max(0.1, pb);
+    const double safeFc = std::clamp(fc, 0.05, 0.95);
+    const double vCrit  = safeFc * safePb;
+
+    if (vj < vCrit) {
+        const double arg  = std::max(1e-6, 1.0 - vj / safePb);
+        const double sArg = std::pow(arg, -mj);
+        capOut = cj0 * sArg;
+        if (std::abs(1.0 - mj) > 1e-6) {
+            chargeOut = (cj0 * safePb / (1.0 - mj)) * (1.0 - arg * sArg);
+        } else {
+            chargeOut = -cj0 * safePb * std::log(arg);
+        }
+    } else {
+        const double f1 = (safePb / (1.0 - mj)) * (1.0 - std::pow(1.0 - safeFc, 1.0 - mj));
+        const double f2 = std::pow(1.0 - safeFc, 1.0 + mj);
+        const double f3 = 1.0 - safeFc * (1.0 + mj);
+        const double dv = vj - vCrit;
+        capOut    = (cj0 / f2) * (f3 + mj * (vj / safePb));
+        chargeOut = cj0 * f1 + (cj0 / f2) * (f3 * dv + (mj / (2.0 * safePb)) * (vj * vj - vCrit * vCrit));
+    }
+}
+
+struct MosfetJunctionParams {
+    double cjd  = 0.0;  // Zero-bias Drain-Bulk bottom depletion capacitance (F)
+    double cjs  = 0.0;  // Zero-bias Source-Bulk bottom depletion capacitance (F)
+    double cjsw = 0.0;  // Zero-bias Sidewall depletion capacitance per junction (F)
+    double pb   = 0.75; // Bulk junction built-in potential (V)
+    double mj   = 0.5;  // Bottom-plate grading coefficient
+    double mjsw = 0.33; // Sidewall grading coefficient
+    double fc   = 0.5;  // Forward-bias depletion linearization coefficient
+};
+
 class Mosfet : public Component {
 private:
     bool isNChannel;
@@ -335,18 +385,32 @@ private:
     double beta = 1e-3;
     double lambda = 0.02;
 
-    // Small signal frequency domain AC intrinsic and overlap parasitics
-    double Cgs0 = 1e-12;   // Zero bias Gate Source overlap capacitance 1 pF
-    double Cgd0 = 0.5e-12; // Zero bias Gate Drain overlap capacitance 0.5 pF
+    // Small-signal frequency-domain AC intrinsic and overlap parasitics
+    double Cgs0 = 1e-12;   // Zero-bias Gate-Source overlap capacitance (1 pF)
+    double Cgd0 = 0.5e-12; // Zero-bias Gate-Drain overlap capacitance (0.5 pF)
 
-    // True 2nd-order TR-BDF2 gate overlap displacement current history (for Stage 1 Trapezoidal)
+    // Nonlinear Drain-Bulk & Source-Bulk depletion capacitance registers (CJD, CJS, CJSW)
+    MosfetJunctionParams juncParams{};
+    double qbd_hist_n = 0.0, qbd_hist_nc = 0.0, ibd_cap_hist_n = 0.0;
+    double qbs_hist_n = 0.0, qbs_hist_nc = 0.0, ibs_cap_hist_n = 0.0;
+    double ck_qbd_hist_n = 0.0, ck_qbd_hist_nc = 0.0, ck_ibd_cap_hist_n = 0.0;
+    double ck_qbs_hist_n = 0.0, ck_qbs_hist_nc = 0.0, ck_ibs_cap_hist_n = 0.0;
+
+    // True 2nd-order TR-BDF2 gate overlap displacement current history for Stage 1 Trapezoidal
     double igs_hist_n = 0.0;
     double igd_hist_n = 0.0;
     double ck_igs_hist_n = 0.0;
     double ck_igd_hist_n = 0.0;
 
+    bool hasJunctionCaps() const {
+        return nodes.size() >= 4 && (juncParams.cjd > 0.0 || juncParams.cjs > 0.0 || juncParams.cjsw > 0.0);
+    }
+
 public:
     Mosfet(const std::string& name, const std::vector<NetNode>& nodes, bool nChannel);
+
+    void setJunctionParams(const MosfetJunctionParams& jp) { juncParams = jp; }
+    const MosfetJunctionParams& getJunctionParams() const { return juncParams; }
 
     // Core Numerical Solver Pipeline Hooks
     void stamp(MnaMatrixContext& ctx) override;
@@ -768,4 +832,58 @@ public:
     double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
     double calculateVoltageDrop(const std::vector<double>& state) const override;
 };
+
+// Voltage-Controlled Switch (SPICE S-card):
+//   Sname N+ N- NC+ NC- [ModelName] [RON=...] [ROFF=...] [VT=...] [VH=...]
+class VoltageControlledSwitch : public Component {
+private:
+    double rOn     = 1.0;   // On-state resistance (Ohm)
+    double rOff    = 1e6;   // Off-state resistance (Ohm)
+    double vThresh = 0.5;   // Switching threshold voltage VT (V)
+    double vHyst   = 0.05;  // Smooth transition half-width VH (V, > 0)
+
+    void evaluateChannel(double vc, double& gOut, double& dgDvcOut) const;
+
+public:
+    VoltageControlledSwitch(const std::string& name,
+                            const std::vector<NetNode>& nodes,
+                            double ron = 1.0,
+                            double roff = 1e6,
+                            double vt = 0.5,
+                            double vh = 0.05);
+
+    void stamp(MnaMatrixContext& ctx) override;
+    void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns, MnaIndex extraIdx = MnaIndex{}) const override;
+    double calculateVoltageDrop(const std::vector<double>& state) const override;
+    double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
+    void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c, double omega, const std::vector<double>& dcState, double ambientTempCelsius = 27.0) override;
+
+    double getRon() const { return rOn; }
+    double getRoff() const { return rOff; }
+    double getVt() const { return vThresh; }
+    double getVh() const { return vHyst; }
+};
+
+// Ideal 4-Terminal Transformer (1:N turns ratio):
+//   Primary (P1+, P1-) to Secondary (P2+, P2-): V2 = N * V1, I1 = -N * I2
+class IdealTransformer : public Component {
+private:
+    double turnsRatio = 1.0; // N = V_secondary / V_primary
+
+public:
+    IdealTransformer(const std::string& name, const std::vector<NetNode>& nodes, double nRatio = 1.0);
+
+    int getExtraRowRequirement() const override { return 1; }
+    void allocateRows(int& globalExtraRowCounter) override;
+    void stamp(MnaMatrixContext& ctx) override;
+    void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns, MnaIndex extraIdx = MnaIndex{}) const override;
+    double calculateVoltageDrop(const std::vector<double>& state) const override;
+    double calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx = MnaIndex{}) const override;
+    void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c, double omega, const std::vector<double>& dcState, double ambientTempCelsius = 27.0) override;
+
+    double getTurnsRatio() const { return turnsRatio; }
+    void setValue(double newValue) override { turnsRatio = newValue; }
+    double getValue() const override { return turnsRatio; }
+};
+
 

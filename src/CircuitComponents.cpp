@@ -1139,6 +1139,59 @@ void Mosfet::stamp(MnaMatrixContext& ctx) {
             addSafeRhs(ctx.B, pG, -ieq_gd);
             addSafeRhs(ctx.B, pD,  ieq_gd);
         }
+
+        // 9c. Nonlinear Bulk Junction Depletion Capacitances (CJD, CJS, CJSW)
+        if (hasJunctionCaps()) {
+            const NetNode nB_phys = nodes[3];
+            MnaIndex pB = MnaIndex::fromNetNode(nB_phys);
+
+            auto stampNonlinearJunction = [&](NetNode nTerm, MnaIndex pTerm,
+                                              double cBottom, double cSidewall,
+                                              double qHistN, double qHistNc, double iCapHistN) {
+                if ((cBottom <= 0.0 && cSidewall <= 0.0) || (!pTerm.isValid() && !pB.isValid())) return;
+
+                // Reverse-biased when vJunc = pol * (V_B - V_Term) < 0
+                double vTerm = getSafeVoltage(ctx.currentIterV, nTerm);
+                double vBulk = getSafeVoltage(ctx.currentIterV, nB_phys);
+                double vJunc = pol * (vBulk - vTerm);
+
+                double cBot = 0.0, qBot = 0.0, cSw = 0.0, qSw = 0.0;
+                evaluateSpiceDepletionCap(vJunc, cBottom,   juncParams.pb, juncParams.mj,   juncParams.fc, cBot, qBot);
+                evaluateSpiceDepletionCap(vJunc, cSidewall, juncParams.pb, juncParams.mjsw, juncParams.fc, cSw,  qSw);
+
+                double cTot = cBot + cSw;
+                double qTot = qBot + qSw;
+
+                double alpha = 0.0;
+                double iCap  = 0.0;
+                if (ctx.orderStep == 1) {
+                    alpha = 2.0 / (gamma * ctx.dt);
+                    iCap  = alpha * (qTot - qHistN) - iCapHistN;
+                } else if (ctx.orderStep == 2) {
+                    double c1   = (2.0 - gamma) / (1.0 - gamma);
+                    double w_nc = 1.0 / (gamma * (2.0 - gamma));
+                    double w_n  = ((1.0 - gamma) * (1.0 - gamma)) / (gamma * (2.0 - gamma));
+                    alpha = c1 / ctx.dt;
+                    iCap  = alpha * (qTot - w_nc * qHistNc + w_n * qHistN);
+                }
+
+                double geq = alpha * cTot;
+                // Linearized current from Bulk to Term: I_B->Term = pol * (iCap - geq * vJunc)
+                double ieq = pol * iCap - geq * (vBulk - vTerm);
+
+                if (pB.isValid())    ctx.G.addValue(pB.idx,    pB.idx,     geq);
+                if (pTerm.isValid()) ctx.G.addValue(pTerm.idx, pTerm.idx,  geq);
+                if (pB.isValid() && pTerm.isValid()) {
+                    ctx.G.addValue(pB.idx,    pTerm.idx, -geq);
+                    ctx.G.addValue(pTerm.idx, pB.idx,    -geq);
+                }
+                addSafeRhs(ctx.B, pB,    -ieq);
+                addSafeRhs(ctx.B, pTerm,  ieq);
+            };
+
+            stampNonlinearJunction(nD_phys, pD, juncParams.cjd, juncParams.cjsw, qbd_hist_n, qbd_hist_nc, ibd_cap_hist_n);
+            stampNonlinearJunction(nS_phys, pS, juncParams.cjs, juncParams.cjsw, qbs_hist_n, qbs_hist_nc, ibs_cap_hist_n);
+        }
     }
 }
 
@@ -1238,7 +1291,43 @@ void Mosfet::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B
         if (mD_eff.isValid())  A_c.addValue(mS_eff.idx, mD_eff.idx,  std::complex<double>(-gds, 0.0));
         if (mG_phys.isValid()) A_c.addValue(mS_eff.idx, mG_phys.idx, std::complex<double>(-gm, 0.0) - y_gs);
     }
+
+    // 9. Small-Signal Nonlinear Bulk Depletion Capacitances (CJD, CJS, CJSW)
+    if (hasJunctionCaps()) {
+        const NetNode nB_phys = nodes[3];
+        MnaIndex pD = MnaIndex::fromNetNode(nD_phys);
+        MnaIndex pS = MnaIndex::fromNetNode(nS_phys);
+        MnaIndex pB = MnaIndex::fromNetNode(nB_phys);
+
+        double vB_val = getSafeVoltage(dcState, nB_phys);
+        double vbd = pol * (vB_val - vD_val);
+        double vbs = pol * (vB_val - vS_val);
+
+        double cBdBot = 0.0, qDummy = 0.0, cBdSw = 0.0;
+        evaluateSpiceDepletionCap(vbd, juncParams.cjd,  juncParams.pb, juncParams.mj,   juncParams.fc, cBdBot, qDummy);
+        evaluateSpiceDepletionCap(vbd, juncParams.cjsw, juncParams.pb, juncParams.mjsw, juncParams.fc, cBdSw,  qDummy);
+
+        double cBsBot = 0.0, cBsSw = 0.0;
+        evaluateSpiceDepletionCap(vbs, juncParams.cjs,  juncParams.pb, juncParams.mj,   juncParams.fc, cBsBot, qDummy);
+        evaluateSpiceDepletionCap(vbs, juncParams.cjsw, juncParams.pb, juncParams.mjsw, juncParams.fc, cBsSw,  qDummy);
+
+        std::complex<double> y_bd(0.0, omega * (cBdBot + cBdSw));
+        std::complex<double> y_bs(0.0, omega * (cBsBot + cBsSw));
+
+        if (pB.isValid()) A_c.addValue(pB.idx, pB.idx, y_bd + y_bs);
+        if (pD.isValid()) A_c.addValue(pD.idx, pD.idx, y_bd);
+        if (pS.isValid()) A_c.addValue(pS.idx, pS.idx, y_bs);
+        if (pB.isValid() && pD.isValid()) {
+            A_c.addValue(pB.idx, pD.idx, -y_bd);
+            A_c.addValue(pD.idx, pB.idx, -y_bd);
+        }
+        if (pB.isValid() && pS.isValid()) {
+            A_c.addValue(pB.idx, pS.idx, -y_bs);
+            A_c.addValue(pS.idx, pB.idx, -y_bs);
+        }
+    }
 }
+
 
 double Mosfet::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
     (void)extraIdx;
@@ -1322,7 +1411,20 @@ void Mosfet::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patt
             }
         }
     }
+
+    // Add Bulk-Drain and Bulk-Source entries only when opt-in junction caps are active
+    if (hasJunctionCaps()) {
+        MnaIndex mD = MnaIndex::fromNetNode(nodes[0]);
+        MnaIndex mS = MnaIndex::fromNetNode(nodes[2]);
+        MnaIndex mB = MnaIndex::fromNetNode(nodes[3]);
+        if (mB.isValid()) {
+            patterns.push_back({mB, mB});
+            if (mD.isValid()) { patterns.push_back({mB, mD}); patterns.push_back({mD, mB}); }
+            if (mS.isValid()) { patterns.push_back({mB, mS}); patterns.push_back({mS, mB}); }
+        }
+    }
 }
+
 
 void Mosfet::updateHistory(const MnaMatrixContext& ctx) {
     if (nodes.size() < 3 || !ctx.currentIterV) return;
@@ -1373,6 +1475,37 @@ void Mosfet::updateHistory(const MnaMatrixContext& ctx) {
         igs_hist_n = (Cgs0 / ctx.dt) * (c1 * vgs_curr - c2 * vgs_nc + (c2 - c1) * vgs_n);
         igd_hist_n = (Cgd0 / ctx.dt) * (c1 * vgd_curr - c2 * vgd_nc + (c2 - c1) * vgd_n);
     }
+
+    if (hasJunctionCaps()) {
+        const double pol = isNChannel ? 1.0 : -1.0;
+        double vB_curr = getSafeVoltage(ctx.currentIterV, nodes[3]);
+        double vbd_curr = pol * (vB_curr - vD_curr);
+        double vbs_curr = pol * (vB_curr - vS_curr);
+
+        double cDummy = 0.0, qBdBot = 0.0, qBdSw = 0.0, qBsBot = 0.0, qBsSw = 0.0;
+        evaluateSpiceDepletionCap(vbd_curr, juncParams.cjd,  juncParams.pb, juncParams.mj,   juncParams.fc, cDummy, qBdBot);
+        evaluateSpiceDepletionCap(vbd_curr, juncParams.cjsw, juncParams.pb, juncParams.mjsw, juncParams.fc, cDummy, qBdSw);
+        evaluateSpiceDepletionCap(vbs_curr, juncParams.cjs,  juncParams.pb, juncParams.mj,   juncParams.fc, cDummy, qBsBot);
+        evaluateSpiceDepletionCap(vbs_curr, juncParams.cjsw, juncParams.pb, juncParams.mjsw, juncParams.fc, cDummy, qBsSw);
+
+        double qBdTot = qBdBot + qBdSw;
+        double qBsTot = qBsBot + qBsSw;
+
+        if (ctx.orderStep == 1) {
+            qbd_hist_nc = qBdTot;
+            qbs_hist_nc = qBsTot;
+        } else if (ctx.orderStep == 2) {
+            const double dt2   = std::max((1.0 - gamma) * ctx.dt, 1e-18);
+            const double alpha = (2.0 - gamma) / dt2;
+            const double w_nc  = 1.0 / (gamma * (2.0 - gamma));
+            const double w_n   = ((1.0 - gamma) * (1.0 - gamma)) / (gamma * (2.0 - gamma));
+
+            ibd_cap_hist_n = alpha * (qBdTot - w_nc * qbd_hist_nc + w_n * qbd_hist_n);
+            ibs_cap_hist_n = alpha * (qBsTot - w_nc * qbs_hist_nc + w_n * qbs_hist_n);
+            qbd_hist_n = qBdTot;
+            qbs_hist_n = qBsTot;
+        }
+    }
 }
 
 void Mosfet::resetState() {
@@ -1380,16 +1513,24 @@ void Mosfet::resetState() {
     igd_hist_n = 0.0;
     ck_igs_hist_n = 0.0;
     ck_igd_hist_n = 0.0;
+    qbd_hist_n = qbd_hist_nc = ibd_cap_hist_n = 0.0;
+    qbs_hist_n = qbs_hist_nc = ibs_cap_hist_n = 0.0;
+    ck_qbd_hist_n = ck_qbd_hist_nc = ck_ibd_cap_hist_n = 0.0;
+    ck_qbs_hist_n = ck_qbs_hist_nc = ck_ibs_cap_hist_n = 0.0;
 }
 
 void Mosfet::saveCheckpoint() {
     ck_igs_hist_n = igs_hist_n;
     ck_igd_hist_n = igd_hist_n;
+    ck_qbd_hist_n = qbd_hist_n; ck_qbd_hist_nc = qbd_hist_nc; ck_ibd_cap_hist_n = ibd_cap_hist_n;
+    ck_qbs_hist_n = qbs_hist_n; ck_qbs_hist_nc = qbs_hist_nc; ck_ibs_cap_hist_n = ibs_cap_hist_n;
 }
 
 void Mosfet::restoreCheckpoint() {
     igs_hist_n = ck_igs_hist_n;
     igd_hist_n = ck_igd_hist_n;
+    qbd_hist_n = ck_qbd_hist_n; qbd_hist_nc = ck_qbd_hist_nc; ibd_cap_hist_n = ck_ibd_cap_hist_n;
+    qbs_hist_n = ck_qbs_hist_n; qbs_hist_nc = ck_qbs_hist_nc; ibs_cap_hist_n = ck_ibs_cap_hist_n;
 }
 
 // ============================================================================
@@ -2838,7 +2979,262 @@ double MutualInductance::calculateVoltageDrop(const std::vector<double>& state) 
 }
 
 // ============================================================================
-// 10. CURRENT SOURCE
+// 10. VOLTAGE-CONTROLLED SWITCH (SPICE S-CARD, SMOOTH TANH TRANSITION)
+// ============================================================================
+
+VoltageControlledSwitch::VoltageControlledSwitch(const std::string& name,
+                                                 const std::vector<NetNode>& nodes,
+                                                 double ron,
+                                                 double roff,
+                                                 double vt,
+                                                 double vh)
+    : Component(name, ComponentType::VOLTAGE_CONTROLLED_SWITCH, nodes),
+      rOn(std::max(1e-6, ron)),
+      rOff(std::max(1e-3, roff)),
+      vThresh(vt),
+      vHyst(std::max(1e-4, std::abs(vh))) {}
+
+void VoltageControlledSwitch::evaluateChannel(double vc, double& gOut, double& dgDvcOut) const {
+    const double gOn  = 1.0 / rOn;
+    const double gOff = 1.0 / rOff;
+    const double gMid = 0.5 * (gOn + gOff);
+    const double gAmp = 0.5 * (gOn - gOff);
+
+    const double arg   = std::max(-30.0, std::min(30.0, (vc - vThresh) / vHyst));
+    const double th    = std::tanh(arg);
+    const double sech2 = 1.0 - th * th;
+
+    gOut     = gMid + gAmp * th;
+    dgDvcOut = (gAmp / vHyst) * sech2;
+}
+
+void VoltageControlledSwitch::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
+                                                 MnaIndex extraIdx) const {
+    (void)extraIdx;
+    if (nodes.size() < 4) return;
+
+    MnaIndex nP  = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex nM  = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex ncP = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex ncM = MnaIndex::fromNetNode(nodes[3]);
+
+    auto addPair = [&](MnaIndex r, MnaIndex c) {
+        if (r.isValid() && c.isValid()) patterns.push_back({r, c});
+    };
+
+    // Channel conductance block (N+, N-) x (N+, N-)
+    addPair(nP, nP); addPair(nP, nM);
+    addPair(nM, nP); addPair(nM, nM);
+
+    // Transconductance sensitivity block (N+, N-) x (NC+, NC-)
+    addPair(nP, ncP); addPair(nP, ncM);
+    addPair(nM, ncP); addPair(nM, ncM);
+}
+
+void VoltageControlledSwitch::stamp(MnaMatrixContext& ctx) {
+    if (nodes.size() < 4) return;
+
+    MnaIndex nP  = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex nM  = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex ncP = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex ncM = MnaIndex::fromNetNode(nodes[3]);
+
+    double vSw   = getSafeVoltage(ctx.currentIterV, nodes[0]) - getSafeVoltage(ctx.currentIterV, nodes[1]);
+    double vCtrl = getSafeVoltage(ctx.currentIterV, nodes[2]) - getSafeVoltage(ctx.currentIterV, nodes[3]);
+
+    double g = 0.0, dgDvc = 0.0;
+    evaluateChannel(vCtrl, g, dgDvc);
+
+    // 1. Channel conductance g
+    if (nP.isValid()) ctx.G.addValue(nP.idx, nP.idx,  g);
+    if (nM.isValid()) ctx.G.addValue(nM.idx, nM.idx,  g);
+    if (nP.isValid() && nM.isValid()) {
+        ctx.G.addValue(nP.idx, nM.idx, -g);
+        ctx.G.addValue(nM.idx, nP.idx, -g);
+    }
+
+    // 2. Nonlinear Newton-Raphson Jacobian gm = (dG/dVc) * (V+ - V-)
+    double gm = dgDvc * vSw;
+    if (std::abs(gm) > 0.0) {
+        if (nP.isValid() && ncP.isValid()) ctx.G.addValue(nP.idx, ncP.idx,  gm);
+        if (nP.isValid() && ncM.isValid()) ctx.G.addValue(nP.idx, ncM.idx, -gm);
+        if (nM.isValid() && ncP.isValid()) ctx.G.addValue(nM.idx, ncP.idx, -gm);
+        if (nM.isValid() && ncM.isValid()) ctx.G.addValue(nM.idx, ncM.idx,  gm);
+
+        // Equivalent Norton current source: I_eq = I(v_k) - g*vSw - gm*vCtrl = -gm*vCtrl
+        double iEq = -gm * vCtrl;
+        addSafeRhs(ctx.B, nP, -iEq);
+        addSafeRhs(ctx.B, nM,  iEq);
+    }
+}
+
+void VoltageControlledSwitch::stampAC(CsrMatrixComplex& A_c,
+                                      std::vector<std::complex<double>>& B_c,
+                                      double omega,
+                                      const std::vector<double>& dcState,
+                                      double ambientTempCelsius) {
+    (void)B_c; (void)omega; (void)ambientTempCelsius;
+    if (nodes.size() < 4) return;
+
+    MnaIndex nP  = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex nM  = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex ncP = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex ncM = MnaIndex::fromNetNode(nodes[3]);
+
+    double vSw   = getSafeVoltage(dcState, nodes[0]) - getSafeVoltage(dcState, nodes[1]);
+    double vCtrl = getSafeVoltage(dcState, nodes[2]) - getSafeVoltage(dcState, nodes[3]);
+
+    double g = 0.0, dgDvc = 0.0;
+    evaluateChannel(vCtrl, g, dgDvc);
+
+    std::complex<double> gC(g, 0.0);
+    if (nP.isValid()) A_c.addValue(nP.idx, nP.idx,  gC);
+    if (nM.isValid()) A_c.addValue(nM.idx, nM.idx,  gC);
+    if (nP.isValid() && nM.isValid()) {
+        A_c.addValue(nP.idx, nM.idx, -gC);
+        A_c.addValue(nM.idx, nP.idx, -gC);
+    }
+
+    std::complex<double> gmC(dgDvc * vSw, 0.0);
+    if (nP.isValid() && ncP.isValid()) A_c.addValue(nP.idx, ncP.idx,  gmC);
+    if (nP.isValid() && ncM.isValid()) A_c.addValue(nP.idx, ncM.idx, -gmC);
+    if (nM.isValid() && ncP.isValid()) A_c.addValue(nM.idx, ncP.idx, -gmC);
+    if (nM.isValid() && ncM.isValid()) A_c.addValue(nM.idx, ncM.idx,  gmC);
+}
+
+double VoltageControlledSwitch::calculateVoltageDrop(const std::vector<double>& state) const {
+    if (nodes.size() < 2) return 0.0;
+    return getSafeVoltage(state, nodes[0]) - getSafeVoltage(state, nodes[1]);
+}
+
+double VoltageControlledSwitch::calculateCurrent(const SimulationContext& simCtx,
+                                                 MnaIndex extraIdx) const {
+    (void)extraIdx;
+    if (nodes.size() < 4) return 0.0;
+    double vSw   = getSafeVoltage(simCtx.state, nodes[0]) - getSafeVoltage(simCtx.state, nodes[1]);
+    double vCtrl = getSafeVoltage(simCtx.state, nodes[2]) - getSafeVoltage(simCtx.state, nodes[3]);
+    double g = 0.0, dgDvc = 0.0;
+    evaluateChannel(vCtrl, g, dgDvc);
+    return g * vSw;
+}
+
+// ============================================================================
+// 11. IDEAL 4-TERMINAL TRANSFORMER (1:N TURNS RATIO)
+// ============================================================================
+
+IdealTransformer::IdealTransformer(const std::string& name,
+                                   const std::vector<NetNode>& nodes,
+                                   double nRatio)
+    : Component(name, ComponentType::IDEAL_TRANSFORMER, nodes),
+      turnsRatio(nRatio) {}
+
+void IdealTransformer::allocateRows(int& globalExtraRowCounter) {
+    assignedExtraRowIdx = MnaIndex::fromExtraRow(globalExtraRowCounter);
+    globalExtraRowCounter += 1;
+}
+
+void IdealTransformer::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
+                                          MnaIndex extraIdx) const {
+    if (nodes.size() < 4) return;
+    MnaIndex row = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
+    if (!row.isValid()) return;
+
+    MnaIndex p1P = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex p1M = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex p2P = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex p2M = MnaIndex::fromNetNode(nodes[3]);
+
+    auto addSym = [&](MnaIndex n) {
+        if (n.isValid()) {
+            patterns.push_back({n, row});
+            patterns.push_back({row, n});
+        }
+    };
+    addSym(p1P);
+    addSym(p1M);
+    addSym(p2P);
+    addSym(p2M);
+}
+
+void IdealTransformer::stamp(MnaMatrixContext& ctx) {
+    if (nodes.size() < 4) return;
+    MnaIndex row = ctx.assignedExtraIdx.isValid() ? ctx.assignedExtraIdx : assignedExtraRowIdx;
+    if (!row.isValid()) return;
+
+    MnaIndex p1P = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex p1M = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex p2P = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex p2M = MnaIndex::fromNetNode(nodes[3]);
+
+    const double N = turnsRatio;
+
+    // KCL contributions of secondary current I2 (where I1 = -N * I2):
+    // Primary current leaving P1+ is +N*I2; secondary current leaving P2+ is -I2
+    if (p1P.isValid()) {
+        ctx.G.addValue(p1P.idx, row.idx,  N);
+        ctx.G.addValue(row.idx, p1P.idx,  N);
+    }
+    if (p1M.isValid()) {
+        ctx.G.addValue(p1M.idx, row.idx, -N);
+        ctx.G.addValue(row.idx, p1M.idx, -N);
+    }
+    if (p2P.isValid()) {
+        ctx.G.addValue(p2P.idx, row.idx, -1.0);
+        ctx.G.addValue(row.idx, p2P.idx, -1.0);
+    }
+    if (p2M.isValid()) {
+        ctx.G.addValue(p2M.idx, row.idx,  1.0);
+        ctx.G.addValue(row.idx, p2M.idx,  1.0);
+    }
+}
+
+void IdealTransformer::stampAC(CsrMatrixComplex& A_c,
+                               std::vector<std::complex<double>>& B_c,
+                               double omega,
+                               const std::vector<double>& dcState,
+                               double ambientTempCelsius) {
+    (void)B_c; (void)omega; (void)dcState; (void)ambientTempCelsius;
+    if (nodes.size() < 4 || !assignedExtraRowIdx.isValid()) return;
+
+    MnaIndex row = assignedExtraRowIdx;
+    MnaIndex p1P = MnaIndex::fromNetNode(nodes[0]);
+    MnaIndex p1M = MnaIndex::fromNetNode(nodes[1]);
+    MnaIndex p2P = MnaIndex::fromNetNode(nodes[2]);
+    MnaIndex p2M = MnaIndex::fromNetNode(nodes[3]);
+
+    std::complex<double> nC(turnsRatio, 0.0);
+    std::complex<double> oneC(1.0, 0.0);
+
+    if (p1P.isValid()) {
+        A_c.addValue(p1P.idx, row.idx,  nC);
+        A_c.addValue(row.idx, p1P.idx,  nC);
+    }
+    if (p1M.isValid()) {
+        A_c.addValue(p1M.idx, row.idx, -nC);
+        A_c.addValue(row.idx, p1M.idx, -nC);
+    }
+    if (p2P.isValid()) {
+        A_c.addValue(p2P.idx, row.idx, -oneC);
+        A_c.addValue(row.idx, p2P.idx, -oneC);
+    }
+    if (p2M.isValid()) {
+        A_c.addValue(p2M.idx, row.idx,  oneC);
+        A_c.addValue(row.idx, p2M.idx,  oneC);
+    }
+}
+
+double IdealTransformer::calculateVoltageDrop(const std::vector<double>& state) const {
+    if (nodes.size() < 4) return 0.0;
+    return getSafeVoltage(state, nodes[2]) - getSafeVoltage(state, nodes[3]);
+}
+
+double IdealTransformer::calculateCurrent(const SimulationContext& simCtx, MnaIndex extraIdx) const {
+    MnaIndex row = extraIdx.isValid() ? extraIdx : assignedExtraRowIdx;
+    return getSafeExtraValue(simCtx.state, row);
+}
+
+// ============================================================================
+// 12. CURRENT SOURCE
 // ============================================================================
 CurrentSource::CurrentSource(const std::string& name, const std::vector<NetNode>& nodes, double i)
     : Component(name, ComponentType::CURRENT_SOURCE, nodes), value(i) {}

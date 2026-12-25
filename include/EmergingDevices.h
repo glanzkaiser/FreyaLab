@@ -282,16 +282,47 @@ public:
 };
 
 // ============================================================================
-// 7. HP TiO2 MEMRISTOR CELL (2-TERMINAL NONLINEAR ION-DRIFT FOR AI CiM)
+// 7. MEMRISTOR CELL (HP TiO2, VTEAM & YAKOPCIC THRESHOLD VARIANTS FOR AI CiM)
 // ============================================================================
+enum class MemristorModelKind {
+    HP_LINEAR = 0, // Classic HP TiO2 linear/Biolek ion-drift
+    VTEAM     = 1, // Kvatinsky VTEAM voltage-threshold adaptive memristor
+    YAKOPCIC  = 2  // Yakopcic generalized hyperbolic-sine threshold memristor
+};
+
 struct MemristorParams {
-    double rOn = 100.0;         // Low-resistance doped state R_ON [Ohm]
-    double rOff = 16.0e3;       // High-resistance undoped state R_OFF [Ohm]
-    double dFilm = 10.0e-9;     // TiO2 active film thickness D [m]
-    double muV = 1.0e-14;       // Oxygen-vacancy dopant mobility mu_v [m^2 / (V*s)]
-    int windowOrderP = 2;       // Joglekar/Biolek window exponent p (f(x) = 1 - (2x - 1)^(2p))
-    bool useBiolekWindow = true;// True = Biolek current-direction-aware window (prevents stuck-at-bound)
-    double initialX = 0.15;     // Initial normalized doped width x = w/D in [0, 1]
+    MemristorModelKind modelKind = MemristorModelKind::HP_LINEAR;
+
+    // Shared & HP TiO2 parameters
+    double rOn = 100.0;          // Low-resistance doped state R_ON [Ohm]
+    double rOff = 16.0e3;        // High-resistance undoped state R_OFF [Ohm]
+    double dFilm = 10.0e-9;      // TiO2 active film thickness D [m]
+    double muV = 1.0e-14;        // Oxygen-vacancy dopant mobility mu_v [m^2 / (V*s)]
+    int windowOrderP = 2;        // Joglekar/Biolek window exponent p
+    bool useBiolekWindow = true; // True = Biolek current-direction-aware window
+    double initialX = 0.15;      // Initial normalized state variable x in [0, 1]
+
+    // VTEAM threshold parameters (Kvatinsky et al.)
+    double vOn = 0.5;            // Positive SET threshold voltage (> 0) [V]
+    double vOff = -0.5;          // Negative RESET threshold voltage (< 0) [V]
+    double kOn = 5.0;            // SET rate coefficient [1/s] (positive -> increases x toward 1)
+    double kOff = -5.0;          // RESET rate coefficient [1/s] (negative -> decreases x toward 0)
+    double alphaOn = 2.0;        // SET overdrive nonlinearity exponent
+    double alphaOff = 2.0;       // RESET overdrive nonlinearity exponent
+    bool vteamExpIv = false;     // True = exponential R(x) = Ron * (Roff/Ron)^(1-x); False = linear
+
+    // Yakopcic threshold parameters
+    double a1 = 1.7e-4;          // Positive-bias sinh conductance prefactor [A]
+    double a2 = 1.7e-4;          // Negative-bias sinh conductance prefactor [A]
+    double bSinh = 1.5;          // Hyperbolic-sine voltage curvature [1/V]
+    double vp = 0.6;             // Positive SET threshold Vp [V]
+    double vn = 0.6;             // Negative RESET threshold magnitude Vn [V]
+    double ap = 4000.0;          // Positive state velocity prefactor [1/s]
+    double an = 4000.0;          // Negative state velocity prefactor [1/s]
+    double xp = 0.3;             // Positive windowing onset threshold in (0, 1)
+    double xn = 0.5;             // Negative windowing onset threshold in (0, 1)
+    double alphap = 1.0;         // Positive window damping exponent
+    double alphan = 5.0;         // Negative window damping exponent
 };
 
 class MemristorCell : public Component {
@@ -302,6 +333,7 @@ private:
     double checkpointStateX = 0.15;
 
     double evalResistance(double xVal) const;
+    double evalCurrent(double vCell, double xVal) const;
     double evalWindow(double xVal, double iCell) const;
     double advanceStateX(double vCell, double dt) const;
 

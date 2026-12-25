@@ -28,6 +28,16 @@ void SimulationWorkspace::invalidateAllCaches() {
     lastThermalSignature = -1.0;
     lastCfdSignature = -1.0;
     lastEmSignature = -1.0;
+    hasCfdResult = false;
+    hasEmResult = false;
+    hasElectroMechResult = false;
+    hasPiezoMemsResult = false;
+    hasElectroChemResult = false;
+    hasOpticsResult = false;
+    hasStopOpticsResult = false;
+    hasPlasmaResult = false;
+    hasSmartMaterialsResult = false;
+    hasMultibodyResult = false;
 }
 
 void SimulationWorkspace::setNetlist(std::shared_ptr<Netlist> existingNetlist) {
@@ -225,50 +235,78 @@ double evaluateComponentDissipationW(
 }
 
 } // namespace
-
 void SimulationWorkspace::harvestHeatSourcesFromNetlist(
     const std::map<std::string, ComponentLayoutHint>& layoutHints,
     double powerGain)
 {
     activeHeatSources.clear();
     totalDiePowerW = 0.0;
-    if (!netlist || netlist->getTotalSystemSize() == 0) return;
-    if (netlist->getCurrentState().empty()) {
-        if (!solveDcOperatingPoint() || netlist->getCurrentState().empty()) return;
+
+    bool hasSolvedCircuit = (netlist && netlist->getTotalSystemSize() > 0);
+    if (hasSolvedCircuit && netlist->getCurrentState().empty()) {
+        hasSolvedCircuit = (solveDcOperatingPoint() && !netlist->getCurrentState().empty());
     }
+    if (!hasSolvedCircuit && !(coupleMultiPhysicsHeat && lastCoupledMpHeatW > 1e-6)) return;
 
-    float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
-    for (const auto& kv : layoutHints) {
-        minX = std::min(minX, kv.second.posX);
-        maxX = std::max(maxX, kv.second.posX + 120.0f);
-        minY = std::min(minY, kv.second.posY);
-        maxY = std::max(maxY, kv.second.posY + 60.0f);
-    }
-    float spanX = std::max(maxX - minX, 120.0f);
-    float spanY = std::max(maxY - minY, 60.0f);
-
-    const auto& state = netlist->getCurrentState();
-    SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
-
-    netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
-        double dissPower = evaluateComponentDissipationW(*netlist, comp, extraIdx, state, simCtx, powerGain);
-
-        if (dissPower > 1e-9) {
-            double nx = 0.5, ny = 0.5;
-            auto it = layoutHints.find(comp.getName());
-            if (it != layoutHints.end()) {
-                nx = 0.12 + 0.76 * ((it->second.posX + 60.0f - minX) / spanX);
-                ny = 0.12 + 0.76 * ((it->second.posY + 30.0f - minY) / spanY);
-            }
-            int tier = netlist->getComponentTier(comp.getName());
-            bool hasBottomInterposer = (thermalSettings.packagingModeIdx >= 1);
-            int targetLayerIdx = hasBottomInterposer
-                ? (3 + 3 * tier)
-                : ((netlist->getMaxDieTier() >= 1) ? (3 * tier) : 0);
-            activeHeatSources.push_back({ comp.getName(), nx, ny, dissPower, targetLayerIdx });
-            totalDiePowerW += dissPower;
+    if (hasSolvedCircuit) {
+        float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+        for (const auto& kv : layoutHints) {
+            minX = std::min(minX, kv.second.posX);
+            maxX = std::max(maxX, kv.second.posX + 120.0f);
+            minY = std::min(minY, kv.second.posY);
+            maxY = std::max(maxY, kv.second.posY + 60.0f);
         }
-    });
+        float spanX = std::max(maxX - minX, 120.0f);
+        float spanY = std::max(maxY - minY, 60.0f);
+
+        const auto& state = netlist->getCurrentState();
+        SimulationContext simCtx = netlist->makeSimulationContext(state, 0.0, 0, 0.0);
+
+        netlist->inspectComponents([&](Component& comp, MnaIndex extraIdx) {
+            double dissPower = evaluateComponentDissipationW(*netlist, comp, extraIdx, state, simCtx, powerGain);
+
+            if (dissPower > 1e-9) {
+                double nx = 0.5, ny = 0.5;
+                auto it = layoutHints.find(comp.getName());
+                if (it != layoutHints.end()) {
+                    nx = 0.12 + 0.76 * ((it->second.posX + 60.0f - minX) / spanX);
+                    ny = 0.12 + 0.76 * ((it->second.posY + 30.0f - minY) / spanY);
+                }
+                int tier = netlist->getComponentTier(comp.getName());
+                bool hasBottomInterposer = (thermalSettings.packagingModeIdx >= 1);
+                int targetLayerIdx = hasBottomInterposer
+                    ? (3 + 3 * tier)
+                    : ((netlist->getMaxDieTier() >= 1) ? (3 * tier) : 0);
+                activeHeatSources.push_back({ comp.getName(), nx, ny, dissPower, targetLayerIdx });
+                totalDiePowerW += dissPower;
+            }
+        });
+    }
+
+    // Bidirectional Feedback: Inject Li-Ion DFN, Reacting CFD, and Plasma RF heat loads into Tab 1 3D FVM
+    if (coupleMultiPhysicsHeat) {
+        if (hasElectroChemResult) {
+            if (latestLiIonResult.totalHeatGeneratedW > 1e-6) {
+                activeHeatSources.push_back(ThermalHeatSource{
+                    "LiIon_DFN", 0.22, 0.78, latestLiIonResult.totalHeatGeneratedW, 0
+                });
+                totalDiePowerW += latestLiIonResult.totalHeatGeneratedW;
+            }
+            if (latestReactingCfdResult.totalChemicalHeatW > 1e-6) {
+                activeHeatSources.push_back(ThermalHeatSource{
+                    "Chem_Rxn", 0.78, 0.78, latestReactingCfdResult.totalChemicalHeatW, 0
+                });
+                totalDiePowerW += latestReactingCfdResult.totalChemicalHeatW;
+            }
+        }
+        if (hasPlasmaResult && plasmaSettings.rfPowerWatts > 1e-3) {
+            double chuckHeatW = 0.35 * plasmaSettings.rfPowerWatts;
+            activeHeatSources.push_back(ThermalHeatSource{
+                "Plasma_RF", 0.50, 0.22, chuckHeatW, 0
+            });
+            totalDiePowerW += chuckHeatW;
+        }
+    }
 
     // Replicate unit chiplet sources across a 3x3 reticle grid in System-on-Wafer (SoW) mode
     if (thermalSettings.packagingModeIdx == 2 && !activeHeatSources.empty()) {
@@ -281,7 +319,9 @@ double SimulationWorkspace::computeThermalSignature() const {
     const auto& cfg = thermalSolver.getConfig();
     double sig = static_cast<double>(thermalSettings.powerScaleMultiplier) * 1e6 +
                  static_cast<double>(cfg.nx * 1000 + cfg.ny) +
-                 static_cast<double>(thermalSettings.packagingModeIdx) * 2500.0;
+                 static_cast<double>(thermalSettings.packagingModeIdx) * 2500.0 +
+                 (coupleMultiPhysicsHeat ? (lastCoupledMpHeatW * 1e4 + 777.0) : 0.0);
+
     if (netlist && !netlist->getCurrentState().empty()) {
         for (double v : netlist->getCurrentState()) {
             sig = sig * 1.000003 + std::abs(v);
@@ -304,11 +344,14 @@ void SimulationWorkspace::updateElectroThermal(
         return;
     }
 
-    if (!netlist || netlist->getTotalSystemSize() == 0 || netlist->getCurrentState().empty()) return;
+    bool hasCircuit = (netlist && netlist->getTotalSystemSize() > 0 && !netlist->getCurrentState().empty());
+    bool hasMpHeat  = (coupleMultiPhysicsHeat && lastCoupledMpHeatW > 1e-6);
+    if (!hasCircuit && !hasMpHeat) return;
 
     // Auto-configure Standard 3D-IC, BSPDN+CoWoS+SoIC, or System-on-Wafer (3x3 SoW) stackup
     thermalSettings.useBspdnSoicStackup = (thermalSettings.packagingModeIdx >= 1);
-    int maxDieTier = netlist->getMaxDieTier();
+    int maxDieTier = hasCircuit ? netlist->getMaxDieTier() : 0;
+
     int activeTiers = std::max(1, maxDieTier + 1);
     int expectedLayers = (thermalSettings.packagingModeIdx >= 1)
         ? (activeTiers * 3 + 5)
@@ -372,7 +415,8 @@ void SimulationWorkspace::updateElectroThermal(
         std::map<int, double> tierTempSumC;
         std::map<int, int> tierCompCount;
 
-        netlist->inspectComponents([&](Component& comp, MnaIndex) {
+        if (hasCircuit) {
+            netlist->inspectComponents([&](Component& comp, MnaIndex) {
             auto it = compTempSumC.find(comp.getName());
             if (it != compTempSumC.end()) {
                 double avgSolvedTempC = it->second / std::max(1, compTileCount[comp.getName()]);
@@ -387,8 +431,10 @@ void SimulationWorkspace::updateElectroThermal(
                 tierCompCount[t] += 1;
             }
         });
+        }
 
         for (const auto& kv : tierTempSumC) {
+
             int t = kv.first;
             double avgTempC = kv.second / std::max(1, tierCompCount[t]);
             netlist->setTierTemperatureCelsius(t, avgTempC);
@@ -407,7 +453,6 @@ void SimulationWorkspace::updateElectroThermal(
                 *netlist, comp, extraIdx, updatedState, updatedCtx, powerScale);
         });
 
-
         totalDiePowerW = 0.0;
         for (auto& src : activeHeatSources) {
             std::string baseName = getBaseComponentName(src.componentName);
@@ -415,6 +460,9 @@ void SimulationWorkspace::updateElectroThermal(
             if (it != basePowerMap.end()) {
                 src.powerWatts = it->second;
                 totalDiePowerW += it->second;
+            } else {
+                // Preserve non-SPICE multi-physics heat sources (LiIon_DFN, Chem_Rxn, Plasma_RF)
+                totalDiePowerW += src.powerWatts;
             }
         }
     }
@@ -947,3 +995,114 @@ StatisticalSweepReport SimulationWorkspace::runAlterCornerSweep(
     hasStatReport = true;
     return latestStatReport;
 }
+
+void SimulationWorkspace::updatePiezoelectricMems() {
+    piezoMemsSolver.setConfig(piezoMemsSettings);
+    latestPiezoMemsResult = piezoMemsSolver.solve(netlist.get());
+    hasPiezoMemsResult = true;
+}
+
+void SimulationWorkspace::updateElectroChemistry() {
+    if (sharedDieTempSliceK.empty()) {
+        updateElectroThermal({}, 1.0, false);
+    }
+    if (!hasCfdResult) {
+        updateFluidThermalCfd({});
+    }
+
+    liIonSolver.setConfig(liIonSettings);
+    latestLiIonResult = liIonSolver.solve(netlist.get(), sharedAmbientK);
+
+    ecmSolver.setConfig(ecmSettings);
+    double peakDieK = hasCfdResult ? latestCfdResult.peakDieTempCooledK : thermalSolver.getMaxTempK();
+    latestEcmResult = ecmSolver.solve(-1.0, peakDieK);
+
+    reactingCfdSolver.setConfig(reactingCfdSettings);
+    latestReactingCfdResult = reactingCfdSolver.solve(hasCfdResult ? &latestCfdResult : nullptr);
+    hasElectroChemResult = true;
+
+    if (coupleMultiPhysicsHeat) {
+        double mpHeatNow = latestLiIonResult.totalHeatGeneratedW + latestReactingCfdResult.totalChemicalHeatW
+                         + (hasPlasmaResult ? 0.35 * plasmaSettings.rfPowerWatts : 0.0);
+        if (std::abs(mpHeatNow - lastCoupledMpHeatW) > 1e-3) {
+            lastCoupledMpHeatW = mpHeatNow;
+            lastThermalSignature = -1.0; // Force Tab 1 3D Thermal & Tab 3 CFD to update
+        }
+    }
+}
+
+
+void SimulationWorkspace::updateOpticsPhotonics() {
+    if (sharedDieTempSliceK.empty()) {
+        updateElectroThermal({}, 1.0, false);
+    }
+
+    opticsWaveguideSolver.setConfig(opticsSettings);
+    double chipTempK = hasCfdResult ? latestCfdResult.peakDieTempCooledK : thermalSolver.getMaxTempK();
+    latestOpticsResult = opticsWaveguideSolver.solve(chipTempK);
+    hasOpticsResult = true;
+}
+
+void SimulationWorkspace::updateStopOptics() {
+    if (sharedDieTempSliceK.empty()) {
+        updateElectroThermal({}, 1.0, false);
+    }
+    if (!hasElectroMechResult) {
+        updateElectroMechanical({});
+    }
+
+    stopOpticsSolver.setConfig(stopOpticsSettings);
+    latestStopOpticsResult = stopOpticsSolver.solve(
+        sharedDieTempSliceK,
+        sharedThermalNx,
+        sharedThermalNy,
+        hasElectroMechResult ? &latestElectroMechResult : nullptr
+    );
+    hasStopOpticsResult = true;
+}
+
+void SimulationWorkspace::updatePlasmaPhysics() {
+    if (sharedDieTempSliceK.empty()) {
+        updateElectroThermal({}, 1.0, false);
+    }
+    if (!hasCfdResult) {
+        updateFluidThermalCfd({});
+    }
+
+    plasmaSolver.setConfig(plasmaSettings);
+    latestPlasmaResult = plasmaSolver.solve(
+        netlist.get(),
+        hasCfdResult ? &latestCfdResult : nullptr
+    );
+    hasPlasmaResult = true;
+
+    if (coupleMultiPhysicsHeat) {
+        double mpHeatNow = (hasElectroChemResult ? (latestLiIonResult.totalHeatGeneratedW + latestReactingCfdResult.totalChemicalHeatW) : 0.0)
+                         + 0.35 * plasmaSettings.rfPowerWatts;
+        if (std::abs(mpHeatNow - lastCoupledMpHeatW) > 1e-3) {
+            lastCoupledMpHeatW = mpHeatNow;
+            lastThermalSignature = -1.0; // Force Tab 1 3D Thermal & Tab 3 CFD to update
+        }
+    }
+}
+
+
+void SimulationWorkspace::updateSmartMaterials() {
+    if (!hasEmResult) {
+        updateElectromagnetics({}, 1.0, false);
+    }
+
+    smartMaterialsSolver.setConfig(smartMaterialsSettings);
+    latestSmartMaterialsResult = smartMaterialsSolver.solve(
+        netlist.get(),
+        hasEmResult ? &latestEmResult : nullptr
+    );
+    hasSmartMaterialsResult = true;
+}
+
+void SimulationWorkspace::updateMultibodyDynamics() {
+    multibodySolver.setConfig(multibodySettings);
+    latestMultibodyResult = multibodySolver.solve(netlist.get());
+    hasMultibodyResult = true;
+}
+

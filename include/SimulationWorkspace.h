@@ -15,6 +15,13 @@
 #include "freyalab/PulseCircuit.h"
 #include "freyalab/StatisticalSweep.h"
 #include "freyalab/PeriodicAnalysis.h"
+#include "freyalab/PiezoelectricMems.h"
+#include "freyalab/ElectroChemicalSolver.h"
+#include "freyalab/OpticsPhotonics.h"
+#include "freyalab/StopOpticsSolver.h"
+#include "freyalab/PlasmaPhysicsSolver.h"
+#include "freyalab/SmartMaterialsCoupling.h"
+#include "freyalab/MultibodyDynamics.h"
 
 #include <memory>
 #include <string>
@@ -180,6 +187,68 @@ public:
     ElectronicsReliabilityPredictor reliabilityPredictor;
     ReliabilityReport latestReliabilityReport;
     bool hasReliabilityReport = false;
+
+    // Module 9: Piezoelectric / MEMS Resonator & Transducer Solver
+    void updatePiezoelectricMems();
+    freyalab::PiezoelectricMemsConfig piezoMemsSettings;
+    freyalab::MemsTransducer2D piezoMemsSolver;
+    freyalab::PiezoelectricMemsResult latestPiezoMemsResult;
+    bool hasPiezoMemsResult = false;
+
+    // Module 10: Electrochemistry (Li-Ion DFN, ECM Dendrite) & Reacting CFD
+    void updateElectroChemistry();
+    freyalab::LithiumIonDfnConfig liIonSettings;
+    freyalab::LithiumIonDfnSolver liIonSolver;
+    freyalab::LithiumIonDfnResult latestLiIonResult;
+
+    freyalab::ElectrochemicalMigrationConfig ecmSettings;
+    freyalab::ElectrochemicalMigrationSolver ecmSolver;
+    freyalab::ElectrochemicalMigrationResult latestEcmResult;
+
+    freyalab::ReactingCfdConfig reactingCfdSettings;
+    freyalab::ReactingCfdSolver reactingCfdSolver;
+    freyalab::ReactingCfdResult latestReactingCfdResult;
+    bool hasElectroChemResult = false;
+
+    // Module 11: Silicon Photonics Waveguide & Electro-Optic Co-Simulation
+    void updateOpticsPhotonics();
+    freyalab::OpticalWaveguideConfig opticsSettings;
+    freyalab::OpticalWaveguideSolver opticsWaveguideSolver;
+    freyalab::OpticalWaveguideResult latestOpticsResult;
+    bool hasOpticsResult = false;
+
+    // Module 12: STOP Optics (Structural-Thermal-Optical Performance)
+    void updateStopOptics();
+    freyalab::StopOpticsConfig stopOpticsSettings;
+    freyalab::StopOpticsSolver stopOpticsSolver;
+    freyalab::StopOpticsResult latestStopOpticsResult;
+    bool hasStopOpticsResult = false;
+
+    // Module 13: Plasma Physics Reactor Simulation (CCP / ICP Discharge)
+    void updatePlasmaPhysics();
+    freyalab::PlasmaPhysicsConfig plasmaSettings;
+    freyalab::PlasmaPhysicsSolver plasmaSolver;
+    freyalab::PlasmaPhysicsResult latestPlasmaResult;
+    bool hasPlasmaResult = false;
+
+    // Module 14: 3D Piezoelectric & Magnetostriction Smart Materials Solver
+    void updateSmartMaterials();
+    freyalab::SmartMaterialsConfig smartMaterialsSettings;
+    freyalab::SmartMaterialsSolver smartMaterialsSolver;
+    freyalab::SmartMaterialsResult latestSmartMaterialsResult;
+    bool hasSmartMaterialsResult = false;
+
+    // Module 15: Rigid & Flexible Multibody Dynamics Solver
+    void updateMultibodyDynamics();
+    freyalab::MultibodyDynamicsConfig multibodySettings;
+    freyalab::MultibodyDynamicsSolver multibodySolver;
+    freyalab::MultibodyDynamicsResult latestMultibodyResult;
+    bool hasMultibodyResult = false;
+
+    // Bidirectional Multi-Physics -> 3D Electro-Thermal Feedback State
+    bool coupleMultiPhysicsHeat = true;
+    double lastCoupledMpHeatW   = -1.0;
+
 
 private:
     std::shared_ptr<Netlist> netlist;

@@ -45,6 +45,15 @@ struct BsimCmgParameters {
     double CGS0    = 0.4e-15; // Gate-to-Source capacitance per fin/sheet (F)
     double CGD0    = 0.4e-15; // Gate-to-Drain capacitance per fin/sheet (F)
 
+    // Nonlinear Source/Drain-to-Bulk Junction Depletion Capacitances (CJD, CJS, CJSW)
+    double CJD     = 0.0;     // Drain-Bulk bottom depletion capacitance (F)
+    double CJS     = 0.0;     // Source-Bulk bottom depletion capacitance (F)
+    double CJSW    = 0.0;     // Sidewall depletion capacitance per junction (F)
+    double PB      = 0.75;    // Junction built-in potential (V)
+    double MJ      = 0.5;     // Bottom grading coefficient
+    double MJSW    = 0.33;    // Sidewall grading coefficient
+    double FC      = 0.5;     // Forward-bias depletion linearization boundary
+
     // Ambient operating temperature in Celsius (default SPICE nominal = 27.0 C)
     double ambientTempCelsius = 27.0;
 
@@ -103,6 +112,12 @@ private:
     std::vector<double> iCapHistN;        // I_{cap, n} at t_n
     std::vector<double> qHistNCheckpoint;
     std::vector<double> iCapHistNCheckpoint;
+
+    // Phase-1 / external bulk junction depletion charge history (CJD, CJS, CJSW)
+    double juncQbdN = 0.0, juncQbdNc = 0.0, juncIbdN = 0.0;
+    double juncQbsN = 0.0, juncQbsNc = 0.0, juncIbsN = 0.0;
+    double ckJuncQbdN = 0.0, ckJuncQbsN = 0.0, ckJuncIbdN = 0.0, ckJuncIbsN = 0.0;
+
     std::vector<double> resistJac;        // Persistent OSDI resistive Jacobian slots
     std::vector<double> reactJac;         // Persistent OSDI reactive Jacobian slots
     bool osdiReady = false;
@@ -117,6 +132,7 @@ private:
     double lastEvalTime = -1.0;
     int lastEvalOrderStep = -1;
     bool hasValidEvalCache = false;
+    double lastOsdiBoundStep = std::numeric_limits<double>::infinity();
 
     void setupOsdiBuffers();
     void setOsdiParamByName(const std::string& paramName, double val);
@@ -143,8 +159,10 @@ public:
 
     void stamp(MnaMatrixContext& ctx) override;
     void updateHistory(const MnaMatrixContext& ctx) override;
+    double getNextBreakpoint(double t) const override;
     void getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>>& patterns,
                             MnaIndex extraIdx = MnaIndex{}) const override;
+
     void stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>& B_c,
                  double omega, const std::vector<double>& dcState,
                  double ambientTempCelsius = 27.0) override;

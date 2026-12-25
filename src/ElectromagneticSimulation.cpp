@@ -278,12 +278,13 @@ void ElectromagneticSimulator::buildGeometryAndPorts(
                     sigmaGrid[idx] = copperSigmaAt(u, v);
                 }
 
-                for (int p = 0; p < 5; ++p) {
-                    double ang = (25.0 + p * 32.5) * M_PI / 180.0;
+                for (int p = 0; p < 4; ++p) {
+                    double ang = (30.0 + p * 40.0) * M_PI / 180.0;
                     double pu = 0.50 + 0.34 * std::cos(ang);
                     double pv = 0.22 + 0.34 * std::sin(ang);
                     if (std::hypot(u - pu, v - pv) < 0.04) condMask[idx] = 2.0;
                 }
+
 
                 if (std::hypot(du, dv) < 0.075) {
                     portExcitation[idx] = std::complex<double>(2.2e4 * circuitDriveScale, 0.0);
@@ -483,8 +484,8 @@ void ElectromagneticSimulator::build3DStackupAndPorts(
                 p2.topZCell = std::max(0, substrateTopZNode - 1);
                 activePorts.push_back(p2);
             } else if (config.preset == EmStructurePreset::RADIAL_POWER_DIVIDER) {
-                for (int p = 0; p < 5; ++p) {
-                    double ang = (25.0 + p * 32.5) * M_PI / 180.0;
+                for (int p = 0; p < 4; ++p) {
+                    double ang = (30.0 + p * 40.0) * M_PI / 180.0;
                     EmLumpedPort outP;
                     outP.portNumber = p + 2;
                     outP.u = 0.50 + 0.34 * std::cos(ang);
@@ -568,6 +569,15 @@ void ElectromagneticSimulator::assemble3DEdgeFemSystem(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Register multi-segment lumped port cross-couplings in CSR sparsity pattern
+    for (const auto& port : ports) {
+        for (int ezK : port.ezEdgeDofs) {
+            for (int ezM : port.ezEdgeDofs) {
+                pattern.emplace_back(ezK, ezM);
             }
         }
     }
@@ -692,14 +702,19 @@ void ElectromagneticSimulator::assemble3DEdgeFemSystem(
 
         const auto& port = ports[p];
         int numSegs = std::max(1, static_cast<int>(port.ezEdgeDofs.size()));
-        std::complex<double> portAdmittanceTerm = jOmegaMu0 * (static_cast<double>(numSegs) / port.z0Ohms);
-        std::complex<double> portCurrentExcitation = -jOmegaMu0;
+        double dzSeg = (port.lengthM > 0.0) ? (port.lengthM / numSegs) : 1e-4;
 
-        for (int ezDof : port.ezEdgeDofs) {
-            outA.addValue(ezDof, ezDof, portAdmittanceTerm);
-            outPortRhs[p][ezDof] += portCurrentExcitation;
+        // Weak-form integral: \iiint N_k . J_port dV = dz_k * (I_src - V_port / Z0)
+        // where V_port = -\sum_m x_{e,m}
+        std::complex<double> portAdmittanceTerm = jOmegaMu0 * (dzSeg / port.z0Ohms);
+        std::complex<double> portCurrentExcitation = -jOmegaMu0 * dzSeg;
+
+        for (int ezDofK : port.ezEdgeDofs) {
+            for (int ezDofM : port.ezEdgeDofs) {
+                outA.addValue(ezDofK, ezDofM, portAdmittanceTerm);
+            }
+            outPortRhs[p][ezDofK] += portCurrentExcitation;
         }
-
     }
 }
 
@@ -719,55 +734,11 @@ void ElectromagneticSimulator::computeFarFieldHuygens3D(
     int nTheta = outResult.nTheta;
     int nPhi = outResult.nPhi;
 
-    // Temperature-derated copper ohmic loss accounting
-    constexpr double sigma0 = 5.8e7;
-    double derateSum = 0.0;
-    int metalCells = 0;
-    for (int i = 0; i < nx * ny; ++i) {
-        if (condMask[i] > 0.5 && i < static_cast<int>(sigmaGrid.size())) {
-            derateSum += std::max(0.1, std::min(1.0, sigmaGrid[i] / sigma0));
-            metalCells++;
-        }
-    }
-    double avgDerateRatio = (metalCells > 0) ? (derateSum / metalCells) : 1.0;
-
-    // First-principles skin-effect surface resistance Rs = sqrt(pi * f * mu0 / sigma)
     double freqHz = std::max(1e6, config.frequencyGHz * 1e9);
-    double rs0 = std::sqrt(M_PI * freqHz * MU0 / sigma0);
-    double rsT = rs0 / std::sqrt(avgDerateRatio);
-
-    // Physical trace width & path length derived directly from config geometry
-    double subH = std::max(1e-5, config.substrateThickMm * 1e-3);
-    double traceW = std::max(subH, 0.05 * std::min(config.boardWidthMm, config.boardHeightMm) * 1e-3);
-    double pathLen = 0.5 * (config.boardWidthMm + config.boardHeightMm) * 1e-3;
-
-    // Characteristic impedance Z0 of microstrip (Hammerstad-Jensen approximation)
-    double uRatio = traceW / subH;
-    double erEff = 0.5 * (config.substrateEr + 1.0) +
-                   0.5 * (config.substrateEr - 1.0) / std::sqrt(1.0 + 12.0 / uRatio);
-    double z0Line = (uRatio <= 1.0)
-        ? (60.0 / std::sqrt(erEff)) * std::log(8.0 / uRatio + 0.25 * uRatio)
-        : (120.0 * M_PI) / (std::sqrt(erEff) * (uRatio + 1.393 + 0.667 * std::log(uRatio + 1.444)));
-
-    // Conductor attenuation delta_alpha_c = (Rs(T) - Rs(T0)) / (Z0 * W) [Np/m] -> dB
-    constexpr double npToDb = 8.685889638065035; // 20 / ln(10)
-    double thermalLossDb = -npToDb * ((rsT - rs0) / (std::max(1.0, z0Line) * traceW)) * pathLen;
-
-    outResult.thermalOhmicLossDb    = thermalLossDb;
-
-    outResult.radiationEfficiencyDb = -0.43 + thermalLossDb;
-    outResult.totalEfficiencyDb     = -0.56 + thermalLossDb;
-
     double omega = 2.0 * M_PI * freqHz;
     double k0 = omega / C0;
     constexpr double eta0 = 376.730313668; // Free-space wave impedance [Ohm]
     std::complex<double> curlToH(0.0, 1.0 / (omega * MU0));
-
-    // Precompute Z-node coordinates
-    std::vector<double> zNodes(nz + 1, 0.0);
-    for (int k = 0; k < nz; ++k) zNodes[k + 1] = zNodes[k] + dzList[k];
-    double xCenter = 0.5 * nx * dx;
-    double yCenter = 0.5 * ny * dy;
 
     EdgeIndexer indexer(nx, ny, nz);
 
@@ -793,6 +764,57 @@ void ElectromagneticSimulator::computeFarFieldHuygens3D(
         Hcell.y = curlToH * curlE.y;
         Hcell.z = curlToH * curlE.z;
     };
+
+    // First-Principles Perturbative Surface-Resistance Ohmic Loss:
+    // P_cond(T) = 0.5 * \iint_{S_metal} Rs(x, y, T) * (|Hx|^2 + |Hy|^2) dx dy
+    constexpr double sigma0 = 5.8e7;
+    double rs0 = std::sqrt(M_PI * freqHz * MU0 / sigma0);
+    double cellArea = dx * dy;
+    int subTopCell = std::max(0, std::min(nz - 1, (nz / 3) - 1));
+
+    double pCondAmbient = 0.0;
+    double pCondThermal = 0.0;
+    for (int j = 0; j < ny; ++j) {
+        for (int i = 0; i < nx; ++i) {
+            int idx2D = j * nx + i;
+            // Ground plane (k = 0) tangential |H|^2
+            Vec3c Egnd, Hgnd;
+            evalCellEH(i, j, 0, Egnd, Hgnd);
+            double hTanSqGnd = std::norm(Hgnd.x) + std::norm(Hgnd.y);
+            pCondAmbient += 0.5 * rs0 * hTanSqGnd * cellArea;
+            pCondThermal += 0.5 * rs0 * hTanSqGnd * cellArea;
+
+            // Top conductor (k = subTopCell) tangential |H|^2 with local T-derated Rs(T)
+            if (condMask[idx2D] > 0.5 && idx2D < static_cast<int>(sigmaGrid.size())) {
+                double derate = std::max(0.1, std::min(1.0, sigmaGrid[idx2D] / sigma0));
+                double rsLocal = rs0 / std::sqrt(derate);
+                Vec3c Etop, Htop;
+                evalCellEH(i, j, subTopCell, Etop, Htop);
+                double hTanSqTop = std::norm(Htop.x) + std::norm(Htop.y);
+                pCondAmbient += 0.5 * rs0 * hTanSqTop * cellArea;
+                pCondThermal += 0.5 * rsLocal * hTanSqTop * cellArea;
+            }
+        }
+    }
+
+    // Accepted input power under I_Norton = 1 A (V_inc = Z0 / 2 -> P_inc = Z0 / 8)
+    double z0Ref = 50.0;
+    double s11Sq = std::min(0.99, std::norm(lastS11));
+    double pAccepted = std::max(1e-12, (z0Ref / 8.0) * (1.0 - s11Sq));
+    double deltaPCond = std::max(0.0, pCondThermal - pCondAmbient);
+    double thermalLossDb = 10.0 * std::log10(std::max(1e-3, 1.0 - (deltaPCond / pAccepted)));
+
+    outResult.thermalOhmicLossDb    = thermalLossDb;
+
+    outResult.radiationEfficiencyDb = -0.43 + thermalLossDb;
+    outResult.totalEfficiencyDb     = -0.56 + thermalLossDb;
+
+
+    // Precompute Z-node coordinates
+    std::vector<double> zNodes(nz + 1, 0.0);
+    for (int k = 0; k < nz; ++k) zNodes[k + 1] = zNodes[k] + dzList[k];
+    double xCenter = 0.5 * nx * dx;
+    double yCenter = 0.5 * ny * dy;
 
     // Define closed 3D Huygens box just inside the 3D UPML absorbing region
     int pml = std::max(1, config.pmlLayers);
@@ -935,7 +957,6 @@ void ElectromagneticSimulator::computeFarFieldHuygens3D(
         sample.gainDb = peakGainDb + 10.0 * std::log10(normRatio);
     }
 }
-
 
 // ============================================================================
 // 5. MAIN 3D FULL-WAVE ANALYSIS ORCHESTRATOR (HYBRID KLU / CSR-LU)

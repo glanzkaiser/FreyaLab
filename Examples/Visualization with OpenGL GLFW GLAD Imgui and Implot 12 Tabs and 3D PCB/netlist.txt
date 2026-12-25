@@ -44,6 +44,44 @@ D1      coll_q1   vdd_core2
 C_Dec1  vdd_core1 GND       100.0n
 C_Dec2  vdd_core2 GND       100.0n
 
+***** Full Multiphysics
+* FreyaLab Mixed-Signal + RF + Photonics + Plasma Multi-Physics Netlist
+V1 1 0 DC 5.0
+V2 2 0 DC 2.5
+R1 1 3 10k
+R2 1 4 1.2k
+R3 2 3 1k
+Q1 4 3 0 npn
+C1 4 5 4.7u
+L1 5 0 10m
+R4 5 0 50
+D1 4 1
+M1 5 4 0 nmos
+
+* 1. Current Source + Voltage-Controlled Switch
+I1 0 6 DC 2m
+R5 6 0 1k
+S1 6 7 2 0 RON=1 ROFF=1e6 VT=0.5 VH=0.05
+
+* 2. Piezoelectric Crystal Resonator + 1:2 Ideal Transformer
+PIEZO1 7 8 FS=10e6 Q=10000 KEFF2=0.002 C0=2p
+TF1 8 0 9 0 N=2.0
+R6 9 0 100
+
+* 3. Electro-Optic Modulator (Vp Vm Pin Pout) + Photodiode (Anode Cathode Pin)
+VOPT 10 0 DC 1.0
+EOM1 9 0 10 11 VPI=2.5 IL=2.0 ER=20 CJ=0.2p
+PD1 0 12 11 RESP=0.85 IDARK=10n CJ=0.1p
+R7 12 0 50
+
+* 4. Nonlinear RF Plasma Sheath Chamber
+PLASMA1 9 13 C0=45e-12 R=12 VREF=15 ISAT=0.08 TE=3.0
+R8 13 0 50
+
+.TRAN 10n 20u
+.END
+
+*****
 
 * --- 1. SYSTEM POWER & MAIN FORCING STIMULUS ---
 VCC net_vcc GND 5.0

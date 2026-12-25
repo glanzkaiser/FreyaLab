@@ -12,6 +12,9 @@
 #include "freyalab/NoiseCircuit.h"
 #include "freyalab/BSIM.h"
 #include "freyalab/ReinforcementLearning.h"
+#include "freyalab/PiezoelectricMems.h"
+#include "freyalab/OpticsPhotonics.h"
+#include "freyalab/PlasmaPhysicsSolver.h"
 #include <GLFW/glfw3.h>
 #include "freyalab/imgui/imgui.h"
 #include "freyalab/imgui/imgui_impl_glfw.h"
@@ -275,8 +278,23 @@ static std::vector<PinWorldPos> getComponentWorldPins(const VisualComponent& vc,
             toWorld( 60.0f,  12.0f)
         };
     }
-    // Default 2-Terminal & NOT Gate: Pin 0 Left (-60, 0), Pin 1 Right (60, 0)
+    if (vc.typeStr == "Switch" || vc.typeStr == "Transformer" ||
+        vc.typeStr == "Touchstone" || vc.typeStr == "EOM") {
+        // 4-Terminal: Pin 0 (-60, -12), Pin 1 (-60, 12), Pin 2 (60, -12), Pin 3 (60, 12)
+        return {
+            toWorld(-60.0f, -12.0f),
+            toWorld(-60.0f,  12.0f),
+            toWorld( 60.0f, -12.0f),
+            toWorld( 60.0f,  12.0f)
+        };
+    }
+    if (vc.typeStr == "Photodiode") {
+        // 3-Terminal: Anode (25, -24), Optical In (-60, 0), Cathode (25, 24)
+        return { toWorld(25.0f, -24.0f), toWorld(25.0f, 24.0f), toWorld(-60.0f, 0.0f) };
+    }
+    // Default 2-Terminal: Pin 0 Left (-60, 0), Pin 1 Right (60, 0)
     return { toWorld(-60.0f, 0.0f), toWorld(60.0f, 0.0f) };
+
 }
 
 
@@ -790,7 +808,134 @@ static void drawVisualSchematicGL(
             drawLocalCircle( 60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
             continue;
         }
+        // I4. INDEPENDENT CURRENT SOURCE (Circle + Directional Arrow)
+        else if (vc.typeStr == "I_Source") {
+            if (!vc.isSelected) { r = 0.25f; g = 0.85f; b = 1.0f; }
+            drawLocalLine(-60.0f, 0.0f, -22.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 22.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            for (int s = 0; s < 24; ++s) {
+                float a1 = (s / 24.0f) * 2.0f * static_cast<float>(M_PI);
+                float a2 = ((s + 1) / 24.0f) * 2.0f * static_cast<float>(M_PI);
+                drawLocalLine(22.0f * std::cos(a1), 22.0f * std::sin(a1),
+                              22.0f * std::cos(a2), 22.0f * std::sin(a2), r, g, b, thick);
+            }
+            drawLocalLine(-13.0f, 0.0f, 13.0f, 0.0f, r, g, b, thick);
+            drawLocalLine(  6.0f, -6.0f, 13.0f, 0.0f, r, g, b, thick);
+            drawLocalLine(  6.0f,  6.0f, 13.0f, 0.0f, r, g, b, thick);
+        }
+        // I5. VOLTAGE-CONTROLLED SWITCH (4-Terminal SPST Switch + Control Sense)
+        else if (vc.typeStr == "Switch") {
+            if (!vc.isSelected) { r = 1.0f; g = 0.65f; b = 0.25f; }
+            drawLocalLine(-60.0f, -12.0f, -18.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 18.0f, -12.0f,  60.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-60.0f,  12.0f, -14.0f,  12.0f, leadR, leadG, leadB, 1.8f);
+            drawLocalLine( 14.0f,  12.0f,  60.0f,  12.0f, leadR, leadG, leadB, 1.8f);
+            drawLocalLine(-18.0f, -12.0f,  14.0f, -22.0f, r, g, b, thick + 0.4f);
+            drawLocalCircle(-18.0f, -12.0f, 3.0f, r, g, b, 10);
+            drawLocalCircle( 18.0f, -12.0f, 3.0f, r, g, b, 10);
+            drawLocalLine(  0.0f,  -4.0f,   0.0f,  12.0f, 0.4f, 0.85f, 1.0f, 1.5f);
+            drawLocalCircle(-60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle(-60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            continue;
+        }
+        // I6. IDEAL TRANSFORMER (Dual Coupled Coils + Magnetic Core Bars)
+        else if (vc.typeStr == "Transformer") {
+            if (!vc.isSelected) { r = 0.95f; g = 0.78f; b = 0.30f; }
+            drawLocalLine(-60.0f, -12.0f, -14.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-60.0f,  12.0f, -14.0f,  12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 14.0f, -12.0f,  60.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 14.0f,  12.0f,  60.0f,  12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( -3.0f, -18.0f,  -3.0f,  18.0f, 0.7f, 0.8f, 0.95f, 2.0f);
+            drawLocalLine(  3.0f, -18.0f,   3.0f,  18.0f, 0.7f, 0.8f, 0.95f, 2.0f);
+            for (int c = 0; c < 3; ++c) {
+                float yc = -8.0f + c * 8.0f;
+                for (int s = 0; s < 8; ++s) {
+                    float a1 = -0.5f * static_cast<float>(M_PI) + (s / 8.0f) * static_cast<float>(M_PI);
+                    float a2 = -0.5f * static_cast<float>(M_PI) + ((s + 1) / 8.0f) * static_cast<float>(M_PI);
+                    drawLocalLine(-14.0f + 6.0f * std::cos(a1), yc + 4.0f * std::sin(a1),
+                                  -14.0f + 6.0f * std::cos(a2), yc + 4.0f * std::sin(a2), r, g, b, thick);
+                    drawLocalLine( 14.0f - 6.0f * std::cos(a1), yc + 4.0f * std::sin(a1),
+                                   14.0f - 6.0f * std::cos(a2), yc + 4.0f * std::sin(a2), r, g, b, thick);
+                }
+            }
+            drawLocalCircle(-60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle(-60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f,  12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            continue;
+        }
+        // I7. PIEZOELECTRIC CRYSTAL / FBAR RESONATOR
+        else if (vc.typeStr == "Crystal") {
+            if (!vc.isSelected) { r = 0.65f; g = 0.85f; b = 1.0f; }
+            drawLocalLine(-60.0f, 0.0f, -14.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 14.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-14.0f, -15.0f, -14.0f, 15.0f, r, g, b, thick);
+            drawLocalLine( 14.0f, -15.0f,  14.0f, 15.0f, r, g, b, thick);
+            drawLocalLine( -8.0f, -18.0f,   8.0f, -18.0f, 0.3f, 0.95f, 0.85f, thick);
+            drawLocalLine(  8.0f, -18.0f,   8.0f,  18.0f, 0.3f, 0.95f, 0.85f, thick);
+            drawLocalLine(  8.0f,  18.0f,  -8.0f,  18.0f, 0.3f, 0.95f, 0.85f, thick);
+            drawLocalLine( -8.0f,  18.0f,  -8.0f, -18.0f, 0.3f, 0.95f, 0.85f, thick);
+        }
+        // I8. ELECTRO-OPTIC MODULATOR (MZM Dual-Arm Interferometer)
+        else if (vc.typeStr == "EOM") {
+            if (!vc.isSelected) { r = 0.95f; g = 0.45f; b = 0.95f; }
+            drawLocalLine(-60.0f, -12.0f, -26.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine(-60.0f,  12.0f, -26.0f,  12.0f, 0.35f, 0.95f, 1.0f, 2.0f);
+            drawLocalLine( 26.0f,  12.0f,  60.0f,  12.0f, 0.35f, 0.95f, 1.0f, 2.0f);
+            drawLocalLine(-26.0f,  12.0f, -14.0f,   2.0f, r, g, b, thick);
+            drawLocalLine(-14.0f,   2.0f,  14.0f,   2.0f, r, g, b, thick);
+            drawLocalLine( 14.0f,   2.0f,  26.0f,  12.0f, r, g, b, thick);
+            drawLocalLine(-26.0f,  12.0f, -14.0f,  20.0f, r, g, b, thick);
+            drawLocalLine(-14.0f,  20.0f,  14.0f,  20.0f, r, g, b, thick);
+            drawLocalLine( 14.0f,  20.0f,  26.0f,  12.0f, r, g, b, thick);
+            drawLocalCircle(-60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle(-60.0f,  12.0f, 3.8f, 0.3f, 0.95f, 1.0f, 12);
+            drawLocalCircle( 60.0f, -12.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 60.0f,  12.0f, 3.8f, 0.3f, 0.95f, 1.0f, 12);
+            continue;
+        }
+        // I9. PHOTODIODE (Diode + Incoming Photon Arrows)
+        else if (vc.typeStr == "Photodiode") {
+            if (!vc.isSelected) { r = 0.35f; g = 0.95f; b = 0.85f; }
+            drawLocalLine(-60.0f,   0.0f, -24.0f,   0.0f, 0.35f, 0.95f, 1.0f, 2.0f);
+            drawLocalLine( 25.0f, -24.0f,  25.0f, -12.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 25.0f,  12.0f,  25.0f,  24.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 12.0f, -12.0f,  38.0f, -12.0f, r, g, b, thick);
+            drawLocalLine( 12.0f, -12.0f,  25.0f,  12.0f, r, g, b, thick);
+            drawLocalLine( 38.0f, -12.0f,  25.0f,  12.0f, r, g, b, thick);
+            drawLocalLine( 12.0f,  12.0f,  38.0f,  12.0f, r, g, b, thick + 0.5f);
+            drawLocalLine(-18.0f,  -5.0f,  -4.0f,  -2.0f, 1.0f, 0.85f, 0.25f, 1.8f);
+            drawLocalLine(-18.0f,   5.0f,  -4.0f,   8.0f, 1.0f, 0.85f, 0.25f, 1.8f);
+            drawLocalCircle(-60.0f,   0.0f, 3.8f, 0.35f, 0.95f, 1.0f, 12);
+            drawLocalCircle( 25.0f, -24.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            drawLocalCircle( 25.0f,  24.0f, 3.8f, 0.3f, 1.0f, 0.4f, 12);
+            continue;
+        }
+        // I10. NONLINEAR RF PLASMA SHEATH CHAMBER (Parallel Electrodes + Glow Wave)
+        else if (vc.typeStr == "PlasmaSheath") {
+            if (!vc.isSelected) { r = 0.85f; g = 0.35f; b = 1.0f; } // Ionized Violet-Magenta
+            drawLocalLine(-60.0f, 0.0f, -22.0f, 0.0f, leadR, leadG, leadB, 2.0f);
+            drawLocalLine( 22.0f, 0.0f,  60.0f, 0.0f, leadR, leadG, leadB, 2.0f);
 
+            // Chamber enclosure & RF chuck / showerhead electrodes
+            drawLocalLine(-22.0f, -16.0f, -22.0f, 16.0f, r, g, b, thick + 0.6f);
+            drawLocalLine( 22.0f, -16.0f,  22.0f, 16.0f, r, g, b, thick + 0.6f);
+            drawLocalLine(-22.0f, -16.0f,  22.0f, -16.0f, 0.45f, 0.55f, 0.75f, 1.5f);
+            drawLocalLine(-22.0f,  16.0f,  22.0f,  16.0f, 0.45f, 0.55f, 0.75f, 1.5f);
+
+            // Ionized plasma glow wave between sheaths
+            for (int s = 0; s < 16; ++s) {
+                float t1 = s / 16.0f;
+                float t2 = (s + 1) / 16.0f;
+                float y1 = -12.0f + 24.0f * t1;
+                float y2 = -12.0f + 24.0f * t2;
+                float x1 = 6.0f * std::sin(t1 * 4.0f * static_cast<float>(M_PI));
+                float x2 = 6.0f * std::sin(t2 * 4.0f * static_cast<float>(M_PI));
+                drawLocalLine(x1, y1, x2, y2, 0.35f, 0.90f, 1.0f, 2.0f);
+            }
+        }
         // --------------------------------------------------------------------
         // J. DEFAULT / LOGIC GATE / GENERIC PRIMITIVE BLOCK
         // --------------------------------------------------------------------
@@ -1022,6 +1167,7 @@ static std::string resolveTargetStimulusSource(
     }
     return "";
 }
+
 void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
     // 1. Ekstrak dan simpan kembali baris direktif (.PARAM, .MODEL, .TRAN, dll.) dari buffer lama
     std::vector<std::string> preservedDirectives;
@@ -1048,11 +1194,9 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
     // 2. Bangun ulang daftar komponen dari kanvas visual
     std::string targetStimulusSource = resolveTargetStimulusSource(visualComponents, selectedCompName);
     std::stringstream ss;
-
     for (const auto& pair : visualComponents) {
         const auto& vc = pair.second;
         ss << vc.name;
-
         for (const auto& node : vc.connectedNodes) {
             std::string lowerNode = node;
             std::transform(lowerNode.begin(), lowerNode.end(), lowerNode.begin(),
@@ -1060,7 +1204,6 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
             if (lowerNode == "gnd" || lowerNode == "ground" || lowerNode == "0") ss << " 0";
             else ss << " " << node;
         }
-
         if (vc.typeStr == "V_Source" && vc.name == targetStimulusSource) {
             if (activeStimulus == StimulusType::DC_SINGLE) {
                 ss << " DC " << stimDcVolt;
@@ -1092,11 +1235,11 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
         } else if (vc.typeStr == "Resistor" || vc.typeStr == "Capacitor" || vc.typeStr == "Inductor") {
             ss << " " << std::scientific << vc.scalarValue;
         } else if (vc.typeStr == "Diode") {
-            ss << " DMOD";
+            ss << " DDEFAULT";
         } else if (vc.typeStr == "MOSFET") {
             ss << " nmos";
         } else if (vc.typeStr == "FinFET") {
-            ss << " NFINFET VTH0=" << vc.scalarValue;
+            ss << " FINFET VTH0=" << vc.scalarValue;
         } else if (vc.typeStr == "RibbonFET") {
             ss << " NRIBBON VTH0=" << vc.scalarValue;
         } else if (vc.typeStr == "GAAFET") {
@@ -1118,7 +1261,22 @@ void FreyaLabVisualizer::regenerateNetlistTextFromVisuals() {
         } else if (vc.typeStr == "BJT") {
             ss << " npn";
         } else if (vc.typeStr == "TransmissionLine") {
+            // Preserve characteristic impedance Z0 = sqrt(L/C) when regenerating default parameters
             ss << " R=10.0 L=250n G=0 C=100p LEN=0.1";
+        } else if (vc.typeStr == "I_Source") {
+            ss << " DC " << vc.scalarValue;
+        } else if (vc.typeStr == "Switch") {
+            ss << " SWDEFAULT";
+        } else if (vc.typeStr == "Transformer") {
+            ss << " N=" << (vc.scalarValue > 1e-6 ? vc.scalarValue : 1.0);
+        } else if (vc.typeStr == "Crystal") {
+            ss << " FS=" << (vc.scalarValue > 1.0 ? vc.scalarValue : 10e6) << " Q=10000 KEFF2=0.002 C0=2p";
+        } else if (vc.typeStr == "EOM") {
+            ss << " VPI=" << (vc.scalarValue > 0.05 ? vc.scalarValue : 2.5) << " IL=2.0 ER=20 CJ=0.2p";
+        } else if (vc.typeStr == "Photodiode") {
+            ss << " RESP=" << (vc.scalarValue > 1e-3 ? vc.scalarValue : 0.85) << " IDARK=10n CJ=0.1p";
+        } else if (vc.typeStr == "PlasmaSheath") {
+            ss << " C0=" << (vc.scalarValue > 1e-15 ? vc.scalarValue : 45e-12) << " R=12 VREF=15 ISAT=0.08 TE=3.0";
         } else if (vc.typeStr == "NOT" || vc.typeStr == "AND" || vc.typeStr == "NAND" ||
                    vc.typeStr == "OR"  || vc.typeStr == "NOR" || vc.typeStr == "XOR"  || vc.typeStr == "XNOR") {
             ss << " " << vc.typeStr;
@@ -1151,7 +1309,15 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist(bool reparseFromBuffer) {
             vc.name = comp.getName();
             vc.scalarValue = comp.getValue();
 
-            if (auto* gateComp = dynamic_cast<BehaviorLogicGateComponent*>(&comp)) {
+            if (dynamic_cast<freyalab::PiezoelectricResonator*>(&comp)) {
+                vc.typeStr = "Crystal";
+            } else if (dynamic_cast<freyalab::ElectroOpticModulator*>(&comp)) {
+                vc.typeStr = "EOM";
+            } else if (dynamic_cast<freyalab::PhotodiodeComponent*>(&comp)) {
+                vc.typeStr = "Photodiode";
+            } else if (dynamic_cast<freyalab::PlasmaSheathComponent*>(&comp)) {
+                vc.typeStr = "PlasmaSheath";
+            } else if (auto* gateComp = dynamic_cast<BehaviorLogicGateComponent*>(&comp)) {
                 switch (gateComp->getGateType()) {
                     case GateType::NOT:  vc.typeStr = "NOT";       break;
                     case GateType::AND:  vc.typeStr = "AND";       break;
@@ -1164,26 +1330,29 @@ void FreyaLabVisualizer::synchronizeVisualsFromNetlist(bool reparseFromBuffer) {
                 }
             } else {
                 switch (comp.getType()) {
-                    case ComponentType::RESISTOR:       vc.typeStr = "Resistor";  break;
-                    case ComponentType::VOLTAGE_SOURCE: vc.typeStr = "V_Source";  break;
-                    case ComponentType::CAPACITOR:      vc.typeStr = "Capacitor"; break;
-                    case ComponentType::INDUCTOR:       vc.typeStr = "Inductor";  break;
-                    case ComponentType::DIODE:          vc.typeStr = "Diode";     break;
-                    case ComponentType::MOSFET:         vc.typeStr = "MOSFET";    break;
-                    case ComponentType::FINFET:         vc.typeStr = "FinFET";    break;
-                    case ComponentType::RIBBONFET:      vc.typeStr = "RibbonFET"; break;
-                    case ComponentType::GAA_FET:        vc.typeStr = "GAAFET";    break;
-                    case ComponentType::MOS2_FET:       vc.typeStr = "MoS2";      break;
-                    case ComponentType::CNTFET:         vc.typeStr = "CNTFET";    break;
-                    case ComponentType::NCFET:          vc.typeStr = "NCFET";     break;
-                    case ComponentType::MRAM_CELL:      vc.typeStr = "MRAM";      break;
-                    case ComponentType::RERAM_CELL:     vc.typeStr = "ReRAM";     break;
-                    case ComponentType::FEFET_CELL:     vc.typeStr = "FeFET";     break;
-                    case ComponentType::MEMRISTOR_CELL: vc.typeStr = "Memristor"; break;
-                    case ComponentType::BJT:            vc.typeStr = "BJT";       break;
-                    case ComponentType::DIGITAL_IC:     vc.typeStr = "LogicGate"; break;
-		    case ComponentType::TRANSMISSION_LINE: vc.typeStr = "TransmissionLine"; break;
-                    default:                            vc.typeStr = "Primitive"; break;
+                    case ComponentType::RESISTOR:                  vc.typeStr = "Resistor";         break;
+                    case ComponentType::VOLTAGE_SOURCE:            vc.typeStr = "V_Source";         break;
+                    case ComponentType::CURRENT_SOURCE:            vc.typeStr = "I_Source";         break;
+                    case ComponentType::VOLTAGE_CONTROLLED_SWITCH: vc.typeStr = "Switch";           break;
+                    case ComponentType::IDEAL_TRANSFORMER:         vc.typeStr = "Transformer";      break;
+                    case ComponentType::CAPACITOR:                 vc.typeStr = "Capacitor";        break;
+                    case ComponentType::INDUCTOR:                  vc.typeStr = "Inductor";         break;
+                    case ComponentType::DIODE:                     vc.typeStr = "Diode";            break;
+                    case ComponentType::MOSFET:                    vc.typeStr = "MOSFET";           break;
+                    case ComponentType::FINFET:                    vc.typeStr = "FinFET";           break;
+                    case ComponentType::RIBBONFET:                 vc.typeStr = "RibbonFET";        break;
+                    case ComponentType::GAA_FET:                   vc.typeStr = "GAAFET";           break;
+                    case ComponentType::MOS2_FET:                  vc.typeStr = "MoS2";             break;
+                    case ComponentType::CNTFET:                    vc.typeStr = "CNTFET";           break;
+                    case ComponentType::NCFET:                     vc.typeStr = "NCFET";            break;
+                    case ComponentType::MRAM_CELL:                 vc.typeStr = "MRAM";             break;
+                    case ComponentType::RERAM_CELL:                vc.typeStr = "ReRAM";            break;
+                    case ComponentType::FEFET_CELL:                vc.typeStr = "FeFET";            break;
+                    case ComponentType::MEMRISTOR_CELL:            vc.typeStr = "Memristor";        break;
+                    case ComponentType::BJT:                       vc.typeStr = "BJT";              break;
+                    case ComponentType::TRANSMISSION_LINE:         vc.typeStr = "TransmissionLine"; break;
+                    case ComponentType::DIGITAL_IC:                vc.typeStr = "LogicGate";        break;
+                    default:                                       vc.typeStr = "Primitive";        break;
                 }
             }
 
@@ -2274,11 +2443,15 @@ void FreyaLabVisualizer::runInterfaceWorkspace() {
             }
         } else if (activeStimulus == StimulusType::PWL_WAVE) {
             static char pwlBuf[512] = "";
-            if (pwlBuf[0] == '\0') {
+            static std::string lastSyncedPwl;
+            if (lastSyncedPwl != stimPwlSpec) {
                 std::strncpy(pwlBuf, stimPwlSpec.c_str(), sizeof(pwlBuf) - 1);
+                pwlBuf[sizeof(pwlBuf) - 1] = '\0';
+                lastSyncedPwl = stimPwlSpec;
             }
             if (ImGui::InputText("PWL (t v ...)", pwlBuf, sizeof(pwlBuf))) {
                 stimPwlSpec = pwlBuf;
+                lastSyncedPwl = stimPwlSpec;
                 paramChanged = true;
             }
             sliderReleased |= ImGui::IsItemDeactivatedAfterEdit();

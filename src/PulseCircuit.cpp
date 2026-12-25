@@ -322,7 +322,10 @@ void PulseCircuit::runPulseTransientAnalysis(const PulseSimulationOptions& optio
         if (cType == ComponentType::VOLTAGE_SOURCE ||
             cType == ComponentType::CURRENT_SOURCE ||
             cType == ComponentType::PWM_CONTROLLER ||
-            cType == ComponentType::DIGITAL_IC) {
+            cType == ComponentType::DIGITAL_IC ||
+            cType == ComponentType::FINFET ||
+            cType == ComponentType::RIBBONFET ||
+            cType == ComponentType::GAA_FET) {
             breakpointComps.push_back(&comp);
         }
         if (cType == ComponentType::BJT && comp.getNodes().size() >= 3) {

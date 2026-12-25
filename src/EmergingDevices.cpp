@@ -705,9 +705,8 @@ void FeFetCell::saveCheckpoint() {
 void FeFetCell::restoreCheckpoint() {
     polState = committedPolState = checkpointPolState;
 }
-
 // ============================================================================
-// 7. MemristorCell IMPLEMENTATION (HP TiO2 LINEAR / BIOLEK ION-DRIFT)
+// 7. MemristorCell IMPLEMENTATION (HP TiO2, VTEAM & YAKOPCIC THRESHOLD MODELS)
 // ============================================================================
 MemristorCell::MemristorCell(const std::string& name, const std::vector<NetNode>& nodes, const MemristorParams& p)
     : Component(name, ComponentType::MEMRISTOR_CELL, nodes), params(p),
@@ -715,8 +714,29 @@ MemristorCell::MemristorCell(const std::string& name, const std::vector<NetNode>
 
 double MemristorCell::evalResistance(double xVal) const {
     double x = std::max(0.0, std::min(1.0, xVal));
+    if (params.modelKind == MemristorModelKind::YAKOPCIC) {
+        double aEff = 0.5 * (std::max(1e-12, params.a1) + std::max(1e-12, params.a2));
+        double g0   = std::max(1e-12, x * aEff * std::max(1e-3, params.bSinh));
+        return 1.0 / g0;
+    }
+    if (params.modelKind == MemristorModelKind::VTEAM && params.vteamExpIv) {
+        double rOnSafe  = std::max(1.0, params.rOn);
+        double rOffSafe = std::max(rOnSafe, params.rOff);
+        double lambda   = std::log(rOffSafe / rOnSafe);
+        return rOnSafe * std::exp(lambda * (1.0 - x));
+    }
     double rMem = params.rOn * x + params.rOff * (1.0 - x);
     return std::max(1.0, rMem);
+}
+
+double MemristorCell::evalCurrent(double vCell, double xVal) const {
+    double x = std::max(0.0, std::min(1.0, xVal));
+    if (params.modelKind == MemristorModelKind::YAKOPCIC) {
+        double aCoeff = (vCell >= 0.0) ? params.a1 : params.a2;
+        double arg    = std::clamp(params.bSinh * vCell, -30.0, 30.0);
+        return x * aCoeff * std::sinh(arg) + 1e-12 * vCell;
+    }
+    return vCell / evalResistance(x);
 }
 
 double MemristorCell::evalWindow(double xVal, double iCell) const {
@@ -732,11 +752,52 @@ double MemristorCell::evalWindow(double xVal, double iCell) const {
 
 double MemristorCell::advanceStateX(double vCell, double dt) const {
     if (dt <= 0.0) return committedStateX;
-    double rCur = evalResistance(committedStateX);
-    double iCell = vCell / rCur;
-    double kDrift = (params.muV * params.rOn) / std::max(1e-20, params.dFilm * params.dFilm);
-    double dxDt = kDrift * iCell * evalWindow(committedStateX, iCell);
-    return std::max(0.0, std::min(1.0, committedStateX + dxDt * dt));
+    const double x = committedStateX;
+    double dxDt = 0.0;
+
+    if (params.modelKind == MemristorModelKind::VTEAM) {
+        // Kvatinsky VTEAM voltage-threshold state equation
+        double vOnSafe  = std::max(1e-4, params.vOn);
+        double vOffSafe = std::min(-1e-4, params.vOff);
+        if (vCell > vOnSafe) {
+            double overdrive = (vCell / vOnSafe) - 1.0;
+            double winOn = evalWindow(x, 1.0);
+            dxDt = std::abs(params.kOn) * std::pow(overdrive, std::max(0.1, params.alphaOn)) * winOn;
+        } else if (vCell < vOffSafe) {
+            double overdrive = (vCell / vOffSafe) - 1.0; // > 0 since both vCell and vOffSafe < 0
+            double winOff = evalWindow(x, -1.0);
+            dxDt = -std::abs(params.kOff) * std::pow(overdrive, std::max(0.1, params.alphaOff)) * winOff;
+        }
+    } else if (params.modelKind == MemristorModelKind::YAKOPCIC) {
+        // Yakopcic asymmetric exponential threshold dynamics with smooth boundary windowing
+        double vpSafe = std::max(1e-4, params.vp);
+        double vnSafe = std::max(1e-4, std::abs(params.vn));
+        if (vCell > vpSafe) {
+            double gDrive = params.ap * (std::exp(std::min(20.0, vCell)) - std::exp(std::min(20.0, vpSafe)));
+            double fWin = 1.0;
+            if (x >= params.xp && params.xp < 1.0) {
+                double denom = std::max(1e-6, 1.0 - params.xp);
+                fWin = std::exp(-params.alphap * (x - params.xp)) * ((1.0 - x) / denom);
+            }
+            dxDt = gDrive * std::max(0.0, fWin);
+        } else if (vCell < -vnSafe) {
+            double gDrive = -params.an * (std::exp(std::min(20.0, -vCell)) - std::exp(std::min(20.0, vnSafe)));
+            double fWin = 1.0;
+            if (x <= (1.0 - params.xn) && params.xn < 1.0) {
+                double denom = std::max(1e-6, 1.0 - params.xn);
+                fWin = std::exp(params.alphan * (x + params.xn - 1.0)) * (x / denom);
+            }
+            dxDt = gDrive * std::max(0.0, fWin);
+        }
+    } else {
+        // Default HP TiO2 linear / Biolek ion-drift
+        double rCur = evalResistance(x);
+        double iCell = vCell / rCur;
+        double kDrift = (params.muV * params.rOn) / std::max(1e-20, params.dFilm * params.dFilm);
+        dxDt = kDrift * iCell * evalWindow(x, iCell);
+    }
+
+    return std::max(0.0, std::min(1.0, x + dxDt * dt));
 }
 
 void MemristorCell::stamp(MnaMatrixContext& ctx) {
@@ -748,9 +809,9 @@ void MemristorCell::stamp(MnaMatrixContext& ctx) {
     if (!ctx.isTrialEvaluation) stateX = xEff;
 
     constexpr double eps = 1e-5;
-    double i0 = vCell / evalResistance(xEff);
+    double i0 = evalCurrent(vCell, xEff);
     double xPlus = (ctx.orderStep > 0) ? advanceStateX(vCell + eps, ctx.dt) : xEff;
-    double iPlus = (vCell + eps) / evalResistance(xPlus);
+    double iPlus = evalCurrent(vCell + eps, xPlus);
     double gDiff = std::max(1e-12, (iPlus - i0) / eps);
     double iEq = i0 - gDiff * vCell;
 
@@ -787,7 +848,7 @@ void MemristorCell::getSparsityPattern(std::vector<std::pair<MnaIndex, MnaIndex>
 double MemristorCell::calculateCurrent(const SimulationContext& simCtx, MnaIndex) const {
     if (nodes.size() < 2) return 0.0;
     double vCell = getSafeVoltage(simCtx.state, nodes[0]) - getSafeVoltage(simCtx.state, nodes[1]);
-    return vCell / evalResistance(stateX);
+    return evalCurrent(vCell, stateX);
 }
 
 double MemristorCell::calculateVoltageDrop(const std::vector<double>& state) const {
@@ -795,10 +856,12 @@ double MemristorCell::calculateVoltageDrop(const std::vector<double>& state) con
 }
 
 void MemristorCell::stampAC(CsrMatrixComplex& A_c, std::vector<std::complex<double>>&, double,
-                            const std::vector<double>&, double) {
+                            const std::vector<double>& dcState, double) {
     if (nodes.size() < 2) return;
     MnaIndex n1 = MnaIndex::fromNetNode(nodes[0]), n2 = MnaIndex::fromNetNode(nodes[1]);
-    double g = 1.0 / evalResistance(stateX);
+    double vCell = getSafeVoltage(dcState, nodes[0]) - getSafeVoltage(dcState, nodes[1]);
+    constexpr double eps = 1e-5;
+    double g = std::max(1e-12, (evalCurrent(vCell + eps, stateX) - evalCurrent(vCell, stateX)) / eps);
     if (n1.isValid()) A_c.addEntry(n1, n1, g);
     if (n2.isValid()) A_c.addEntry(n2, n2, g);
     if (n1.isValid() && n2.isValid()) {

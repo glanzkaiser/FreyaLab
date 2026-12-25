@@ -60,6 +60,7 @@ void HarmonicBalanceSolver::fftRadix2(std::vector<std::complex<double>>& data, b
 
 void HarmonicBalanceSolver::evaluateResidualAFT(
     const std::vector<std::vector<std::complex<double>>>& X_harm,
+    const std::vector<int>& fftBinMap,
     const std::vector<CsrMatrixComplex>& Y_lin,
     const std::vector<std::vector<std::complex<double>>>& B_src,
     int nFft,
@@ -75,11 +76,15 @@ void HarmonicBalanceSolver::evaluateResidualAFT(
     #pragma omp parallel for if(sysSize >= 32)
     for (int idx = 0; idx < sysSize; ++idx) {
         std::vector<std::complex<double>> spec(nFft, std::complex<double>(0.0, 0.0));
-        spec[0] = X_harm[0][idx]; // DC component (k = 0)
-        for (int k = 1; k < numHarms && k < nFft / 2; ++k) {
-            // Peak phasor X_k -> two-sided Hermitian spectrum: X_k / 2 at +k and conj(X_k) / 2 at N - k
-            spec[k]        = 0.5 * X_harm[k][idx];
-            spec[nFft - k] = 0.5 * std::conj(X_harm[k][idx]);
+        for (int k = 0; k < numHarms; ++k) {
+            int bin = fftBinMap[k];
+            if (bin == 0) {
+                spec[0] += X_harm[k][idx];
+            } else if (bin > 0 && bin < nFft / 2) {
+                // Peak phasor X_k -> two-sided Hermitian spectrum: X_k / 2 at +bin and conj(X_k) / 2 at N - bin
+                spec[bin]        += 0.5 * X_harm[k][idx];
+                spec[nFft - bin] += 0.5 * std::conj(X_harm[k][idx]);
+            }
         }
         fftRadix2(spec, true);
         for (int m = 0; m < nFft; ++m) {
@@ -141,11 +146,16 @@ void HarmonicBalanceSolver::evaluateResidualAFT(
         fftRadix2(timeCol, false);
 
         const double invN = 1.0 / static_cast<double>(nFft);
-        R_out[0][idx] = timeCol[0] * invN; // DC
-        for (int k = 1; k < numHarms && k < nFft / 2; ++k) {
-            R_out[k][idx] = 2.0 * timeCol[k] * invN; // Single-sided peak phasor
+        for (int k = 0; k < numHarms; ++k) {
+            int bin = fftBinMap[k];
+            if (bin == 0) {
+                R_out[k][idx] = timeCol[0] * invN; // DC
+            } else if (bin > 0 && bin < nFft / 2) {
+                R_out[k][idx] = 2.0 * timeCol[bin] * invN; // Single-sided peak phasor
+            }
         }
     }
+
 
     for (int k = 0; k < numHarms; ++k) {
         for (int r = 0; r < sysSize; ++r) {
@@ -174,17 +184,73 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
     } catch (...) {}
 
     const std::vector<double>& dcState = netlist.getCurrentState();
-    const int numHarms = res.numHarmonics + 1; // k = 0 .. K
-    const double omega0 = 2.0 * M_PI * opts.fundamentalHz;
 
-    // Choose power-of-2 FFT size >= 4*K + 2 to prevent polynomial aliasing
+    // Build frequency bin table (supports Single-Tone HB and Two-Tone Intermodulation f1, f2)
+    const bool isTwoTone = (opts.secondToneHz > 0.0 && std::abs(opts.secondToneHz - opts.fundamentalHz) > 1.0);
+    double basePeriodHz = opts.fundamentalHz;
+    std::vector<int> fftBinMap;
+    int maxBin = 1;
+    int lineIdxF1 = 1;
+    int lineIdxF2 = -1;
+
+    if (!isTwoTone) {
+        const int K = res.numHarmonics;
+        fftBinMap.resize(K + 1);
+        res.toneFrequenciesHz.resize(K + 1);
+        for (int k = 0; k <= K; ++k) {
+            fftBinMap[k] = k;
+            res.toneFrequenciesHz[k] = k * opts.fundamentalHz;
+        }
+        maxBin = K;
+    } else {
+        // Commensurate beat grid: f1 = h1 * fBeat, f2 = h2 * fBeat
+        double f1 = opts.fundamentalHz;
+        double f2 = opts.secondToneHz;
+        double df = std::abs(f2 - f1);
+        // Choose integer bin ratio (caps max carrier harmonic bin at <= 64 for fast Radix-2 FFT)
+        int h1 = std::max(1, static_cast<int>(std::llround(f1 / df)));
+        int h2 = std::max(1, static_cast<int>(std::llround(f2 / df)));
+        if (h1 == h2) h2 = h1 + 1;
+        while (std::max(h1, h2) > 64 && h1 > 2 && h2 > 2) {
+            h1 = std::max(1, h1 / 2);
+            h2 = std::max(1, h2 / 2);
+        }
+        basePeriodHz = f1 / static_cast<double>(h1);
+
+        // Diamond truncation: collect all unique non-negative bins |k1*h1 + k2*h2| for |k1|+|k2| <= K_IM
+        const int kIm = std::max(2, opts.maxIntermodOrder);
+        std::vector<int> uniqueBins = {0, h1, h2};
+        for (int k1 = -kIm; k1 <= kIm; ++k1) {
+            for (int k2 = -kIm; k2 <= kIm; ++k2) {
+                if (std::abs(k1) + std::abs(k2) > kIm) continue;
+                int bin = std::abs(k1 * h1 + k2 * h2);
+                if (std::find(uniqueBins.begin(), uniqueBins.end(), bin) == uniqueBins.end()) {
+                    uniqueBins.push_back(bin);
+                }
+            }
+        }
+        std::sort(uniqueBins.begin(), uniqueBins.end());
+        fftBinMap = std::move(uniqueBins);
+        res.numHarmonics = static_cast<int>(fftBinMap.size()) - 1;
+        res.toneFrequenciesHz.resize(fftBinMap.size());
+        for (size_t i = 0; i < fftBinMap.size(); ++i) {
+            res.toneFrequenciesHz[i] = fftBinMap[i] * basePeriodHz;
+            if (fftBinMap[i] == h1) lineIdxF1 = static_cast<int>(i);
+            if (fftBinMap[i] == h2) lineIdxF2 = static_cast<int>(i);
+        }
+        maxBin = fftBinMap.back();
+    }
+
+    const int numHarms = static_cast<int>(fftBinMap.size());
+
+    // Choose power-of-2 FFT size >= 4*maxBin + 2 to prevent polynomial aliasing
     int nFft = 8;
-    while (nFft < 4 * res.numHarmonics + 2) {
+    while (nFft < 4 * maxBin + 2) {
         nFft <<= 1;
     }
 
-    // 2. Assemble linear harmonic admittance matrices Y_lin(j*k*w0), excitation B_src[k],
-    //    and block-diagonal KLU/LU preconditioners P_k = Y_lin(j*k*w0) + G_dc_jac
+    // 2. Assemble linear harmonic admittance matrices Y_lin(j*w_k), excitation B_src[k],
+    //    and block-diagonal KLU/LU preconditioners P_k = Y_lin(j*w_k) + G_dc_jac
     std::vector<CsrMatrixComplex> Y_lin(numHarms);
     std::vector<CsrMatrixComplex> P_mat(numHarms);
     std::vector<std::vector<std::complex<double>>> B_src(numHarms, std::vector<std::complex<double>>(sysSize));
@@ -194,14 +260,49 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
     const double activeTempC = netlist.getTemperatureCelsius();
 
     for (int k = 0; k < numHarms; ++k) {
-        double omega = k * omega0;
+        double omega = 2.0 * M_PI * res.toneFrequenciesHz[k];
         Y_lin[k].initializeFromPattern(netlist.getGMatrix());
         P_mat[k].initializeFromPattern(netlist.getGMatrix());
 
         // Pure linear network stamp around zero state
+        std::vector<std::complex<double>> rawB(sysSize);
         netlist.inspectComponents([&](Component& comp, MnaIndex) {
-            comp.stampAC(Y_lin[k], B_src[k], omega, zeroState, activeTempC);
+            comp.stampAC(Y_lin[k], rawB, omega, zeroState, activeTempC);
         });
+
+        // In single-tone mode, excite line 1 (f0). In two-tone mode, route SIN sources by tone frequency!
+        if (!isTwoTone) {
+            if (k == 1) B_src[k] = std::move(rawB);
+        } else if (k == lineIdxF1 || k == lineIdxF2) {
+            double targetFreq = res.toneFrequenciesHz[k];
+            netlist.inspectComponents([&](Component& comp, MnaIndex) {
+                if (auto* vs = dynamic_cast<VoltageSource*>(&comp)) {
+                    double srcFreq = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().freq : opts.fundamentalHz;
+                    double srcAmp  = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().va   : vs->getAcMagnitude();
+                    double srcPhs  = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().phaseDeg : vs->getAcPhase();
+                    if (srcAmp > 0.0 && std::abs(srcFreq - targetFreq) <= 0.05 * targetFreq) {
+                        MnaIndex row = vs->getAssignedExtraIdx();
+                        if (row.isValid()) {
+                            double rad = srcPhs * (M_PI / 180.0);
+                            addSafeRhs(B_src[k], row, std::polar(srcAmp, rad));
+                        }
+                    }
+                } else if (auto* is = dynamic_cast<CurrentSource*>(&comp)) {
+                    double srcFreq = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().freq : opts.fundamentalHz;
+                    double srcAmp  = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().va   : is->getAcMagnitude();
+                    double srcPhs  = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().phaseDeg : is->getAcPhase();
+                    if (srcAmp > 0.0 && std::abs(srcFreq - targetFreq) <= 0.05 * targetFreq) {
+                        double rad = srcPhs * (M_PI / 180.0);
+                        std::complex<double> phasor = std::polar(srcAmp, rad);
+                        const auto& n = is->getNodes();
+                        if (n.size() >= 2) {
+                            addSafeRhs(B_src[k], MnaIndex::fromNetNode(n[0]), -phasor);
+                            addSafeRhs(B_src[k], MnaIndex::fromNetNode(n[1]),  phasor);
+                        }
+                    }
+                }
+            });
+        }
 
         // DC Jacobian-linearized preconditioner block around dcState
         std::vector<std::complex<double>> dummyB(sysSize);
@@ -226,14 +327,17 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
         }
     };
 
-    // Initialize harmonic solution vector X (DC from dcState, fundamental from P_1^-1 B_1)
+    // Initialize harmonic solution vector X (DC from dcState, fundamental tones from P_k^-1 B_k)
     std::vector<std::vector<std::complex<double>>> X(
         numHarms, std::vector<std::complex<double>>(sysSize, std::complex<double>(0.0, 0.0)));
     for (int i = 0; i < sysSize; ++i) {
         X[0][i] = std::complex<double>(dcState[i], 0.0);
     }
-    if (numHarms > 1) {
-        X[1] = KluSolver::solveNumericComplex(kluSyms[1], B_src[1]);
+    if (lineIdxF1 >= 0 && lineIdxF1 < numHarms) {
+        X[lineIdxF1] = KluSolver::solveNumericComplex(kluSyms[lineIdxF1], B_src[lineIdxF1]);
+    }
+    if (isTwoTone && lineIdxF2 >= 0 && lineIdxF2 < numHarms) {
+        X[lineIdxF2] = KluSolver::solveNumericComplex(kluSyms[lineIdxF2], B_src[lineIdxF2]);
     }
 
     auto vecNorm = [&](const std::vector<std::vector<std::complex<double>>>& V) -> double {
@@ -259,7 +363,7 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
 
     // 3. Matrix-Free Newton-GMRES(m) Loop with Armijo Backtracking
     std::vector<std::vector<std::complex<double>>> R;
-    evaluateResidualAFT(X, Y_lin, B_src, nFft, R);
+    evaluateResidualAFT(X, fftBinMap, Y_lin, B_src, nFft, R);
     double rNorm = vecNorm(R);
 
     for (int iter = 0; iter < opts.maxNewtonIters; ++iter) {
@@ -311,7 +415,7 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
                     X_pert[k][i] += eps * Z[j][k][i];
 
             std::vector<std::vector<std::complex<double>>> R_pert, w;
-            evaluateResidualAFT(X_pert, Y_lin, B_src, nFft, R_pert);
+            evaluateResidualAFT(X_pert, fftBinMap, Y_lin, B_src, nFft, R_pert);
             w.assign(numHarms, std::vector<std::complex<double>>(sysSize));
             for (int k = 0; k < numHarms; ++k)
                 for (int i = 0; i < sysSize; ++i)
@@ -381,7 +485,7 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
                 for (int idx = 0; idx < sysSize; ++idx)
                     X_trial[k][idx] += stepLambda * dX[k][idx];
 
-            evaluateResidualAFT(X_trial, Y_lin, B_src, nFft, R_trial);
+            evaluateResidualAFT(X_trial, fftBinMap, Y_lin, B_src, nFft, R_trial);
             rTrialNorm = vecNorm(R_trial);
             if (rTrialNorm < rNorm || stepLambda <= 0.0625) break;
             stepLambda *= 0.5;
@@ -400,10 +504,10 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
     }
 
     // 4. Final AFT pass to extract one-period time waveforms & export CSV spectrum
-    evaluateResidualAFT(X, Y_lin, B_src, nFft, R, &res.timeWaveforms);
+    evaluateResidualAFT(X, fftBinMap, Y_lin, B_src, nFft, R, &res.timeWaveforms);
     res.spectrum = std::move(X);
     res.sampleTimes.resize(nFft);
-    const double period = 1.0 / std::max(1.0, opts.fundamentalHz);
+    const double period = 1.0 / std::max(1.0, basePeriodHz);
     for (int m = 0; m < nFft; ++m) {
         res.sampleTimes[m] = (period * m) / static_cast<double>(nFft);
     }
@@ -419,7 +523,7 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
             }
             csv << "\n";
             for (int k = 0; k < numHarms; ++k) {
-                csv << k << "," << std::scientific << std::setprecision(6) << (k * opts.fundamentalHz);
+                csv << k << "," << std::scientific << std::setprecision(6) << res.toneFrequenciesHz[k];
                 for (int nid = 1; nid <= nNodes; ++nid) {
                     MnaIndex mIdx = MnaIndex::fromNetNode(NetNode{nid});
                     std::complex<double> vk = mIdx.isValid() ? res.spectrum[k][mIdx.idx] : std::complex<double>(0.0, 0.0);
@@ -431,6 +535,59 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
     }
 
     return res;
+}
+IntermodulationMetrics HarmonicBalanceResult::computeIntermodMetrics(NetNode outNode, double zLoadOhm) const {
+    IntermodulationMetrics m;
+    MnaIndex idx = MnaIndex::fromNetNode(outNode);
+    if (!idx.isValid() || spectrum.empty() || toneFrequenciesHz.size() != spectrum.size()) {
+        return m;
+    }
+
+    auto findTonePowerDbm = [&](double targetHz) -> double {
+        if (targetHz <= 0.0) return -300.0;
+        int bestLine = -1;
+        double bestErr = 1e99;
+        for (size_t k = 0; k < toneFrequenciesHz.size(); ++k) {
+            double err = std::abs(toneFrequenciesHz[k] - targetHz);
+            if (err < bestErr) {
+                bestErr = err;
+                bestLine = static_cast<int>(k);
+            }
+        }
+        if (bestLine < 0 || bestErr > 0.02 * targetHz) return -300.0;
+        double vPeak = std::abs(spectrum[bestLine][idx.idx]);
+        double pWatts = (vPeak * vPeak) / (2.0 * std::max(1e-3, zLoadOhm));
+        return (pWatts > 1e-30) ? (10.0 * std::log10(pWatts * 1000.0)) : -300.0;
+    };
+
+    // Identify f1 and f2 from the two strongest non-DC spectral lines
+    std::vector<std::pair<double, double>> tones; // (powerDbm, freqHz)
+    for (size_t k = 1; k < toneFrequenciesHz.size(); ++k) {
+        double vPeak = std::abs(spectrum[k][idx.idx]);
+        double pWatts = (vPeak * vPeak) / (2.0 * std::max(1e-3, zLoadOhm));
+        double pDbm = (pWatts > 1e-30) ? (10.0 * std::log10(pWatts * 1000.0)) : -300.0;
+        tones.emplace_back(pDbm, toneFrequenciesHz[k]);
+    }
+    std::sort(tones.begin(), tones.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    if (tones.size() >= 2) {
+        m.f1Hz = std::min(tones[0].second, tones[1].second);
+        m.f2Hz = std::max(tones[0].second, tones[1].second);
+        m.fIm3LowHz  = std::abs(2.0 * m.f1Hz - m.f2Hz);
+        m.fIm3HighHz = 2.0 * m.f2Hz - m.f1Hz;
+
+        m.pFund1Dbm   = findTonePowerDbm(m.f1Hz);
+        m.pFund2Dbm   = findTonePowerDbm(m.f2Hz);
+        m.pIm3LowDbm  = findTonePowerDbm(m.fIm3LowHz);
+        m.pIm3HighDbm = findTonePowerDbm(m.fIm3HighHz);
+
+        double pFundAvg = 0.5 * (m.pFund1Dbm + m.pFund2Dbm);
+        double pIm3Max  = std::max(m.pIm3LowDbm, m.pIm3HighDbm);
+        if (pIm3Max > -290.0) {
+            m.oip3Dbm = pFundAvg + 0.5 * (pFundAvg - pIm3Max);
+        }
+    }
+    return m;
 }
 
 } // namespace freyalab

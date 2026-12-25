@@ -4,7 +4,11 @@
 #include "freyalab/CircuitComponents.h"
 #include "freyalab/BSIM.h"
 #include "freyalab/TransmissionLine.h"
+#include "freyalab/TouchstoneNetwork.h"
 #include "freyalab/EmergingDevices.h"
+#include "freyalab/PiezoelectricMems.h"
+#include "freyalab/PlasmaPhysicsSolver.h"
+#include "freyalab/OpticsPhotonics.h"
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -20,8 +24,10 @@ namespace {
 bool isEmergingTwoTerminalKeyword(const std::string& upperTok) {
     return upperTok == "MRAM" || upperTok == "STTMRAM" ||
            upperTok == "RERAM" || upperTok == "RRAM" ||
-           upperTok == "MEMRISTOR" || upperTok == "HPMEMRISTOR";
+           upperTok == "MEMRISTOR" || upperTok == "HPMEMRISTOR" ||
+           upperTok == "VTEAM" || upperTok == "YAKOPCIC";
 }
+
 bool isEmergingFourTerminalKeyword(const std::string& upperTok) {
     return upperTok == "MOS2"    || upperTok == "PMOS2"    || upperTok == "NMOS2"    ||
            upperTok == "CNTFET"  || upperTok == "PCNTFET"  || upperTok == "NCNTFET"  ||
@@ -239,6 +245,14 @@ bool isNChannelKeyword(const std::string& upperTok) {
            upperTok == "NGAAFET"    || upperTok == "NRIBBON"    ||
            upperTok == "NRIBBONFET";
 }
+
+// Exclude multi-physics primitive prefixes starting with 'X' (XTAL, XFRM, XPLASMA)
+// so Pass 2 does not misinterpret them as hierarchical .SUBCKT instantiations.
+bool isReservedXPrefixDevice(const std::string& upperInstName) {
+    return upperInstName.rfind("XTAL", 0) == 0 ||
+           upperInstName.rfind("XFRM", 0) == 0 ||
+           upperInstName.rfind("XPLASMA", 0) == 0;
+}
 } // namespace
 
 
@@ -403,16 +417,142 @@ void FileParser::parseParamDirective(const std::vector<std::string>& tokens) {
     }
 }
 
+bool FileParser::evaluateCondition(const std::string& condExpr) const {
+    std::string s = condExpr;
+    // Strip outer whitespace and wrapping parentheses
+    auto trim = [](std::string& str) {
+        size_t f = str.find_first_not_of(" \t\r\n");
+        if (f == std::string::npos) { str.clear(); return; }
+        size_t l = str.find_last_not_of(" \t\r\n");
+        str = str.substr(f, l - f + 1);
+    };
+    trim(s);
+    while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        int depth = 0;
+        bool wrapsAll = true;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(') ++depth;
+            else if (s[i] == ')') --depth;
+            if (depth == 0 && i + 1 < s.size()) { wrapsAll = false; break; }
+        }
+        if (!wrapsAll) break;
+        s = s.substr(1, s.size() - 2);
+        trim(s);
+    }
+    if (s.empty()) return false;
+
+    // Logical OR (||) at top parenthesis depth
+    int depth = 0;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')') --depth;
+        else if (depth == 0 && s[i] == '|' && s[i + 1] == '|') {
+            return evaluateCondition(s.substr(0, i)) || evaluateCondition(s.substr(i + 2));
+        }
+    }
+
+    // Logical AND (&&) at top parenthesis depth
+    depth = 0;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')') --depth;
+        else if (depth == 0 && s[i] == '&' && s[i + 1] == '&') {
+            return evaluateCondition(s.substr(0, i)) && evaluateCondition(s.substr(i + 2));
+        }
+    }
+
+    // Unary logical NOT (!)
+    if (s.front() == '!' && (s.size() < 2 || s[1] != '=')) {
+        return !evaluateCondition(s.substr(1));
+    }
+
+    // Relational operators: ==, !=, <=, >=, <, >
+    const std::vector<std::string> ops = {"==", "!=", "<=", ">=", "<", ">"};
+    for (const auto& op : ops) {
+        depth = 0;
+        for (size_t i = 0; i + op.size() <= s.size(); ++i) {
+            if (s[i] == '(') ++depth;
+            else if (s[i] == ')') --depth;
+            else if (depth == 0 && s.compare(i, op.size(), op) == 0) {
+                double lhs = evaluateExpression(s.substr(0, i));
+                double rhs = evaluateExpression(s.substr(i + op.size()));
+                const double eps = 1e-12;
+                if (op == "==") return std::abs(lhs - rhs) <= eps;
+                if (op == "!=") return std::abs(lhs - rhs) > eps;
+                if (op == "<=") return lhs <= rhs + eps;
+                if (op == ">=") return lhs >= rhs - eps;
+                if (op == "<")  return lhs < rhs - eps;
+                if (op == ">")  return lhs > rhs + eps;
+            }
+        }
+    }
+
+    // Fallback: nonzero numeric expression evaluates to true
+    return std::abs(evaluateExpression(s)) > 1e-12;
+}
+
+const ModelCardBlueprint* FileParser::resolveModelBin(const std::string& modelName,
+                                                      double instL,
+                                                      double instW) const {
+    std::string upperName = modelName;
+    std::transform(upperName.begin(), upperName.end(), upperName.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+    auto it = modelRegistry.find(upperName);
+    if (it == modelRegistry.end() || it->second.empty()) {
+        return nullptr;
+    }
+
+    const auto& bins = it->second;
+    if (bins.size() == 1) {
+        return &bins.front();
+    }
+
+    // Search for the bin whose [LMIN, LMAX] and [WMIN, WMAX] enclose (instL, instW)
+    for (const auto& bin : bins) {
+        const auto& p = bin.parameters;
+        bool lMatch = true;
+        bool wMatch = true;
+
+        if (instL > 0.0) {
+            auto lMinIt = p.find("LMIN");
+            auto lMaxIt = p.find("LMAX");
+            if (lMinIt != p.end() && instL < lMinIt->second * (1.0 - 1e-6)) lMatch = false;
+            if (lMaxIt != p.end() && instL > lMaxIt->second * (1.0 + 1e-6)) lMatch = false;
+        }
+        if (instW > 0.0) {
+            auto wMinIt = p.find("WMIN");
+            auto wMaxIt = p.find("WMAX");
+            if (wMinIt != p.end() && instW < wMinIt->second * (1.0 - 1e-6)) wMatch = false;
+            if (wMaxIt != p.end() && instW > wMaxIt->second * (1.0 + 1e-6)) wMatch = false;
+        }
+
+        if (lMatch && wMatch) {
+            return &bin;
+        }
+    }
+
+    // Default fallback to the first declared bin
+    return &bins.front();
+}
+
 void FileParser::parseModelDirective(const std::vector<std::string>& tokens) {
-    // SPICE Syntax: .MODEL <ModelName> <ModelType> (PARAM1=VAL1 PARAM2=VAL2 ...)
+    // SPICE Syntax: .MODEL <ModelName[.Bin]> <ModelType> (PARAM1=VAL1 PARAM2=VAL2 ...)
     if (tokens.size() < 3) return;
 
-    std::string mName = tokens[1];
+    std::string rawName = tokens[1];
     std::string mType = tokens[2];
-    std::transform(mName.begin(), mName.end(), mName.begin(),
+    std::transform(rawName.begin(), rawName.end(), rawName.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     std::transform(mType.begin(), mType.end(), mType.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+    // Strip numeric bin suffix if written as: .MODEL NFET.1 NMOS(LMIN=... LMAX=...)
+    std::string baseName = rawName;
+    size_t dotPos = rawName.find('.');
+    if (dotPos != std::string::npos && dotPos > 0) {
+        baseName = rawName.substr(0, dotPos);
+    }
 
     // Strip attached opening parenthesis if written as: .MODEL NFET NMOS(VTH0=0.4 ...)
     size_t openParen = mType.find('(');
@@ -423,14 +563,8 @@ void FileParser::parseModelDirective(const std::vector<std::string>& tokens) {
     }
 
     ModelCardBlueprint card;
-    card.modelName = mName;
+    card.modelName = baseName;
     card.modelType = mType;
-
-    // Inherit existing parameters if the model name was previously declared (model binning/overrides)
-    auto existing = modelRegistry.find(mName);
-    if (existing != modelRegistry.end()) {
-        card.parameters = existing->second.parameters;
-    }
 
     std::vector<std::string> paramTokens;
     if (!trailingFromType.empty()) paramTokens.push_back(trailingFromType);
@@ -452,18 +586,24 @@ void FileParser::parseModelDirective(const std::vector<std::string>& tokens) {
         card.parameters[key] = evaluateExpression(valExpr);
     }
 
-    modelRegistry[mName] = std::move(card);
+    bool hasBinBounds = card.parameters.count("LMIN") || card.parameters.count("LMAX") ||
+                        card.parameters.count("WMIN") || card.parameters.count("WMAX");
+
+    auto& binList = modelRegistry[baseName];
+    if (hasBinBounds || dotPos != std::string::npos) {
+        // Append as a geometry-binned variant under baseName
+        binList.push_back(std::move(card));
+    } else if (!binList.empty()) {
+        // Merge/override into existing unbinned model card
+        for (const auto& kv : card.parameters) {
+            binList.front().parameters[kv.first] = kv.second;
+        }
+    } else {
+        binList.push_back(std::move(card));
+    }
 }
 
-void FileParser::applyModelCardToBsim(const std::string& modelName, BsimCmgParameters& params) const {
-    std::string upperName = modelName;
-    std::transform(upperName.begin(), upperName.end(), upperName.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-
-    auto it = modelRegistry.find(upperName);
-    if (it == modelRegistry.end()) return;
-
-    const auto& card = it->second;
+void FileParser::applyModelCardToBsim(const ModelCardBlueprint& card, BsimCmgParameters& params) const {
     if (isPChannelKeyword(card.modelType)) {
         params.isNChannel = false;
     } else if (isNChannelKeyword(card.modelType)) {
@@ -492,12 +632,61 @@ void FileParser::applyModelCardToBsim(const std::string& modelName, BsimCmgParam
         else if (key == "DELTA")   params.DELTA      = val;
         else if (key == "CGS0")    params.CGS0       = val;
         else if (key == "CGD0")    params.CGD0       = val;
+        else if (key == "CJD")     params.CJD        = val;
+        else if (key == "CJS")     params.CJS        = val;
+        else if (key == "CJSW")    params.CJSW       = val;
+        else if (key == "PB" || key == "VJ") params.PB = val;
+        else if (key == "MJ")      params.MJ         = val;
+        else if (key == "MJSW")    params.MJSW       = val;
+        else if (key == "FC")      params.FC         = val;
     }
 }
 
 
+NetNode FileParser::splitTerminalNode(Netlist& netlist,
+                                      const std::string& instanceName,
+                                      const std::string& suffix,
+                                      NetNode externalNode,
+                                      const std::string& modelName,
+                                      const std::string& paramKey,
+                                      const std::map<std::string, double>& inlineOverrides) {
+    double rVal = 0.0;
+
+    // 1. Check .MODEL parameter map first (using L/W overrides if present for binned models)
+    double instL = inlineOverrides.count("L") ? inlineOverrides.at("L") : -1.0;
+    double instW = inlineOverrides.count("W") ? inlineOverrides.at("W") : -1.0;
+    if (const ModelCardBlueprint* card = resolveModelBin(modelName, instL, instW)) {
+        auto paramIt = card->parameters.find(paramKey);
+        if (paramIt != card->parameters.end()) {
+            rVal = paramIt->second;
+        }
+    }
+
+    // 2. Inline instance parameter overrides .MODEL (e.g., M1 D G S B NFET RD=12)
+    auto inlineIt = inlineOverrides.find(paramKey);
+    if (inlineIt != inlineOverrides.end()) {
+        rVal = inlineIt->second;
+    }
+
+    // Opt-in guard: preserve exact external node and zero extra matrix rows if <= 0
+    if (rVal <= 1e-12) {
+        return externalNode;
+    }
+
+    std::string internalNodeName = instanceName + "_INT_" + suffix;
+    NetNode internalNode = getOrAssignNode(internalNodeName, netlist);
+
+    netlist.addComponent(std::make_shared<Resistor>(
+        instanceName + "_" + suffix,
+        std::vector<NetNode>{externalNode, internalNode},
+        rVal
+    ));
+
+    return internalNode;
+}
 
 FileParser::FileParser() {
+
     nodeMap["0"]   = NetNode{0};
     nodeMap["GND"] = NetNode{0};
 }
@@ -687,10 +876,18 @@ void FileParser::parseBsimInlineParams(const std::vector<std::string>& tokens,
         else if (key == "VSAT")    params.VSAT    = val;
         else if (key == "PCLM")    params.PCLM    = val;
         else if (key == "DELTA")   params.DELTA   = val;
-        else if (key == "CGS0")    params.CGS0    = val;
-        else if (key == "CGD0")    params.CGD0    = val;
+        else if (key == "CGS0")    params.CGS0       = val;
+        else if (key == "CGD0")    params.CGD0       = val;
+        else if (key == "CJD")     params.CJD        = val;
+        else if (key == "CJS")     params.CJS        = val;
+        else if (key == "CJSW")    params.CJSW       = val;
+        else if (key == "PB" || key == "VJ") params.PB = val;
+        else if (key == "MJ")      params.MJ         = val;
+        else if (key == "MJSW")    params.MJSW       = val;
+        else if (key == "FC")      params.FC         = val;
     }
 }
+
 
 // ==========================================================================
 // PASS 2: RECURSIVE SUB-CIRCUIT BLOCKS FLATTENING LAYERS
@@ -745,8 +942,10 @@ void FileParser::flattenSubcircuitInstance(
     for (const auto& lineTokens : blueprint.internalLines) {
         if (lineTokens.empty()) continue;
 
+        std::string upperLineInst = toUpper(lineTokens.front());
         char firstChar = static_cast<char>(std::tolower(static_cast<unsigned char>(lineTokens.front().front())));
-        if (firstChar == 'x') {
+        // Treat 'X' lines as nested subcircuits only if they are not XTAL/XFRM/XPLASMA primitives
+        if (firstChar == 'x' && !isReservedXPrefixDevice(upperLineInst)) {
             if (lineTokens.size() < 3) {
                 throw std::runtime_error("Hierarchical Error: Malformed nested subcircuit call inside " + subcircuitTypeName);
             }
@@ -802,7 +1001,7 @@ void FileParser::flattenSubcircuitInstance(
                 }
             } else if (firstChar == 'q') {
                 nodeCount = 3; // Collector Base Emitter
-            } else if (firstChar == 'e' || firstChar == 'g' || firstChar == 'o' || firstChar == 'w') {
+            } else if (firstChar == 'e' || firstChar == 'g' || firstChar == 'o' || firstChar == 'w' || firstChar == 's') {
                 nodeCount = 4; // N+ N- NC+ NC- or P1+ P1- P2+ P2-
             }
 
@@ -870,6 +1069,16 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
     std::vector<std::string> logicalLines;
     collectExpandedLines(filename, "", logicalLines, 0);
 
+    struct ConditionalFrame {
+        bool parentActive = true;
+        bool currentBranchActive = false;
+        bool anyBranchTaken = false;
+    };
+    std::vector<ConditionalFrame> condStack;
+    auto isCondActive = [&condStack]() {
+        return condStack.empty() || condStack.back().currentBranchActive;
+    };
+
     for (const auto& logicalLine : logicalLines) {
         std::stringstream ss(logicalLine);
         std::string token;
@@ -883,6 +1092,50 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
         std::string cmdName = tokens.front();
         std::transform(cmdName.begin(), cmdName.end(), cmdName.begin(),
                        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+        // Handle .IF / .ELSEIF / .ELSE / .ENDIF blocks
+        if (cmdName == ".IF" || cmdName.rfind(".IF(", 0) == 0) {
+            std::string expr = logicalLine.substr(logicalLine.find_first_of(" \t("));
+            bool parentOk = isCondActive();
+            bool condTrue = parentOk && evaluateCondition(expr);
+            condStack.push_back(ConditionalFrame{parentOk, condTrue, condTrue});
+            continue;
+        }
+        else if (cmdName == ".ELSEIF" || cmdName.rfind(".ELSEIF(", 0) == 0) {
+            if (condStack.empty()) {
+                throw std::runtime_error("Syntax Error: .ELSEIF without matching .IF");
+            }
+            auto& top = condStack.back();
+            std::string expr = logicalLine.substr(logicalLine.find_first_of(" \t("));
+            if (top.parentActive && !top.anyBranchTaken && evaluateCondition(expr)) {
+                top.currentBranchActive = true;
+                top.anyBranchTaken = true;
+            } else {
+                top.currentBranchActive = false;
+            }
+            continue;
+        }
+        else if (cmdName == ".ELSE") {
+            if (condStack.empty()) {
+                throw std::runtime_error("Syntax Error: .ELSE without matching .IF");
+            }
+            auto& top = condStack.back();
+            top.currentBranchActive = (top.parentActive && !top.anyBranchTaken);
+            if (top.currentBranchActive) top.anyBranchTaken = true;
+            continue;
+        }
+        else if (cmdName == ".ENDIF") {
+            if (condStack.empty()) {
+                throw std::runtime_error("Syntax Error: .ENDIF without matching .IF");
+            }
+            condStack.pop_back();
+            continue;
+        }
+
+        // Skip statements inside inactive .IF / .ELSEIF / .ELSE branches
+        if (!isCondActive()) {
+            continue;
+        }
 
         if (cmdName == ".SUBCKT") {
             if (tokens.size() < 3) {
@@ -934,8 +1187,13 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
 
     for (const auto& tokens : primaryTokens) {
         if (tokens.empty()) continue;
+        std::string upperTopInst = tokens.front();
+        std::transform(upperTopInst.begin(), upperTopInst.end(), upperTopInst.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
         char firstChar = static_cast<char>(std::tolower(static_cast<unsigned char>(tokens.front().front())));
-        if (firstChar == 'x') {
+        // Treat 'X' lines as hierarchical subcircuits only if they are not XTAL/XFRM/XPLASMA primitives
+        if (firstChar == 'x' && !isReservedXPrefixDevice(upperTopInst)) {
             if (tokens.size() < 3) {
                 throw std::runtime_error("Malformed subcircuit call instance (X-card) configuration.");
             }
@@ -1387,16 +1645,16 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
 
             // Resolve .MODEL type if a model card was referenced
             std::string resolvedModType3 = tok3Upper;
-            if (modelRegistry.count(tok3Upper)) resolvedModType3 = modelRegistry[tok3Upper].modelType;
+            if (const auto* m3 = resolveModelBin(tok3Upper)) resolvedModType3 = m3->modelType;
             std::string resolvedModType4 = tok4Upper;
-            if (modelRegistry.count(tok4Upper)) resolvedModType4 = modelRegistry[tok4Upper].modelType;
+            if (const auto* m4 = resolveModelBin(tok4Upper)) resolvedModType4 = m4->modelType;
 
             if ((compTypeIndicator == 'r' || compTypeIndicator == 'n' || compTypeIndicator == 'y') &&
                 tokens.size() >= 4 && isEmergingTwoTerminalKeyword(resolvedModType3))
             {
                 std::vector<NetNode> endNodes = parseNodes(tokens, 2, netlist);
                 std::map<std::string, double> kvMap;
-                if (modelRegistry.count(tok3Upper)) kvMap = modelRegistry[tok3Upper].parameters;
+                if (const auto* m3 = resolveModelBin(tok3Upper)) kvMap = m3->parameters;
 
                 for (size_t k = 4; k < tokens.size(); ) {
                     std::string tok = extractBracedExpr(tokens, k);
@@ -1416,14 +1674,42 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                     if (kvMap.count("TAU"))  mp.tauSwitch  = std::max(1e-12, kvMap["TAU"]);
                     if (kvMap.count("MAG"))  mp.initialMag = std::max(-1.0, std::min(1.0, kvMap["MAG"]));
                     netlist.addComponent(std::make_shared<MramCell>(compName, endNodes, mp));
-                } else if (resolvedModType3 == "MEMRISTOR" || resolvedModType3 == "HPMEMRISTOR") {
+                } else if (resolvedModType3 == "MEMRISTOR" || resolvedModType3 == "HPMEMRISTOR" ||
+                           resolvedModType3 == "VTEAM"     || resolvedModType3 == "YAKOPCIC") {
                     MemristorParams mp;
-                    if (kvMap.count("RON"))   mp.rOn          = std::max(1.0, kvMap["RON"]);
-                    if (kvMap.count("ROFF"))  mp.rOff         = std::max(mp.rOn, kvMap["ROFF"]);
-                    if (kvMap.count("DFILM")) mp.dFilm        = std::max(1e-9, kvMap["DFILM"]);
-                    if (kvMap.count("MUV"))   mp.muV          = std::max(1e-18, kvMap["MUV"]);
-                    if (kvMap.count("P"))     mp.windowOrderP = std::max(1, static_cast<int>(std::round(kvMap["P"])));
-                    if (kvMap.count("X0"))    mp.initialX     = std::max(0.0, std::min(1.0, kvMap["X0"]));
+                    if (resolvedModType3 == "VTEAM")         mp.modelKind = MemristorModelKind::VTEAM;
+                    else if (resolvedModType3 == "YAKOPCIC") mp.modelKind = MemristorModelKind::YAKOPCIC;
+
+                    // Shared & HP TiO2 parameters
+                    if (kvMap.count("RON"))      mp.rOn          = std::max(1.0, kvMap["RON"]);
+                    if (kvMap.count("ROFF"))     mp.rOff         = std::max(mp.rOn, kvMap["ROFF"]);
+                    if (kvMap.count("DFILM"))    mp.dFilm        = std::max(1e-9, kvMap["DFILM"]);
+                    if (kvMap.count("MUV"))      mp.muV          = std::max(1e-18, kvMap["MUV"]);
+                    if (kvMap.count("P"))        mp.windowOrderP = std::max(1, static_cast<int>(std::round(kvMap["P"])));
+                    if (kvMap.count("X0"))       mp.initialX     = std::max(0.0, std::min(1.0, kvMap["X0"]));
+
+                    // VTEAM parameters
+                    if (kvMap.count("VON"))      mp.vOn          = kvMap["VON"];
+                    if (kvMap.count("VOFF"))     mp.vOff         = kvMap["VOFF"];
+                    if (kvMap.count("KON"))      mp.kOn          = kvMap["KON"];
+                    if (kvMap.count("KOFF"))     mp.kOff         = kvMap["KOFF"];
+                    if (kvMap.count("ALPHAON"))  mp.alphaOn      = kvMap["ALPHAON"];
+                    if (kvMap.count("ALPHAOFF")) mp.alphaOff     = kvMap["ALPHAOFF"];
+                    if (kvMap.count("EXPIV"))    mp.vteamExpIv   = (kvMap["EXPIV"] > 0.5);
+
+                    // Yakopcic parameters
+                    if (kvMap.count("A1"))       mp.a1           = kvMap["A1"];
+                    if (kvMap.count("A2"))       mp.a2           = kvMap["A2"];
+                    if (kvMap.count("B"))        mp.bSinh        = kvMap["B"];
+                    if (kvMap.count("VP"))       mp.vp           = kvMap["VP"];
+                    if (kvMap.count("VN"))       mp.vn           = kvMap["VN"];
+                    if (kvMap.count("AP"))       mp.ap           = kvMap["AP"];
+                    if (kvMap.count("AN"))       mp.an           = kvMap["AN"];
+                    if (kvMap.count("XP"))       mp.xp           = kvMap["XP"];
+                    if (kvMap.count("XN"))       mp.xn           = kvMap["XN"];
+                    if (kvMap.count("ALPHAP"))   mp.alphap       = kvMap["ALPHAP"];
+                    if (kvMap.count("ALPHAN"))   mp.alphan       = kvMap["ALPHAN"];
+
                     netlist.addComponent(std::make_shared<MemristorCell>(compName, endNodes, mp));
                 } else {
                     ReRamParams rp;
@@ -1457,7 +1743,7 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 if (fetNodes.size() == 3) fetNodes.push_back(NetNode{0});
 
                 std::map<std::string, double> kvMap;
-                if (modelRegistry.count(rawMod)) kvMap = modelRegistry[rawMod].parameters;
+                if (const auto* mCard = resolveModelBin(rawMod)) kvMap = mCard->parameters;
 
                 for (size_t k = modelTokIdx + 1; k < tokens.size(); ) {
                     std::string tok = extractBracedExpr(tokens, k);
@@ -1957,6 +2243,192 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 netlist.addComponent(std::make_shared<Inductor>(compName, nodes, val));
             }
             // =================================================================
+            // SILICON PHOTONICS ELECTRO-OPTIC MODULATOR (EOM):
+            //   EOMname Vp Vm Pin Pout [VPI=2.2] [IL=2.8] [ER=22] [LEN=1.5m] [CJ=0.35p]
+            // =================================================================
+            else if ((leafName.rfind("EOM", 0) == 0 || leafName.rfind("eom", 0) == 0 ||
+                      leafName.rfind("MZM", 0) == 0 || leafName.rfind("mzm", 0) == 0) &&
+                     tokens.size() >= 5) {
+                std::vector<NetNode> mNodes = parseNodes(tokens, 4, netlist);
+                freyalab::ElectroOpticModulatorParams ep;
+                for (size_t k = 5; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = tok.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double val = evaluateExpression(tok.substr(eq + 1));
+                    if      (key == "VPI")  ep.vPi             = val;
+                    else if (key == "BIAS") ep.staticBiasRad   = val;
+                    else if (key == "IL")   ep.insertionLossDb = val;
+                    else if (key == "ER")   ep.extinctionDb    = val;
+                    else if (key == "LEN")  ep.armLengthMm     = val * 1e3;
+                    else if (key == "CJ")   ep.cJunctionF      = val;
+                    else if (key == "RS")   ep.rSeriesOhm      = val;
+                }
+                netlist.addComponent(std::make_shared<freyalab::ElectroOpticModulator>(compName, mNodes, ep));
+            }
+            // =================================================================
+            // SILICON PHOTONICS PHOTODIODE (PD):
+            //   PDname Anode Cathode Pin [RESP=0.85] [IDARK=15n] [GAIN=1.0] [CJ=0.12p]
+            // =================================================================
+            else if ((leafName.rfind("PD", 0) == 0 || leafName.rfind("pd", 0) == 0) &&
+                     tokens.size() >= 4) {
+                std::vector<NetNode> pdNodes = parseNodes(tokens, 3, netlist);
+                freyalab::PhotodiodeParams pp;
+                for (size_t k = 4; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = tok.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double val = evaluateExpression(tok.substr(eq + 1));
+                    if      (key == "RESP")  pp.responsivityAW = val;
+                    else if (key == "IDARK") pp.darkCurrentA   = val;
+                    else if (key == "GAIN")  pp.apdGain        = val;
+                    else if (key == "CJ")    pp.cJunctionF     = val;
+                    else if (key == "RSH")   pp.rShuntOhm      = val;
+                }
+                netlist.addComponent(std::make_shared<freyalab::PhotodiodeComponent>(compName, pdNodes, pp));
+            }
+            // =================================================================
+            // TOUCHSTONE MULTI-PORT S-PARAMETER NETWORK PARSING (.s1p / .s2p / .sNp):
+            //   Sname P1+ P1- P2+ P2- [PN+ PN-] FILE="path/to/net.s2p" [Z0=50]
+            //   Sname P1+ P1- P2+ P2- path/to/net.s2p [Z0=50]
+            // =================================================================
+            else if (compTypeIndicator == 's' && tokens.size() >= 4 &&
+                     ([&]() {
+                         for (size_t k = 3; k < tokens.size(); ++k) {
+                             std::string low = tokens[k];
+                             std::transform(low.begin(), low.end(), low.begin(),
+                                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                             if (low.rfind("file=", 0) == 0 || low.rfind("touchstone=", 0) == 0 ||
+                                 (low.size() >= 4 && low[low.size() - 4] == '.' && low[low.size() - 3] == 's' && low.back() == 'p')) {
+                                 return true;
+                             }
+                         }
+                         return false;
+                     })()) {
+                std::string tsPath;
+                double z0Override = -1.0;
+                size_t firstParamIdx = tokens.size();
+
+                for (size_t k = 3; k < tokens.size(); ++k) {
+                    std::string tok = tokens[k];
+                    std::string low = tok;
+                    std::transform(low.begin(), low.end(), low.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+                    if (low.rfind("file=", 0) == 0) {
+                        tsPath = tok.substr(5);
+                        firstParamIdx = std::min(firstParamIdx, k);
+                    } else if (low.rfind("touchstone=", 0) == 0) {
+                        tsPath = tok.substr(11);
+                        firstParamIdx = std::min(firstParamIdx, k);
+                    } else if (low.rfind("z0=", 0) == 0) {
+                        z0Override = evaluateExpression(tok.substr(3));
+                        firstParamIdx = std::min(firstParamIdx, k);
+                    } else if (low.size() >= 4 && low[low.size() - 4] == '.' && low[low.size() - 3] == 's' && low.back() == 'p') {
+                        tsPath = tok;
+                        firstParamIdx = std::min(firstParamIdx, k);
+                    }
+                }
+
+                tsPath.erase(std::remove(tsPath.begin(), tsPath.end(), '"'), tsPath.end());
+                tsPath.erase(std::remove(tsPath.begin(), tsPath.end(), '\''), tsPath.end());
+
+                // Resolve relative path against the active netlist directory
+                namespace fs = std::filesystem;
+                fs::path resolvedPath = fs::path(tsPath).is_absolute()
+                                            ? fs::path(tsPath)
+                                            : (fs::path(filename).parent_path() / tsPath);
+
+                size_t nodeTokenCount = (firstParamIdx > 1) ? (firstParamIdx - 1) : 0;
+                if (nodeTokenCount < 2 || (nodeTokenCount % 2) != 0) {
+                    throw std::runtime_error("Touchstone S-card requires even number of port terminal nodes (P1+ P1- ...).");
+                }
+                int nPorts = static_cast<int>(nodeTokenCount / 2);
+                std::vector<NetNode> portNodes = parseNodes(tokens, nodeTokenCount, netlist);
+
+                netlist.addComponent(std::make_shared<TouchstoneNetwork>(
+                    compName, portNodes, nPorts, resolvedPath.string(), z0Override
+                ));
+            }
+            // =================================================================
+            // VOLTAGE-CONTROLLED SWITCH PARSING:
+            //   Sname N+ N- NC+ NC- [ModelName] [RON=1] [ROFF=1e6] [VT=0.5] [VH=0.05]
+            // =================================================================
+            else if (compTypeIndicator == 's' && tokens.size() >= 5) {
+
+                auto toUpper = [](std::string s) {
+                    std::transform(s.begin(), s.end(), s.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    return s;
+                };
+
+                std::vector<NetNode> swNodes = parseNodes(tokens, 4, netlist);
+                double ron  = 1.0;
+                double roff = 1e6;
+                double vt   = 0.5;
+                double vh   = 0.05;
+
+                size_t paramStart = 5;
+                if (tokens.size() >= 6 && tokens[5].find('=') == std::string::npos) {
+                    std::string modName = toUpper(tokens[5]);
+                    if (const auto* mCard = resolveModelBin(modName)) {
+                        const auto& p = mCard->parameters;
+                        if (p.count("RON"))  ron  = p.at("RON");
+                        if (p.count("ROFF")) roff = p.at("ROFF");
+                        if (p.count("VT"))   vt   = p.at("VT");
+                        if (p.count("VON"))  vt   = 0.5 * (p.at("VON") + (p.count("VOFF") ? p.at("VOFF") : 0.0));
+                        if (p.count("VH"))   vh   = p.at("VH");
+                    }
+                    paramStart = 6;
+                }
+
+                for (size_t k = paramStart; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = toUpper(tok.substr(0, eq));
+                    double val = evaluateExpression(tok.substr(eq + 1));
+                    if      (key == "RON")  ron  = val;
+                    else if (key == "ROFF") roff = val;
+                    else if (key == "VT")   vt   = val;
+                    else if (key == "VH")   vh   = val;
+                }
+
+                netlist.addComponent(std::make_shared<VoltageControlledSwitch>(
+                    compName, swNodes, ron, roff, vt, vh
+                ));
+            }
+            // =================================================================
+            // IDEAL 4-TERMINAL TRANSFORMER PARSING:
+            //   TFname P1+ P1- P2+ P2- [N=turnsRatio | turnsRatio]
+            //   XFRMname P1+ P1- P2+ P2- [N=turnsRatio | turnsRatio]
+            // =================================================================
+            else if ((leafName.rfind("TF", 0) == 0 || leafName.rfind("tf", 0) == 0 ||
+                      leafName.rfind("XFRM", 0) == 0 || leafName.rfind("xfrm", 0) == 0) &&
+                     tokens.size() >= 5) {
+                std::vector<NetNode> tfNodes = parseNodes(tokens, 4, netlist);
+                double nRatio = 1.0;
+
+                if (tokens.size() >= 6) {
+                    size_t nIdx = 5;
+                    std::string tok5 = extractBracedExpr(tokens, nIdx);
+                    size_t eq = tok5.find('=');
+                    if (eq != std::string::npos) {
+                        nRatio = evaluateExpression(tok5.substr(eq + 1));
+                    } else {
+                        nRatio = evaluateExpression(tok5);
+                    }
+                }
+
+                netlist.addComponent(std::make_shared<IdealTransformer>(compName, tfNodes, nRatio));
+            }
+            // =================================================================
             // MUTUAL INDUCTANCE PARSING: Kname L1 L2 coupling_k
             // =================================================================
             else if (compTypeIndicator == 'k' && tokens.size() >= 4) {
@@ -2062,10 +2534,10 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                         modelTokenUpper = toUpper(tokens.at(modelIdx));
                     }
 
-                    // Resolve .MODEL card metadata if registered
-                    auto modelIt = modelRegistry.find(modelTokenUpper);
-                    std::string resolvedModelType = (modelIt != modelRegistry.end())
-                                                        ? modelIt->second.modelType
+                    // Resolve .MODEL card metadata if registered (initial lookup before inline L/W)
+                    const ModelCardBlueprint* initialModelCard = resolveModelBin(modelTokenUpper);
+                    std::string resolvedModelType = initialModelCard
+                                                        ? initialModelCard->modelType
                                                         : modelTokenUpper;
 
                     // Helper to parse inline KEY=VAL parameters for emerging devices
@@ -2153,16 +2625,44 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                         }
                     }
                     else {
+                        // Collect inline KEY=VAL overrides so RD/RS/RG/RB work both in .MODEL and on M-cards
+                        std::map<std::string, double> inlineKv;
+                        for (size_t k = modelIdx + 1; k < tokens.size(); ++k) {
+                            size_t eqPos = tokens.at(k).find('=');
+                            if (eqPos != std::string::npos) {
+                                std::string key = toUpper(tokens.at(k).substr(0, eqPos));
+                                inlineKv[key] = evaluateExpression(tokens.at(k).substr(eqPos + 1));
+                            }
+                        }
+
+                        // Opt-in node splitting: creates internal nodes only if RD/RS/RG/RB > 0
+                        if (nodes.size() >= 3) {
+                            nodes[0] = splitTerminalNode(netlist, compName, "RD", nodes[0], modelTokenUpper, "RD", inlineKv);
+                            nodes[1] = splitTerminalNode(netlist, compName, "RG", nodes[1], modelTokenUpper, "RG", inlineKv);
+                            nodes[2] = splitTerminalNode(netlist, compName, "RS", nodes[2], modelTokenUpper, "RS", inlineKv);
+                        }
+                        if (nodes.size() >= 4) {
+                            nodes[3] = splitTerminalNode(netlist, compName, "RB", nodes[3], modelTokenUpper, "RB", inlineKv);
+                        }
+
                         bool isMultiGateKeyword =
                             (modelTokenUpper == "FINFET"     ||
                              isNChannelKeyword(modelTokenUpper) || isPChannelKeyword(modelTokenUpper) ||
                              isNChannelKeyword(resolvedModelType) || isPChannelKeyword(resolvedModelType) ||
                              resolvedModelType == "BSIMCMG"  || resolvedModelType == "BSIMCMG_VA");
 
+                        // Select the exact geometry-binned .MODEL card matching inline L and W
+                        double instL = inlineKv.count("L") ? inlineKv["L"] : -1.0;
+                        double instW = inlineKv.count("W") ? inlineKv["W"] : -1.0;
+                        const ModelCardBlueprint* binnedModelCard = resolveModelBin(modelTokenUpper, instL, instW);
+                        if (binnedModelCard) {
+                            resolvedModelType = binnedModelCard->modelType;
+                        }
+
                         // Dispatch BSIM-CMG Multi-Gate FET (or any .MODEL card with L/W/VTH0 overrides)
-                        if (isMultiGateKeyword || modelIt != modelRegistry.end()) {
+                        if (isMultiGateKeyword || binnedModelCard != nullptr) {
                             BsimCmgParameters bsimParams;
-                            if (modelIt != modelRegistry.end()) {
+                            if (binnedModelCard != nullptr) {
                                 bsimParams.isNChannel = !isPChannelKeyword(resolvedModelType);
                             } else {
                                 bsimParams.isNChannel = !isPChannelKeyword(modelTokenUpper) &&
@@ -2182,9 +2682,9 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                                 bsimParams.geomod = MultiGateGeometry::FINFET_TRIGATE;
                             }
 
-                            // 1. Inherit .MODEL card parameters first (if present)
-                            if (modelIt != modelRegistry.end()) {
-                                applyModelCardToBsim(modelTokenUpper, bsimParams);
+                            // 1. Inherit selected geometry-binned .MODEL card parameters first
+                            if (binnedModelCard != nullptr) {
+                                applyModelCardToBsim(*binnedModelCard, bsimParams);
                             }
 
                             // 2. Apply inline instance overrides (e.g., TYPE=PMOS L={L_MIN} NFIN=4)
@@ -2197,23 +2697,65 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                         else {
                             // Dispatch Standard Level-1 Planar MOSFET (NMOS / PMOS)
                             bool isNMOS = (modelTokenUpper != "PMOS");
-                            netlist.addComponent(std::make_shared<Mosfet>(compName, nodes, isNMOS));
+                            auto mos = std::make_shared<Mosfet>(compName, nodes, isNMOS);
+
+                            MosfetJunctionParams jp;
+                            auto readJp = [&](const std::string& k, double v) {
+                                if      (k == "CJD")  jp.cjd  = v;
+                                else if (k == "CJS")  jp.cjs  = v;
+                                else if (k == "CJSW") jp.cjsw = v;
+                                else if (k == "PB" || k == "VJ") jp.pb = v;
+                                else if (k == "MJ")   jp.mj   = v;
+                                else if (k == "MJSW") jp.mjsw = v;
+                                else if (k == "FC")   jp.fc   = v;
+                            };
+                            if (binnedModelCard) {
+                                for (const auto& kv : binnedModelCard->parameters) readJp(kv.first, kv.second);
+                            }
+                            for (const auto& kv : inlineKv) readJp(kv.first, kv.second);
+                            mos->setJunctionParams(jp);
+
+                            netlist.addComponent(mos);
                         }
                     }
                 }
             }
             // =================================================================
-            // BJT PARSING: Qname Collector Base Emitter [npn/pnp]
+            // BJT PARSING: Qname Collector Base Emitter [ModelName|npn|pnp] [RC=... RB=... RE=...]
             // =================================================================
             else if (compTypeIndicator == 'q' && tokens.size() >= 4) {
+                auto toUpper = [](std::string s) {
+                    std::transform(s.begin(), s.end(), s.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    return s;
+                };
+
                 std::vector<NetNode> nodes = parseNodes(tokens, 3, netlist);
                 bool isNPN = true;
-                if (tokens.size() >= 5) {
-                    std::string typeStr = tokens.at(4);
-                    std::transform(typeStr.begin(), typeStr.end(), typeStr.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    if (typeStr == "pnp") isNPN = false;
+                std::string modelTokenUpper;
+
+                if (tokens.size() >= 5 && tokens.at(4).find('=') == std::string::npos) {
+                    modelTokenUpper = toUpper(tokens.at(4));
+                    if (const auto* qModel = resolveModelBin(modelTokenUpper)) {
+                        isNPN = (qModel->modelType != "PNP");
+                    } else if (modelTokenUpper == "PNP") {
+                        isNPN = false;
+                    }
                 }
+
+                std::map<std::string, double> inlineKv;
+                for (size_t k = 4; k < tokens.size(); ++k) {
+                    size_t eqPos = tokens.at(k).find('=');
+                    if (eqPos != std::string::npos) {
+                        std::string key = toUpper(tokens.at(k).substr(0, eqPos));
+                        inlineKv[key] = evaluateExpression(tokens.at(k).substr(eqPos + 1));
+                    }
+                }
+
+                nodes[0] = splitTerminalNode(netlist, compName, "RC", nodes[0], modelTokenUpper, "RC", inlineKv);
+                nodes[1] = splitTerminalNode(netlist, compName, "RB", nodes[1], modelTokenUpper, "RB", inlineKv);
+                nodes[2] = splitTerminalNode(netlist, compName, "RE", nodes[2], modelTokenUpper, "RE", inlineKv);
+
                 netlist.addComponent(std::make_shared<VbicBjtAdvanced>(compName, nodes, isNPN));
             }
             // =================================================================
@@ -2245,6 +2787,36 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 netlist.addComponent(std::make_shared<freyalab::LossyTransmissionLine>(compName, nodes, lp));
             }
             // =================================================================
+            // NONLINEAR RF PLASMA SHEATH COMPONENT:
+            //   PLASMAname n+ n- [C0=45p] [R=12] [VREF=15] [ISAT=0.08] [TE=3.0]
+            //   XPLASMAname n+ n- [C0=45p] [R=12] [VREF=15] [ISAT=0.08] [TE=3.0]
+            // =================================================================
+            else if (tokens.size() >= 3 &&
+                     (leafName.rfind("PLASMA", 0) == 0 || leafName.rfind("plasma", 0) == 0 ||
+                      leafName.rfind("XPLASMA", 0) == 0 || leafName.rfind("xplasma", 0) == 0)) {
+                std::vector<NetNode> nodes = parseNodes(tokens, 2, netlist);
+                freyalab::PlasmaSheathParams pp;
+
+                for (size_t k = 3; k < tokens.size(); ++k) {
+                    std::string kv = tokens.at(k);
+                    size_t eqPos = kv.find('=');
+                    if (eqPos == std::string::npos) continue;
+
+                    std::string pKey = kv.substr(0, eqPos);
+                    std::transform(pKey.begin(), pKey.end(), pKey.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double pVal = evaluateExpression(kv.substr(eqPos + 1));
+
+                    if (pKey == "C0" || pKey == "CSH")        pp.cSheath0F      = pVal;
+                    else if (pKey == "R" || pKey == "RP")     pp.rPlasmaOhm     = pVal;
+                    else if (pKey == "VREF")                  pp.vRefVolt       = pVal;
+                    else if (pKey == "ISAT")                  pp.ionSatCurrentA = pVal;
+                    else if (pKey == "TE")                    pp.electronTempEv = pVal;
+                }
+
+                netlist.addComponent(std::make_shared<freyalab::PlasmaSheathComponent>(compName, nodes, pp));
+            }
+            // =================================================================
             // VOLTAGE-CONTROLLED VOLTAGE SOURCE (VCVS):
             //   Ename N+ N- NC+ NC- Gain
             // =================================================================
@@ -2263,6 +2835,44 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                 netlist.addComponent(std::make_shared<BehavioralSource>(
                     compName, outNodes, BehavioralSource::Mode::VOLTAGE, exprOss.str(), paramRegistry, resolver
                 ));
+            }
+            // =================================================================
+            // PIEZOELECTRIC CRYSTAL / FBAR / MEMS RESONATOR PARSING:
+            //   XTALname N1 N2 [FS=10Meg] [Q=50000] [KEFF2=0.002] [C0=2.5p]
+            //   PIEZOname N1 N2 [RM=12] [LM=2.5m] [CM=10f] [C0=2.5p] [TCF1=0] [TCF2=-35n]
+            // =================================================================
+            else if ((leafName.rfind("XTAL", 0) == 0 || leafName.rfind("xtal", 0) == 0 ||
+                      leafName.rfind("PIEZO", 0) == 0 || leafName.rfind("piezo", 0) == 0) &&
+                     tokens.size() >= 3) {
+                std::vector<NetNode> pNodes = parseNodes(tokens, 2, netlist);
+                double fs = 0.0, q = 50000.0, keff2 = 0.002, c0 = 2.5e-12;
+                double rm = 12.0, lm = 2.5e-3, cm = 10e-15, tcf1 = 0.0, tcf2 = -3.5e-8;
+
+                for (size_t k = 3; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string key = tok.substr(0, eq);
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                    double val = evaluateExpression(tok.substr(eq + 1));
+                    if      (key == "FS")    fs    = val;
+                    else if (key == "Q")     q     = val;
+                    else if (key == "KEFF2") keff2 = val;
+                    else if (key == "C0")    c0    = val;
+                    else if (key == "RM")    rm    = val;
+                    else if (key == "LM")    lm    = val;
+                    else if (key == "CM")    cm    = val;
+                    else if (key == "TCF1")  tcf1  = val;
+                    else if (key == "TCF2")  tcf2  = val;
+                }
+
+                freyalab::PiezoelectricResonatorParams pp = (fs > 0.0)
+                    ? freyalab::PiezoelectricResonator::fromPhysicalSpecs(fs, q, keff2, c0)
+                    : freyalab::PiezoelectricResonatorParams{c0, tcf1, tcf2, {{rm, lm, cm}}};
+                pp.tcf1 = tcf1;
+                pp.tcf2 = tcf2;
+                netlist.addComponent(std::make_shared<freyalab::PiezoelectricResonator>(compName, pNodes, pp));
             }
 	    // =================================================================
             // BEHAVIORAL SOURCE PARSING:
