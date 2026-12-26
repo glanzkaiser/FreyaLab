@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 
 class BsimCmgFet;
 
@@ -331,6 +332,24 @@ public:
             return it->second;
         }
         return "Node_" + std::to_string(node.id);
+    }
+
+    // Case-insensitive node lookup ("0", "gnd", "GND", "pd_out", "PD_OUT" all work)
+    NetNode findNodeByName(const std::string& name) const {
+        std::string upper = name;
+        std::transform(upper.begin(), upper.end(), upper.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (upper == "0" || upper == "GND") return NetNode{0};
+
+        for (const auto& kv : nodeNameMap) {
+            std::string storedUpper = kv.second;
+            std::transform(storedUpper.begin(), storedUpper.end(), storedUpper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (storedUpper == upper) {
+                return kv.first;
+            }
+        }
+        return NetNode{-1};
     }
 
     void printComponentNodes() const;

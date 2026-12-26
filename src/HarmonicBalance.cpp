@@ -210,10 +210,13 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
         // Choose integer bin ratio (caps max carrier harmonic bin at <= 64 for fast Radix-2 FFT)
         int h1 = std::max(1, static_cast<int>(std::llround(f1 / df)));
         int h2 = std::max(1, static_cast<int>(std::llround(f2 / df)));
-        if (h1 == h2) h2 = h1 + 1;
         while (std::max(h1, h2) > 64 && h1 > 2 && h2 > 2) {
             h1 = std::max(1, h1 / 2);
             h2 = std::max(1, h2 / 2);
+        }
+        if (h1 == h2) {
+            if (f2 > f1) h2 = h1 + 1;
+            else         h1 = h2 + 1;
         }
         basePeriodHz = f1 / static_cast<double>(h1);
 
@@ -275,22 +278,28 @@ HarmonicBalanceResult HarmonicBalanceSolver::solve(const HarmonicBalanceOptions&
             if (k == 1) B_src[k] = std::move(rawB);
         } else if (k == lineIdxF1 || k == lineIdxF2) {
             double targetFreq = res.toneFrequenciesHz[k];
-            netlist.inspectComponents([&](Component& comp, MnaIndex) {
+            netlist.inspectComponents([&](Component& comp, MnaIndex extraIdx) {
                 if (auto* vs = dynamic_cast<VoltageSource*>(&comp)) {
-                    double srcFreq = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().freq : opts.fundamentalHz;
-                    double srcAmp  = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().va   : vs->getAcMagnitude();
-                    double srcPhs  = (vs->getSourceType() == SourceType::SIN) ? vs->getSinParameters().phaseDeg : vs->getAcPhase();
+                    const auto& sinP = vs->getSinParameters();
+                    const bool hasSin = (sinP.va > 0.0 && sinP.freq > 0.0);
+                    double srcFreq = hasSin ? sinP.freq     : opts.fundamentalHz;
+                    double srcAmp  = hasSin ? sinP.va       : vs->getAcMagnitude();
+                    double srcPhs  = hasSin ? sinP.phaseDeg : vs->getAcPhase();
+
                     if (srcAmp > 0.0 && std::abs(srcFreq - targetFreq) <= 0.05 * targetFreq) {
-                        MnaIndex row = vs->getAssignedExtraIdx();
+                        MnaIndex row = extraIdx.isValid() ? extraIdx : vs->getAssignedExtraIdx();
                         if (row.isValid()) {
                             double rad = srcPhs * (M_PI / 180.0);
                             addSafeRhs(B_src[k], row, std::polar(srcAmp, rad));
                         }
                     }
                 } else if (auto* is = dynamic_cast<CurrentSource*>(&comp)) {
-                    double srcFreq = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().freq : opts.fundamentalHz;
-                    double srcAmp  = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().va   : is->getAcMagnitude();
-                    double srcPhs  = (is->getSourceType() == SourceType::SIN) ? is->getSinParameters().phaseDeg : is->getAcPhase();
+                    const auto& sinP = is->getSinParameters();
+                    const bool hasSin = (sinP.va > 0.0 && sinP.freq > 0.0);
+                    double srcFreq = hasSin ? sinP.freq     : opts.fundamentalHz;
+                    double srcAmp  = hasSin ? sinP.va       : is->getAcMagnitude();
+                    double srcPhs  = hasSin ? sinP.phaseDeg : is->getAcPhase();
+
                     if (srcAmp > 0.0 && std::abs(srcFreq - targetFreq) <= 0.05 * targetFreq) {
                         double rad = srcPhs * (M_PI / 180.0);
                         std::complex<double> phasor = std::polar(srcAmp, rad);

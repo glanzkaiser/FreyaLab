@@ -2414,16 +2414,26 @@ void FileParser::parseNetlistFile(const std::string& filename, Netlist& netlist)
                      tokens.size() >= 5) {
                 std::vector<NetNode> tfNodes = parseNodes(tokens, 4, netlist);
                 double nRatio = 1.0;
+                double npVal = -1.0;
+                double nsVal = -1.0;
 
-                if (tokens.size() >= 6) {
-                    size_t nIdx = 5;
-                    std::string tok5 = extractBracedExpr(tokens, nIdx);
-                    size_t eq = tok5.find('=');
+                for (size_t k = 5; k < tokens.size(); ) {
+                    std::string tok = extractBracedExpr(tokens, k);
+                    size_t eq = tok.find('=');
                     if (eq != std::string::npos) {
-                        nRatio = evaluateExpression(tok5.substr(eq + 1));
+                        std::string key = tok.substr(0, eq);
+                        std::transform(key.begin(), key.end(), key.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        double val = evaluateExpression(tok.substr(eq + 1));
+                        if      (key == "N" || key == "RATIO") nRatio = val;
+                        else if (key == "NP")                  npVal  = val;
+                        else if (key == "NS")                  nsVal  = val;
                     } else {
-                        nRatio = evaluateExpression(tok5);
+                        nRatio = evaluateExpression(tok);
                     }
+                }
+                if (npVal > 0.0 && nsVal > 0.0) {
+                    nRatio = npVal / nsVal;
                 }
 
                 netlist.addComponent(std::make_shared<IdealTransformer>(compName, tfNodes, nRatio));

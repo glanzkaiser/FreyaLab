@@ -359,24 +359,34 @@ PiezoelectricMemsResult MemsTransducer2D::solve(const Netlist* coupledNetlist) c
         vDrive = getSafeVoltage(coupledNetlist->getCurrentState(), NetNode{config.coupledDriveNodeId});
     }
 
-    // Effective clamped-clamped beam / plate stiffness & lumped modal mass
+    // Preset-specific structural stiffness, modal mass, and piezoelectric coupling
+    const bool isFbar   = (config.preset == MemsDevicePreset::ALN_FBAR_MEMBRANE);
+    const bool isSwitch = (config.preset == MemsDevicePreset::RF_MEMS_SWITCH_BEAM);
+    const double effD31 = isSwitch ? 0.0 : d31;
+
     const double area    = L * W;
     const double momentI = (W * t * t * t) / 12.0;
-    const double kMech   = (384.0 * E * momentI) / (L * L * L); // Center-point stiffness [N/m]
-    const double mEff    = 0.375 * rho * area * t;              // Rayleigh effective modal mass [kg]
+    const double kMech   = isFbar
+        ? ((PIEZO_PI * PIEZO_PI * E * area) / (2.0 * t)) // Thickness-extensional bulk acoustic stiffness [N/m]
+        : ((384.0 * E * momentI) / (L * L * L));         // Clamped-clamped center-point bending stiffness [N/m]
+    const double mEff    = isFbar
+        ? (0.5 * rho * area * t)                         // Half-wavelength thickness-mode effective mass [kg]
+        : (0.375 * rho * area * t);                      // Rayleigh beam effective modal mass [kg]
 
     // Static electrostatic pull-in voltage V_PI = sqrt(8 * k * g0^3 / (27 * eps0 * A))
-    res.pullInVoltageV = std::sqrt((8.0 * kMech * g0 * g0 * g0) / (27.0 * EPS0_VAC * area));
+    res.pullInVoltageV = isFbar
+        ? 1e9
+        : std::sqrt((8.0 * kMech * g0 * g0 * g0) / (27.0 * EPS0_VAC * area));
 
     // Fixed-point Newton iteration for coupled electrostatic + piezoelectric static equilibrium
     double wCenter = 0.0;
     for (int it = 0; it < 60; ++it) {
         double gapEff = std::max(0.05 * g0, g0 - wCenter);
-        double fElec  = 0.5 * EPS0_VAC * area * (vDrive * vDrive) / (gapEff * gapEff);
-        double fPiezo = (E * d31 * W * t / L) * vDrive;
+        double fElec  = isFbar ? 0.0 : (0.5 * EPS0_VAC * area * (vDrive * vDrive) / (gapEff * gapEff));
+        double fPiezo = (E * effD31 * W * t / L) * vDrive;
         double wNew   = (fElec + fPiezo) / kMech;
 
-        if (wNew >= 0.3333 * g0) {
+        if (!isFbar && wNew >= 0.3333 * g0) {
             res.pulledIn = true;
             wCenter = 0.95 * g0;
             break;
@@ -391,22 +401,30 @@ PiezoelectricMemsResult MemsTransducer2D::solve(const Netlist* coupledNetlist) c
     if (!res.pulledIn) res.converged = true;
 
     res.maxDeflectionUm       = wCenter * 1e6;
-    res.peakVonMisesStressMpa = ((12.0 * E * t * wCenter) / (L * L)) * 1e-6;
+    res.peakVonMisesStressMpa = isFbar
+        ? ((E * wCenter / t) * 1e-6)
+        : (((12.0 * E * t * wCenter) / (L * L)) * 1e-6);
 
-    // Electrostatic spring softening: k_eff = k_mech - eps0 * A * V^2 / (g0 - w)^3
+    // Electrostatic spring softening (absent in solid-mounted FBAR): k_eff = k_mech - eps0 * A * V^2 / (g0 - w)^3
     double gapEq = std::max(0.05 * g0, g0 - wCenter);
-    double kSoft = (EPS0_VAC * area * vDrive * vDrive) / (gapEq * gapEq * gapEq);
+    double kSoft = isFbar ? 0.0 : ((EPS0_VAC * area * vDrive * vDrive) / (gapEq * gapEq * gapEq));
     double kEff  = std::max(0.05 * kMech, kMech - kSoft);
 
     double omega0 = std::sqrt(kEff / mEff);
     res.resonanceFreqHz = omega0 / (2.0 * PIEZO_PI);
 
-    // Equivalent BVD motional parameters & anti-resonance
-    double c0       = (EPS0_VAC * area) / gapEq;
-    double etaTrans = (EPS0_VAC * area * std::abs(vDrive)) / (gapEq * gapEq) + std::abs(E * d31 * W);
-    double cm       = (etaTrans * etaTrans) / kEff;
-    double lm       = mEff / std::max(1e-30, etaTrans * etaTrans);
-    double rm       = (omega0 * lm) / Q;
+    // Equivalent BVD motional parameters & anti-resonance (with zero-bias / zero-coupling protection)
+    double epsRel   = isFbar ? 9.5 : 1.0; // AlN relative permittivity (~9.5) vs air gap (1.0)
+    double dPlate   = isFbar ? t : gapEq;
+    double c0       = (epsRel * EPS0_VAC * area) / dPlate;
+    double etaTrans = isFbar
+        ? std::abs((E * effD31 * area) / t)
+        : ((EPS0_VAC * area * std::abs(vDrive)) / (gapEq * gapEq) + std::abs(E * effD31 * W));
+    const bool hasMotional = (etaTrans > 1e-18);
+
+    double cm = hasMotional ? ((etaTrans * etaTrans) / kEff) : 0.0;
+    double lm = hasMotional ? (mEff / (etaTrans * etaTrans)) : 1e30;
+    double rm = hasMotional ? ((omega0 * lm) / Q) : 1e30;
 
     res.motionalCapacitanceF  = cm;
     res.motionalInductanceH   = lm;
@@ -417,7 +435,7 @@ PiezoelectricMemsResult MemsTransducer2D::solve(const Netlist* coupledNetlist) c
     res.deflectionGridUm.resize(res.nx * res.ny);
     for (int iy = 0; iy < res.ny; ++iy) {
         double v = static_cast<double>(iy) / std::max(1, res.ny - 1);
-        double shapeY = (config.preset == MemsDevicePreset::ALN_FBAR_MEMBRANE)
+        double shapeY = isFbar
             ? std::sin(PIEZO_PI * v)
             : (0.85 + 0.15 * std::sin(PIEZO_PI * v));
         for (int ix = 0; ix < res.nx; ++ix) {
@@ -430,8 +448,8 @@ PiezoelectricMemsResult MemsTransducer2D::solve(const Netlist* coupledNetlist) c
 
     // Broadband impedance spectrum (121 points spanning 0.85 * fs to 1.15 * fp)
     const int nPts = 121;
-    double fStart = 0.85 * res.resonanceFreqHz;
-    double fStop  = 1.15 * res.antiResonanceFreqHz;
+    double fStart = std::max(1.0, 0.85 * res.resonanceFreqHz);
+    double fStop  = std::max(fStart + 1.0, 1.15 * res.antiResonanceFreqHz);
     res.sweepFreqHz.resize(nPts);
     res.impedanceMagOhm.resize(nPts);
     res.impedancePhaseDeg.resize(nPts);
@@ -439,10 +457,12 @@ PiezoelectricMemsResult MemsTransducer2D::solve(const Netlist* coupledNetlist) c
     for (int i = 0; i < nPts; ++i) {
         double f = fStart + (fStop - fStart) * (static_cast<double>(i) / (nPts - 1));
         double w = 2.0 * PIEZO_PI * f;
-        std::complex<double> yC0(0.0, w * c0);
-        std::complex<double> zMot(rm, w * lm - 1.0 / (w * cm));
-        std::complex<double> yTot = yC0 + (1.0 / zMot);
-        std::complex<double> zTot = 1.0 / yTot;
+        std::complex<double> yTot(0.0, w * c0);
+        if (hasMotional && cm > 1e-24) {
+            std::complex<double> zMot(rm, w * lm - 1.0 / (w * cm));
+            yTot += (1.0 / zMot);
+        }
+        std::complex<double> zTot = (std::abs(yTot) > 1e-30) ? (1.0 / yTot) : std::complex<double>(1e30, 0.0);
 
         res.sweepFreqHz[i]       = f;
         res.impedanceMagOhm[i]   = std::abs(zTot);

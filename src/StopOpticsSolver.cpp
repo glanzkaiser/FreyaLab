@@ -112,10 +112,13 @@ StopOpticsResult StopOpticsSolver::solve(const std::vector<double>& thermalSlice
             ++validPixels;
 
             double uGrid = 0.5 * (xNorm + 1.0);
-            double tempK = (!thermalSliceK.empty() && thermalNx > 0 && thermalNy > 0)
+            double rawTemp = (!thermalSliceK.empty() && thermalNx > 0 && thermalNy > 0)
                 ? sampleBilinear2D(thermalSliceK, thermalNx, thermalNy, uGrid, vGrid)
                 : config.refTempK;
+            // Auto-convert Celsius slice (< 175) to Kelvin when refTempK is in Kelvin (> 200 K)
+            double tempK = (config.refTempK > 200.0 && rawTemp < 175.0) ? (rawTemp + 273.15) : rawTemp;
             double dT = tempK - config.refTempK;
+
             res.maxTempDeltaK = std::max(res.maxTempDeltaK, std::abs(dT));
 
             // Structural sag dz (from 3D FEA if present, or analytical thermal bowing fallback)
